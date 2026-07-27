@@ -218,8 +218,8 @@ class TestDeployCode:
     def test_uses_ssh_host_from_config(self, _hostname, mock_run):
         """Rsync targets must use vm.ssh_host (respects per-VM config).
 
-        From the laptop, ssh_host may be a pomerium alias (5gtn50).
-        From VM1, ssh_host is lloven@IP (direct LAN access).
+        From a workstation, ssh_host may be a proxied SSH alias.
+        From inside the testbed, ssh_host is user@host (direct LAN access).
         deploy_code must use whatever ssh_host the local config provides.
         """
         from scripts.multi_vm_runner import deploy_code, VMS

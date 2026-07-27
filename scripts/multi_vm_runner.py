@@ -309,7 +309,8 @@ def deploy_code(dry_run: bool = False) -> None:
             logger.info("Skipping code deploy to %s (local VM).", vm.name)
             continue
         # Use vm.ssh_host for rsync — it respects SSH config aliases
-        # (e.g., pomerium proxy from laptop) and direct user@IP from VM1.
+        # (e.g. a proxied alias when run from a workstation) and direct
+        # user@host when run from inside the testbed.
         ssh_target = vm.ssh_host
         if "@" not in ssh_target:
             ssh_target = f"lloven@{ssh_target}"
@@ -553,7 +554,8 @@ def _build_workload_cmd(
     passed as ``--arrival-rate`` on the generator CLI. The workload generator
     (``src/workload/generator.py``) does NOT read ``ARRIVAL_RATE`` from env,
     so leaving it as an env var silently defaults arrival rate to 1.0 pps
-    (bug discovered 2026-04-18; see L53 in Tasks/lessons.md).
+    A campaign was once invalidated exactly this way, so the value is
+    asserted rather than defaulted.
 
     Other entries in ``workload_env`` (``PIPELINE_TYPE``, ``FUNNEL_MODE``,
     ``PIPELINE_MIX_*``) ARE consumed by the generator through ``os.environ``

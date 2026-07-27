@@ -114,7 +114,8 @@ def _discover_distributed_runs(
     A distributed run is complete iff it has BOTH a vm*/ subdir AND a
     sibling .csv at ``{results_dir}/{run_id}.csv``. A directory with
     vm*/ children but no .csv is a phantom from an aborted run (partial
-    rsync) and must NOT be counted. See L50/L51 in Tasks/lessons.md.
+    rsync) and must NOT be counted. Counting phantoms once reported a
+    campaign as complete while runs were still missing.
     """
     progress = {}
     if remote_host:
