@@ -554,6 +554,13 @@ class MetricsCollector:
                 "partial",
                 "error",
                 "e2e_latency_ms",
+                # Absolute wall-clock endpoints. Persisted so that the
+                # inter-completion point process is recoverable offline; the
+                # derived durations below cannot express it (a set of durations
+                # carries no ordering). Both come from the SAME broker clock,
+                # so they are immune to cross-VM skew.
+                "created_ts",
+                "delivered_ts",
                 "throughput_pps",
                 "completion_rate",
                 "governance_violations",
@@ -592,6 +599,14 @@ class MetricsCollector:
                     "partial": t.partial,
                     "error": t.error or "",
                     "e2e_latency_ms": t.end_to_end_latency_ms() or "",
+                    "created_ts": (
+                        f"{t._first_ts('created'):.6f}"
+                        if t._first_ts("created") is not None else ""
+                    ),
+                    "delivered_ts": (
+                        f"{t._last_ts('delivered'):.6f}"
+                        if t._last_ts("delivered") is not None else ""
+                    ),
                     "throughput_pps": f"{agg.throughput_per_sec:.4f}",
                     "completion_rate": f"{completion_rate:.4f}",
                     "governance_violations": violations_by_pipeline.get(t.pipeline_id, 0),

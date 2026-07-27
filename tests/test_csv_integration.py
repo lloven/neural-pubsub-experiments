@@ -353,7 +353,12 @@ class TestCSVWarmupFlag:
             warmup_s=5.0,
         )
         gen = WorkloadGenerator(config)
-        gen._warmup_pipeline_ids = {"p0"}  # p0 is warmup, p1 is not
+        # Tagging is by `created_ts` relative to the run's earliest creation,
+        # so p0 (t=0.0) is inside the 5 s window and p1 (t=10.0) is not.
+        # This used to set `_warmup_pipeline_ids = {"p0"}` -- an id chosen to
+        # match a pipeline_id, which is exactly what production never produces.
+        # That is why this test passed while tagging was broken in the field;
+        # see tests/test_completion_timestamps.py.
         gen._tag_warmup_in_csv(csv_path)
 
         fieldnames, rows = _read_csv(csv_path)

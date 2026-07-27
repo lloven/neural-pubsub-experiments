@@ -360,7 +360,7 @@ class WorkloadGenerator:
                     if resp.status_code == 200:
                         logger.info("Metrics exported to %s", result_file)
                         # If warmup was configured, tag rows in the CSV
-                        if self.config.warmup_s > 0 and self._warmup_pipeline_ids:
+                        if self.config.warmup_s > 0:
                             self._tag_warmup_in_csv(result_file)
                     else:
                         logger.warning("Metrics export failed: HTTP %d", resp.status_code)
@@ -444,8 +444,24 @@ class WorkloadGenerator:
     def _tag_warmup_in_csv(self, csv_path: str) -> None:
         """Tag rows in the metrics CSV with warmup=True/False.
 
-        Uses ``self._warmup_pipeline_ids`` (populated during the run loop)
-        to identify which pipelines were submitted during the warmup period.
+        Tags on the broker-side ``created_ts`` column, relative to the earliest
+        creation timestamp in the run.
+
+        This previously matched ``self._warmup_pipeline_ids`` -- populated with
+        generator-side ``request.request_id`` -- against the CSV's
+        ``pipeline_id``, which the broker mints independently
+        (``src/broker/base.py``). The two are unrelated uuid4s and
+        ``request_id`` reaches no broker code at all, so the intersection was
+        empty by construction and NOTHING was ever tagged: the authoritative
+        2026-05-01 snapshot carries warmup=False on all 4,587,636 rows.
+
+        The generator never learns the broker's ``pipeline_id`` (publishes are
+        fire-and-forget background tasks), so the ids cannot simply be joined.
+        Tagging on ``created_ts`` avoids the join entirely. The origin is the
+        run's own earliest ``created_ts`` rather than ``self._run_start``
+        because the latter is a generator-side clock while ``created_ts`` is
+        broker-side; using one clock for both ends keeps this immune to skew
+        between hosts.
         """
         try:
             with open(csv_path, newline="", encoding="utf-8") as f:
@@ -458,9 +474,41 @@ class WorkloadGenerator:
             logger.warning("Could not read CSV for warmup tagging: %s", csv_path)
             return
 
-        for row in rows:
-            pid = row.get("pipeline_id", "")
-            row["warmup"] = str(pid in self._warmup_pipeline_ids)
+        if self.config.warmup_s <= 0:
+            for row in rows:
+                row["warmup"] = "False"
+        else:
+            stamps = []
+            for row in rows:
+                raw = row.get("created_ts") or ""
+                if raw:
+                    try:
+                        stamps.append(float(raw))
+                    except ValueError:
+                        pass
+            if not stamps:
+                logger.warning(
+                    "No usable created_ts in %s; cannot tag warmup. Rows will "
+                    "be marked False -- do NOT read that as 'no warmup period'.",
+                    csv_path,
+                )
+                for row in rows:
+                    row["warmup"] = "False"
+            else:
+                deadline = min(stamps) + self.config.warmup_s
+                n_tagged = 0
+                for row in rows:
+                    raw = row.get("created_ts") or ""
+                    try:
+                        is_warmup = bool(raw) and float(raw) < deadline
+                    except ValueError:
+                        is_warmup = False
+                    row["warmup"] = str(is_warmup)
+                    n_tagged += int(is_warmup)
+                logger.info(
+                    "Tagged %d/%d rows as warmup (%.0fs window).",
+                    n_tagged, len(rows), self.config.warmup_s,
+                )
 
         # Write back atomically via temp file
         dir_name = os.path.dirname(csv_path) or "."
