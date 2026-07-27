@@ -1,0 +1,43 @@
+#!/bin/sh
+# Commit MESSAGES are as public as the files they describe, and unlike a file
+# a message cannot be fixed after it is pushed without rewriting history --
+# which for a tagged, archived, cited release is worse than the leak.
+#
+# This repo's own history already carries internal host aliases and the auth
+# proxy name in commit bodies, published in v1.0.0 before any guard existed.
+# That cannot be undone. This hook stops the class from growing.
+#
+# Installed with the rest via:  git config core.hooksPath scripts/git-hooks
+ROOT="$(git rev-parse --show-toplevel)" || exit 0
+cd "$ROOT" || exit 0
+MSG_FILE="$1"
+python3 - "$MSG_FILE" <<'PY'
+import sys
+sys.path.insert(0, "tests")
+import test_repo_hygiene as t
+
+# Development-era dates are excluded: a commit message may legitimately date a
+# calibration sweep or a snapshot. Every other needle -- host aliases, the
+# subnet, the auth proxy, the off-limits cluster, personal names, home paths,
+# and internal lesson references -- is internal vocabulary in any context.
+skip = {"dev-era-date"}
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+
+bad = []
+for i, line in enumerate(text.splitlines(), 1):
+    if line.startswith("#"):        # git's own comment lines are not committed
+        continue
+    for label, rx in t.FORBIDDEN:
+        if label not in skip and rx.search(line):
+            bad.append(f"  line {i}: [{label}] {line.strip()[:100]!r}")
+
+if bad:
+    print("", file=sys.stderr)
+    print("COMMIT BLOCKED - internal vocabulary in the commit message:",
+          file=sys.stderr)
+    print("\n".join(bad), file=sys.stderr)
+    print("", file=sys.stderr)
+    print("A pushed message cannot be corrected without rewriting history.",
+          file=sys.stderr)
+    sys.exit(1)
+PY
