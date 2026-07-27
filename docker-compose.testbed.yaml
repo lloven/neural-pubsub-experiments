@@ -73,6 +73,7 @@ services:
     image: ${IMAGE_NAME:-neural-pubsub}:${IMAGE_TAG:-latest}
     command: >
       -m src.worker
+      --processing-speed ${WORKER_PROCESSING_SPEED:-1.0}
       --node-id d1-urllc-1
       --slice URLLC
       --domain d1
@@ -86,6 +87,7 @@ services:
     image: ${IMAGE_NAME:-neural-pubsub}:${IMAGE_TAG:-latest}
     command: >
       -m src.worker
+      --processing-speed ${WORKER_PROCESSING_SPEED:-1.0}
       --node-id d1-urllc-2
       --slice URLLC
       --domain d1
@@ -98,6 +100,7 @@ services:
     image: ${IMAGE_NAME:-neural-pubsub}:${IMAGE_TAG:-latest}
     command: >
       -m src.worker
+      --processing-speed ${WORKER_PROCESSING_SPEED:-1.0}
       --node-id d1-embb-1
       --slice eMBB
       --domain d1
@@ -110,6 +113,7 @@ services:
     image: ${IMAGE_NAME:-neural-pubsub}:${IMAGE_TAG:-latest}
     command: >
       -m src.worker
+      --processing-speed ${WORKER_PROCESSING_SPEED:-1.0}
       --node-id d2-embb-1
       --slice eMBB
       --domain d2
@@ -122,6 +126,7 @@ services:
     image: ${IMAGE_NAME:-neural-pubsub}:${IMAGE_TAG:-latest}
     command: >
       -m src.worker
+      --processing-speed ${WORKER_PROCESSING_SPEED:-1.0}
       --node-id d2-embb-2
       --slice eMBB
       --domain d2

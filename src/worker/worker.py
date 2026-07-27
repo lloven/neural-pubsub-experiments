@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -653,9 +654,17 @@ def _parse_args():
     parser.add_argument(
         "--processing-speed",
         type=float,
-        default=1.0,
+        # Defaults from the environment, the way DYNAMIC_BIDDING already does
+        # for the broker. Only deploy/docker-compose.vm-ablation.yaml passes
+        # this flag explicitly, so without an environment default a
+        # WORKER_PROCESSING_SPEED set in a VM env file reached the container
+        # and was then dropped -- every worker silently running at 1.0 on the
+        # main campaign's compose file. A malformed value raises here rather
+        # than degrading to 1.0, because degrading quietly is how that hid.
+        default=float(os.environ.get("WORKER_PROCESSING_SPEED", "1.0")),
         dest="processing_speed",
-        help="Multiplier on computational_demand to get sleep time (default 1.0).",
+        help="Multiplier on computational_demand to get sleep time "
+             "(default 1.0, or $WORKER_PROCESSING_SPEED).",
     )
     parser.add_argument(
         "--port",

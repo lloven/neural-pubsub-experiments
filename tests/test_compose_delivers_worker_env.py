@@ -1,0 +1,108 @@
+"""Every compose file that starts workers must deliver WORKER_PROCESSING_SPEED.
+
+Compose only injects variables a service DECLARES. A variable set in an
+``--env-file`` is available for ``${...}`` interpolation inside the compose
+file, but it does NOT reach the container's environment unless the service
+lists it under ``environment:`` or interpolates it into the command line.
+
+That distinction is what made this parameter unreachable: it is passed as an
+explicit flag by the ablation compose and by nothing else, and the worker had
+no environment default, so setting it for the main campaign silently changed
+nothing while every worker ran at 1.0.
+
+This test is deliberately general -- it asks, of every compose file that starts
+a worker, whether the worker can actually see the value. A new compose file
+that forgets it fails here rather than in a campaign's results.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+import yaml
+
+REPO = Path(__file__).resolve().parents[1]
+VAR = "WORKER_PROCESSING_SPEED"
+FLAG = "--processing-speed"
+
+
+# Compose-spec merge tags (!override, !reset) are not YAML types and
+# ``yaml.safe_load`` raises on them -- which would make this test error out on
+# exactly the override files it exists to check. They carry no information this
+# test needs, so they are stripped from the text before parsing. A custom
+# loader was tried first and hit recursive-node errors on nested overrides;
+# this does the same job in one line and cannot.
+_COMPOSE_TAG = re.compile(r"(?<=[:\-] )!\w+ *")
+
+
+def _load(path: Path) -> dict:
+    return yaml.safe_load(_COMPOSE_TAG.sub("", path.read_text())) or {}
+
+
+def _is_self_contained(service: dict) -> bool:
+    """An overlay fragment only tweaks a service defined elsewhere.
+
+    Such a fragment is merged onto a base file that must already deliver the
+    variable, so requiring it to redeclare it would be noise. A service that
+    brings its own image or build context is the one responsible.
+    """
+    return bool(service.get("image") or service.get("build"))
+
+
+def _compose_files() -> list[Path]:
+    files = sorted(REPO.glob("docker-compose*.yaml"))
+    files += sorted((REPO / "deploy").glob("docker-compose*.yaml"))
+    return files
+
+
+def _starts_a_worker(service: dict) -> bool:
+    for key in ("command", "entrypoint"):
+        raw = service.get(key)
+        if raw is None:
+            continue
+        text = " ".join(raw) if isinstance(raw, list) else str(raw)
+        if "src.worker" in text:
+            return True
+    return False
+
+
+def _delivers(service: dict, raw_text: str) -> bool:
+    """Either the variable is in the environment or the flag is on the CLI."""
+    env = service.get("environment") or []
+    if isinstance(env, dict):
+        if VAR in env:
+            return True
+    else:
+        if any(str(e).split("=", 1)[0].strip() == VAR for e in env):
+            return True
+    for key in ("command", "entrypoint"):
+        raw = service.get(key)
+        if raw is None:
+            continue
+        text = " ".join(raw) if isinstance(raw, list) else str(raw)
+        if FLAG in text:
+            return True
+    return False
+
+
+@pytest.mark.parametrize("path", _compose_files(), ids=lambda p: p.name)
+def test_worker_services_can_see_the_processing_speed(path: Path) -> None:
+    raw_text = path.read_text()
+    doc = _load(path)
+    services = doc.get("services") or {}
+
+    # Merge keys (<<: *anchor) are resolved by the loader, so a service
+    # inheriting an environment block from an anchor is seen as having it.
+    offenders = [
+        name for name, svc in services.items()
+        if isinstance(svc, dict) and _starts_a_worker(svc)
+        and _is_self_contained(svc) and not _delivers(svc, raw_text)
+    ]
+    assert not offenders, (
+        f"{path.name}: worker services {offenders} cannot see {VAR}. "
+        f"Declare it under environment: (or pass {FLAG}) -- a value that only "
+        f"reaches the compose file's interpolation is not a value the worker "
+        f"process ever sees."
+    )

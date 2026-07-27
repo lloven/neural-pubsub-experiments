@@ -10,6 +10,12 @@ x-worker-common: &worker-common
   image: neural-pubsub:latest
   network_mode: host
   restart: unless-stopped
+  environment:
+    # Compose only injects what a service declares. Without this, a value set
+    # in the --env-file is available for ${...} interpolation in this file but
+    # never reaches the worker process, which reads it as an argparse default.
+    # It defaults to 1.0, so every existing run is unaffected.
+    - WORKER_PROCESSING_SPEED=${WORKER_PROCESSING_SPEED:-1.0}
 
 services:
   broker:
