@@ -105,6 +105,47 @@ class StaticBroker(BaseBroker):
     def _on_worker_change(self) -> None:
         self._rebuild_cycle()
 
+    def _rotation_order(self, worker_ids) -> list[str]:
+        """Order the round-robin rotation.
+
+        ``sorted`` (default, and the behaviour every existing result was
+        produced with) sorts by node id. Because ids are prefixed by domain and
+        a domain is a host, that groups every worker of a host together. When a
+        pipeline's stage count divides the fleet size, each pipeline then draws
+        one contiguous single-host run, so all of its stages share whatever
+        properties that host has -- turning a per-stage spread into a
+        per-pipeline all-or-nothing outcome.
+
+        ``interleaved`` deals one worker from each domain in turn, so
+        consecutive stages land on different hosts regardless of stage count.
+        The rotation stays uniform (each worker once per cycle) and
+        deterministic.
+
+        Selected by RR_KEY_ORDER. An unrecognised value raises rather than
+        falling back, because falling back would silently restore the very
+        behaviour the caller asked to avoid.
+        """
+        order = os.environ.get("RR_KEY_ORDER", "sorted")
+        ids = sorted(worker_ids)
+        if order == "sorted":
+            return ids
+        if order != "interleaved":
+            raise ValueError(
+                f"RR_KEY_ORDER must be 'sorted' or 'interleaved', got {order!r}"
+            )
+        groups: dict[str, list[str]] = {}
+        for wid in ids:
+            w = self._workers.get(wid)
+            domain = w.domain_id if w is not None else wid.split("-")[0]
+            groups.setdefault(domain, []).append(wid)
+        keys = sorted(groups)
+        out: list[str] = []
+        for i in range(max(len(g) for g in groups.values())):
+            for k in keys:
+                if i < len(groups[k]):
+                    out.append(groups[k][i])
+        return out
+
     def _rebuild_cycle(self) -> None:
         """Rebuild per-slice round-robin iterators from current workers.
 
@@ -121,7 +162,7 @@ class StaticBroker(BaseBroker):
 
         self._slice_cycles = {}
         for req in slice_keys:
-            eligible = sorted(
+            eligible = self._rotation_order(
                 wid for wid, w in self._workers.items()
                 if slice_matches(w.slice_id, req)
             )
@@ -129,7 +170,7 @@ class StaticBroker(BaseBroker):
                 self._slice_cycles[req] = itertools.cycle(eligible)
 
         # Legacy global cycle for backward compat
-        all_ids = sorted(self._workers.keys())
+        all_ids = self._rotation_order(self._workers.keys())
         self._worker_cycle = itertools.cycle(all_ids) if all_ids else None
 
     # ------------------------------------------------------------------
