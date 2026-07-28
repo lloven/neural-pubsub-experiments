@@ -34,6 +34,8 @@
 services:
 
   broker-d1:
+    environment:
+      - RR_KEY_ORDER=${RR_KEY_ORDER:-sorted}
     image: ${IMAGE_NAME:-neural-pubsub}:${IMAGE_TAG:-latest}
     command: >
       -m src.broker.neural_broker
@@ -53,6 +55,8 @@ services:
     restart: unless-stopped
 
   broker-d2:
+    environment:
+      - RR_KEY_ORDER=${RR_KEY_ORDER:-sorted}
     image: ${IMAGE_NAME:-neural-pubsub}:${IMAGE_TAG:-latest}
     command: >
       -m src.broker.neural_broker

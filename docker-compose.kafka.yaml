@@ -64,6 +64,8 @@ services:
 
   # Concurrent consumer sidecar: reads from Kafka, dispatches to placed workers
   kafka-consumer:
+    environment:
+      - RR_KEY_ORDER=${RR_KEY_ORDER:-sorted}
     image: neural-pubsub:latest
     build: .
     dns_opt:

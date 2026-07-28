@@ -36,6 +36,7 @@ services:
     environment:
       - PYTHONUNBUFFERED=1
       - BROKER_MODULE=${BROKER_MODULE:-src.broker.neural_broker}
+      - RR_KEY_ORDER=${RR_KEY_ORDER:-sorted}
       - GOVERNANCE_ENABLED=${GOVERNANCE_ENABLED:-false}
       # ABLATION: enable load-aware placement + dynamic congestion pricing
       # via env vars. Must NOT be CLI flags because StaticBroker (rr-global)

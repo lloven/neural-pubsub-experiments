@@ -106,3 +106,53 @@ def test_worker_services_can_see_the_processing_speed(path: Path) -> None:
         f"reaches the compose file's interpolation is not a value the worker "
         f"process ever sees."
     )
+
+
+# --- broker-side delivery ---------------------------------------------------
+#
+# Same failure mode, other half of the deployment. A broker switch that never
+# reaches the broker container makes its arm silently identical to the control
+# arm -- the campaign spends the runs and the hypothesis is never tested.
+
+BROKER_VARS = ["RR_KEY_ORDER"]
+
+
+def _starts_a_broker(service: dict) -> bool:
+    """True only if the service RUNS a broker module.
+
+    Matching "broker" anywhere in the command is wrong: every worker carries
+    --broker-url and would be misclassified, making this test demand a broker
+    switch on services that have no use for one.
+    """
+    for key in ("command", "entrypoint"):
+        raw = service.get(key)
+        if raw is None:
+            continue
+        parts = raw if isinstance(raw, list) else str(raw).split()
+        parts = [str(x) for x in parts]
+        for i, tok in enumerate(parts):
+            if tok == "-m" and i + 1 < len(parts) and "broker" in parts[i + 1]:
+                return True
+    return False
+
+
+@pytest.mark.parametrize("path", _compose_files(), ids=lambda p: p.name)
+@pytest.mark.parametrize("var", BROKER_VARS)
+def test_broker_services_can_see_the_switch(path: Path, var: str) -> None:
+    doc = _load(path)
+    offenders = []
+    for name, svc in (doc.get("services") or {}).items():
+        if not isinstance(svc, dict) or not _starts_a_broker(svc):
+            continue
+        if not (svc.get("image") or svc.get("build")):
+            continue
+        env = svc.get("environment") or []
+        names = (list(env.keys()) if isinstance(env, dict)
+                 else [str(e).split("=", 1)[0].strip() for e in env])
+        if var not in names:
+            offenders.append(name)
+    assert not offenders, (
+        f"{path.name}: broker services {offenders} cannot see {var}. A switch "
+        f"the broker never receives makes its arm identical to the control arm, "
+        f"silently."
+    )

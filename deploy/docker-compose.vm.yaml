@@ -36,6 +36,7 @@ services:
     environment:
       - PYTHONUNBUFFERED=1
       - BROKER_MODULE=${BROKER_MODULE:-src.broker.neural_broker}
+      - RR_KEY_ORDER=${RR_KEY_ORDER:-sorted}
       - GOVERNANCE_ENABLED=${GOVERNANCE_ENABLED:-false}
       - PLACEMENT_MODE=${PLACEMENT_MODE:-neural}
       - PLACEMENT=${PLACEMENT:-round_robin}
