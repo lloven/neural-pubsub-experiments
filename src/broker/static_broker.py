@@ -448,6 +448,11 @@ class StaticBroker(BaseBroker):
             "metadata": {"broker_id": self.broker_id, "pipeline_type": ps.pipeline_type},
         }
 
+        # Held in a name of its own: Python unbinds the `except ... as exc`
+        # target when the block exits, and the eviction below needs to know
+        # WHICH failure this was.
+        failure: BaseException | None = None
+
         if self.transport == "kafka":
             payload["target_worker"] = node_id
             payload["target_url"] = worker.url
@@ -456,6 +461,7 @@ class StaticBroker(BaseBroker):
                 await self._producer.send_and_wait(topic, value=payload)
                 return
             except Exception as exc:
+                failure = exc
                 logger.warning(
                     "Kafka dispatch of stage '%s' to '%s' failed: %s. "
                     "Attempting re-placement.",
@@ -468,6 +474,7 @@ class StaticBroker(BaseBroker):
                 resp.raise_for_status()
                 return
             except Exception as exc:
+                failure = exc
                 logger.warning(
                     "Dispatch of stage '%s' to worker '%s' failed: %s. "
                     "Attempting re-placement.",
@@ -475,11 +482,7 @@ class StaticBroker(BaseBroker):
                 )
 
         # --- Dispatch failed: evict and re-place (same as NeuralBroker) ---
-        async with self._workers_lock:
-            if node_id in self._workers:
-                del self._workers[node_id]
-                self._on_worker_change()
-                self._worker_failures.pop(node_id, None)
+        await self._evict_on_dispatch_failure(node_id, failure)
 
         # Re-place using static placement (round-robin/random)
         re_placed = False

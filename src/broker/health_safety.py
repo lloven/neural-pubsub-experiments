@@ -59,3 +59,41 @@ def evictable(proposed: list[str], total: int) -> list[str]:
         len(proposed), total, cap,
     )
     return list(proposed)[:cap]
+
+
+def evict_for_dispatch_failure(workers: dict, node_id: str,
+                               exc: BaseException) -> bool:
+    """Apply the same rule at the *dispatch* failure site. Returns True if removed.
+
+    The health-check loop is not the only path that deletes a worker: a failed
+    dispatch evicts one too, and that path was written before ``is_worker_fault``
+    existed. It therefore treated a ``PoolTimeout`` -- the broker's own pool
+    running dry -- as proof the worker was gone.
+
+    Removing a worker is not a 1/48 capacity change. It rebuilds the round-robin
+    rotation, and when the pipeline's stage count divides the fleet size the
+    rotation is what makes every pipeline land on a single speed class. Going
+    from 48 workers to 47 takes the fraction of tier-straddling pipelines from
+    0.000 to 0.298. A campaign measuring that distribution is measuring
+    something different from the moment this fires, which is why it logs at
+    WARNING even when the eviction is correct: a silent change of denominator is
+    worse than a wrong one.
+    """
+    if node_id not in workers:
+        return False
+    if not is_worker_fault(exc):
+        logger.warning(
+            "Dispatch to worker '%s' failed with %s, which is a broker-side "
+            "resource failure and not evidence about the worker. Keeping it "
+            "registered; fleet stays at %d.",
+            node_id, type(exc).__name__, len(workers),
+        )
+        return False
+    del workers[node_id]
+    logger.warning(
+        "Evicted worker '%s' after a dispatch failure (%s). Fleet is now %d. "
+        "The placement rotation has been rebuilt: any run in progress is no "
+        "longer measuring the fleet it started with.",
+        node_id, type(exc).__name__, len(workers),
+    )
+    return True

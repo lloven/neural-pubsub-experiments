@@ -486,6 +486,23 @@ class BaseBroker(abc.ABC):
     def _evictable(self, proposed: list[str], total: int) -> list[str]:
         return health_safety.evictable(proposed, total)
 
+    async def _evict_on_dispatch_failure(self, node_id: str,
+                                         exc: BaseException) -> bool:
+        """Evict after a failed dispatch, but only if the worker is at fault.
+
+        The health loop and this path are the only two places a worker leaves
+        the registry, and they must apply the same rule -- see
+        ``health_safety.evict_for_dispatch_failure`` for why an unwarranted
+        eviction here is a measurement problem rather than a capacity one.
+        """
+        async with self._workers_lock:
+            removed = health_safety.evict_for_dispatch_failure(
+                self._workers, node_id, exc)
+            if removed:
+                self._on_worker_change()
+                self._worker_failures.pop(node_id, None)
+        return removed
+
     async def register_worker(self, info: "WorkerInfo") -> None:
         """Admit or re-admit a worker, clearing any prior failure count.
 
