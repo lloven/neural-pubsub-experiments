@@ -19,6 +19,7 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 
+from src.broker import health_safety
 from src.broker.funnel_resilience import (
     FunnelMode,
     FunnelPolicyResult,
@@ -140,6 +141,9 @@ class BaseBroker(abc.ABC):
 
         self._workers: dict[str, WorkerInfo] = {}
         self._workers_lock = asyncio.Lock()
+        # Consecutive failed health probes per worker. Owned here so
+        # register_worker can clear it without depending on a subclass.
+        self._worker_failures: dict[str, int] = {}
 
         self._active_pipelines: dict[str, PipelineState] = {}
         self._pipelines_lock = asyncio.Lock()
@@ -471,6 +475,29 @@ class BaseBroker(abc.ABC):
     # FastAPI app builder
     # ------------------------------------------------------------------
 
+    # ------------------------------------------------------------------
+    # Health-check safety (shared with NeuralBroker via health_safety)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _is_worker_fault(exc: BaseException) -> bool:
+        return health_safety.is_worker_fault(exc)
+
+    def _evictable(self, proposed: list[str], total: int) -> list[str]:
+        return health_safety.evictable(proposed, total)
+
+    async def register_worker(self, info: "WorkerInfo") -> None:
+        """Admit or re-admit a worker, clearing any prior failure count.
+
+        Re-admission must reset the count: a worker evicted on a transient
+        probe failure would otherwise be evicted again on its next one, never
+        having had the chance to record a success.
+        """
+        async with self._workers_lock:
+            self._workers[info.node_id] = info
+            self._worker_failures.pop(info.node_id, None)
+            self._on_worker_change()
+
     def build_app(self) -> FastAPI:
         """Build the shared FastAPI application.
 
@@ -537,15 +564,13 @@ class BaseBroker(abc.ABC):
             if not worker_url:
                 client_host = request.client.host if request.client else "127.0.0.1"
                 worker_url = f"http://{client_host}:8081"
-            async with broker._workers_lock:
-                broker._workers[req.node_id] = WorkerInfo(
-                    node_id=req.node_id,
-                    domain_id=req.domain_id,
-                    slice_id=req.slice_id,
-                    capacity=req.capacity,
-                    url=worker_url,
-                )
-                broker._on_worker_change()
+            await broker.register_worker(WorkerInfo(
+                node_id=req.node_id,
+                domain_id=req.domain_id,
+                slice_id=req.slice_id,
+                capacity=req.capacity,
+                url=worker_url,
+            ))
             return RegisterResponse(status="registered", node_id=req.node_id)
 
         @app.delete("/register/{node_id}")

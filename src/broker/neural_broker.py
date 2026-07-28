@@ -31,6 +31,7 @@ import uvicorn
 import yaml
 from fastapi import FastAPI, HTTPException, Request, Response
 
+from src.broker import health_safety
 from src.broker.base import _build_dag
 from src.broker.models import (
     HealthResponse,
@@ -847,7 +848,16 @@ class NeuralBroker:
                         # Tolerate malformed/empty body; health is still green.
                         reported_load = None
                     return nid, True, reported_load
-                except Exception:
+                except Exception as exc:
+                    # Broker-side resource failure (e.g. connection-pool
+                    # exhaustion) is not evidence about this worker.
+                    if not health_safety.is_worker_fault(exc):
+                        logger.warning(
+                            "Health probe for '%s' failed on a broker-side "
+                            "resource (%s); not counted against the worker.",
+                            nid, type(exc).__name__,
+                        )
+                        return nid, None, None
                     return nid, False, None
 
             # --- Concurrent health probes ---
@@ -867,6 +877,8 @@ class NeuralBroker:
             # declared dead. Using a consecutive (not cumulative) counter
             # avoids false positives from transient network blips.
             for node_id, healthy, reported_load in results:
+                if healthy is None:
+                    continue          # inconclusive: broker-side failure
                 if healthy:
                     self._worker_failures.pop(node_id, None)
                     if reported_load is not None:
@@ -888,7 +900,7 @@ class NeuralBroker:
 
             # Remove dead workers and trigger re-placement for any
             # in-flight pipelines that had stages on those workers.
-            for node_id in dead_workers:
+            for node_id in health_safety.evictable(dead_workers, len(workers_snapshot)):
                 await self._remove_dead_worker(node_id)
 
     async def _remove_dead_worker(self, node_id: str) -> None:

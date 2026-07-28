@@ -259,7 +259,17 @@ class StaticBroker(BaseBroker):
                     )
                     resp.raise_for_status()
                     return nid, True
-                except Exception:
+                except Exception as exc:
+                    # A pool timeout is the broker running out of connections,
+                    # not evidence about this worker. Treating the two alike is
+                    # what let one exhausted pool evict an entire fleet.
+                    if not self._is_worker_fault(exc):
+                        logger.warning(
+                            "Health probe for '%s' failed on a broker-side "
+                            "resource (%s); not counted against the worker.",
+                            nid, type(exc).__name__,
+                        )
+                        return nid, None
                     return nid, False
 
             # Concurrent health probes (same as NeuralBroker)
@@ -269,6 +279,8 @@ class StaticBroker(BaseBroker):
 
             # Consecutive-failure tracking (same as NeuralBroker)
             for node_id, healthy in results:
+                if healthy is None:
+                    continue          # inconclusive: broker-side failure
                 if healthy:
                     self._worker_failures.pop(node_id, None)
                 else:
@@ -283,8 +295,8 @@ class StaticBroker(BaseBroker):
                     if count >= max_failures:
                         dead_workers.append(node_id)
 
-            # Remove dead workers
-            for node_id in dead_workers:
+            # Remove dead workers, but never the whole fleet at once.
+            for node_id in self._evictable(dead_workers, len(workers_snapshot)):
                 await self._remove_dead_worker(node_id)
 
     async def _remove_dead_worker(self, node_id: str) -> None:
