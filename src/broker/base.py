@@ -483,7 +483,23 @@ class BaseBroker(abc.ABC):
 
         @app.on_event("startup")
         async def _startup() -> None:
-            broker._http_client = httpx.AsyncClient()
+            # Pool sized for the largest fleet these brokers run (48 workers).
+            # This broker holds one outbound connection per dispatched stage
+            # for the whole remainder of that pipeline, because /execute does
+            # not return until the downstream chain completes; health probes
+            # draw from the same pool, and the probe timeout applies to the
+            # pool WAIT as well as the request. At library defaults a starved
+            # probe therefore raises PoolTimeout, which the health loop cannot
+            # tell apart from a dead worker -- so all probes fail together and
+            # the broker evicts its entire fleet. NeuralBroker was given these
+            # limits for exactly that reason; setting them here means every
+            # broker inherits the fix instead of one remembering it.
+            broker._http_client = httpx.AsyncClient(
+                limits=httpx.Limits(
+                    max_connections=200,
+                    max_keepalive_connections=100,
+                ),
+            )
             if broker.transport == "kafka" and broker.kafka_bootstrap:
                 import json as _json
                 from aiokafka import AIOKafkaProducer
