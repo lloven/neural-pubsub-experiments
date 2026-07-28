@@ -201,6 +201,13 @@ def inject_remote_kill(
     container name or a list (for bulk failure injection, e.g. killing
     all 12 workers on a VM). Designed to be called in a daemon thread
     from run_single().
+
+    Raises on a non-zero exit, and that is load-bearing. This ran with
+    ``check=False`` for an entire campaign: the kill list named containers that
+    did not exist, ``docker kill`` returned "No such container" 2,970 times, each
+    miss was logged at WARNING, and every run continued and recorded a complete
+    corpus with no treatment in it. An injector that cannot fail cannot be
+    trusted to have injected.
     """
     if delay_s > 0 and not dry_run:
         time.sleep(delay_s)
@@ -208,7 +215,36 @@ def inject_remote_kill(
         containers_str = " ".join(container)
     else:
         containers_str = container
-    _ssh(vm.ssh_host, f"docker kill {containers_str}", dry_run=dry_run)
+    _ssh(vm.ssh_host, f"docker kill {containers_str}", dry_run=dry_run, check=True)
+
+
+def assert_containers_exist(vm: VMConfig, names: list[str],
+                            dry_run: bool = False) -> None:
+    """Fail before the run if any injection target does not exist on `vm`.
+
+    ``inject_remote_kill`` raises on a miss, but it fires from a daemon thread,
+    where an exception prints a traceback and is otherwise discarded -- the run
+    continues and records a full corpus with no treatment in it. Raising there is
+    necessary and not sufficient; the targets have to be checked while there is
+    still a caller to stop.
+
+    Cheap enough to run unconditionally: one ``docker inspect`` per host.
+    """
+    if dry_run or not names:
+        return
+    listed = _ssh(
+        vm.ssh_host,
+        "docker inspect --format '{{.Name}}' " + " ".join(names)
+        + " 2>/dev/null | tr -d '/' || true",
+    )
+    found = {line.strip() for line in listed.splitlines() if line.strip()}
+    missing = [n for n in names if n not in found]
+    if missing:
+        raise RuntimeError(
+            f"{len(missing)} of {len(names)} injection targets do not exist on "
+            f"{vm.ssh_host}: {missing}. Refusing to run: a kill list that "
+            f"resolves to nothing yields a clean corpus with no treatment in it."
+        )
 
 
 def inject_remote_partition(

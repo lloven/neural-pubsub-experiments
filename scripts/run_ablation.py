@@ -123,8 +123,16 @@ PIPELINE_SLUGS = list(PIPELINE_MAP)
 # target, speed factors).
 # Failure factorial: 3 loads × 2 kill ratios = 6 scenarios.
 # 12-kill = all VM2 workers (25% capacity). 24-kill = VM1 + VM2 (50%, both edge VMs).
-_VM2_WORKERS = [f"deploy-worker-0-{i}" for i in range(12)]
-_VM1_WORKERS = [f"deploy-worker-0-{i}" for i in range(12)]  # same names, different host
+# Compose names a container "{project}-{service}-{replica}". The services are
+# worker-0..worker-11 and each has a single replica, so the TRAILING digit is
+# always 1 and is NOT the worker index. Writing "deploy-worker-0-{i}" instead
+# names one real container (deploy-worker-0-1, by coincidence) and eleven that do
+# not exist -- which is how a 12-worker kill silently became a 1-worker kill for
+# an entire campaign. tests/test_failure_targets_resolve.py checks these against
+# the rendered compose file so the two cannot drift apart again.
+_WORKERS_PER_VM = 12
+_VM2_WORKERS = [f"deploy-worker-{i}-1" for i in range(_WORKERS_PER_VM)]
+_VM1_WORKERS = list(_VM2_WORKERS)  # same names; the hosts differ, not the names
 
 def _failure_scenario(load: float, kill_count: int) -> dict:
     """Build a failure scenario config.
@@ -309,6 +317,22 @@ def _run_distributed(run: AblationRunConfig, dry_run: bool) -> dict:
                 th.join()
 
         failure_fn = _multi_vm_kill
+
+    # Verify the treatment can actually be applied, while there is still a
+    # caller to stop. The injector raises on a miss, but it fires from a daemon
+    # thread where the exception is discarded and the run completes anyway --
+    # which is how this factorial recorded a full corpus with no failures in it.
+    if failure_fn is not None:
+        if "failure_target" in scenario:
+            multi_vm_runner.assert_containers_exist(
+                multi_vm_runner.VMS[scenario["failure_vm_index"]],
+                list(scenario["failure_target"]),
+            )
+        else:
+            for t in scenario["failure_targets"]:
+                multi_vm_runner.assert_containers_exist(
+                    multi_vm_runner.VMS[t["vm_idx"]], list(t["containers"]),
+                )
 
     # Heterogeneous capacity: per-VM WORKER_PROCESSING_SPEED env var
     per_vm_env = None
