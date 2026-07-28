@@ -218,6 +218,37 @@ def inject_remote_kill(
     _ssh(vm.ssh_host, f"docker kill {containers_str}", dry_run=dry_run, check=True)
 
 
+def assert_cluster_idle(vm: VMConfig, dry_run: bool = False) -> None:
+    """Refuse to start a campaign while another one is using the cluster.
+
+    Two campaigns were once launched a few minutes apart against the same four
+    hosts. One campaign's ``compose down`` tears down the other's containers
+    mid-measurement, and the corpus that results is well-formed and wrong --
+    the same shape of failure as a treatment that never fires.
+
+    Checks for RUNNING containers rather than for a lock file, deliberately:
+    a lock goes stale after a crash and then blocks work that should proceed,
+    while a running broker or workload is the resource itself and cannot lie.
+    It also catches a campaign started by another person or another tool, which
+    a lock of ours would not.
+    """
+    if dry_run:
+        return
+    busy = _ssh(
+        vm.ssh_host,
+        "docker ps --format '{{.Names}}' "
+        "| grep -E 'broker|npubsub-workload' || true",
+    )
+    names = [n.strip() for n in busy.splitlines() if n.strip()]
+    if names:
+        raise RuntimeError(
+            f"{vm.ssh_host} is already running a campaign: {names}. Refusing to "
+            f"start a second one -- concurrent campaigns tear down each other's "
+            f"containers mid-measurement and the corrupted corpus looks normal. "
+            f"Wait for it to finish, or bring it down deliberately."
+        )
+
+
 def assert_containers_exist(vm: VMConfig, names: list[str],
                             dry_run: bool = False) -> None:
     """Fail before the run if any injection target does not exist on `vm`.

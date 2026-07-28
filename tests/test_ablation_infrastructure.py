@@ -364,7 +364,8 @@ class TestFailureInjectionWiring:
         from unittest.mock import patch
         from scripts.run_ablation import _run_distributed, AblationRunConfig
 
-        with patch("scripts.multi_vm_runner.run_single") as mock_run:
+        with patch("scripts.multi_vm_runner.run_single") as mock_run, \
+             patch("scripts.multi_vm_runner.assert_containers_exist"):
             run = AblationRunConfig(
                 scenario_name="failure-5-12",
                 strategy="rr-global",
@@ -385,7 +386,8 @@ class TestFailureInjectionWiring:
         from unittest.mock import patch
         from scripts.run_ablation import _run_distributed, AblationRunConfig
 
-        with patch("scripts.multi_vm_runner.run_single") as mock_run:
+        with patch("scripts.multi_vm_runner.run_single") as mock_run, \
+             patch("scripts.multi_vm_runner.assert_containers_exist"):
             run = AblationRunConfig(
                 scenario_name="failure-10-24",
                 strategy="market-quad",
@@ -404,7 +406,8 @@ class TestFailureInjectionWiring:
         from unittest.mock import patch
         from scripts.run_ablation import _run_distributed, AblationRunConfig
 
-        with patch("scripts.multi_vm_runner.run_single") as mock_run:
+        with patch("scripts.multi_vm_runner.run_single") as mock_run, \
+             patch("scripts.multi_vm_runner.assert_containers_exist"):
             run = AblationRunConfig(
                 scenario_name="sat-10",
                 strategy="rr-global",
@@ -422,7 +425,8 @@ class TestFailureInjectionWiring:
         from unittest.mock import patch
         from scripts.run_ablation import _run_distributed, AblationRunConfig
 
-        with patch("scripts.multi_vm_runner.run_single") as mock_run:
+        with patch("scripts.multi_vm_runner.run_single") as mock_run, \
+             patch("scripts.multi_vm_runner.assert_containers_exist"):
             run = AblationRunConfig(
                 scenario_name="heterogeneous",
                 strategy="market-quad",
@@ -445,7 +449,8 @@ class TestFailureInjectionWiring:
         from unittest.mock import patch
         from scripts.run_ablation import _run_distributed, AblationRunConfig
 
-        with patch("scripts.multi_vm_runner.run_single") as mock_run:
+        with patch("scripts.multi_vm_runner.run_single") as mock_run, \
+             patch("scripts.multi_vm_runner.assert_containers_exist"):
             run = AblationRunConfig(
                 scenario_name="sat-10",
                 strategy="oracle-global",
@@ -473,7 +478,8 @@ class TestFailurePropagation:
         from unittest.mock import patch
         from scripts.run_ablation import _run_distributed, AblationRunConfig
 
-        with patch("scripts.multi_vm_runner.run_single") as mock_run:
+        with patch("scripts.multi_vm_runner.run_single") as mock_run, \
+             patch("scripts.multi_vm_runner.assert_containers_exist"):
             mock_run.return_value = {
                 "run_id": "test", "status": "failed",
                 "error": "federation_timeout",
@@ -497,7 +503,8 @@ class TestFailurePropagation:
         from unittest.mock import patch
         from scripts.run_ablation import _run_distributed, AblationRunConfig
 
-        with patch("scripts.multi_vm_runner.run_single") as mock_run:
+        with patch("scripts.multi_vm_runner.run_single") as mock_run, \
+             patch("scripts.multi_vm_runner.assert_containers_exist"):
             mock_run.return_value = {"run_id": "test", "status": "completed"}
             run = AblationRunConfig(
                 scenario_name="sat-10",
@@ -515,7 +522,8 @@ class TestFailurePropagation:
         from unittest.mock import patch
         from scripts.run_ablation import _run_distributed, AblationRunConfig
 
-        with patch("scripts.multi_vm_runner.run_single") as mock_run:
+        with patch("scripts.multi_vm_runner.run_single") as mock_run, \
+             patch("scripts.multi_vm_runner.assert_containers_exist"):
             mock_run.return_value = None  # dry-run returns None
             run = AblationRunConfig(
                 scenario_name="sat-10",
@@ -533,7 +541,8 @@ class TestFailurePropagation:
         from unittest.mock import patch
         from scripts.run_market import _run_distributed, MarketRunConfig
 
-        with patch("scripts.multi_vm_runner.run_single") as mock_run:
+        with patch("scripts.multi_vm_runner.run_single") as mock_run, \
+             patch("scripts.multi_vm_runner.assert_containers_exist"):
             mock_run.return_value = {
                 "run_id": "test", "status": "failed",
                 "error": "federation_timeout",
