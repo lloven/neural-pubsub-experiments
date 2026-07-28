@@ -10,6 +10,16 @@ x-worker-common: &worker-common
   image: neural-pubsub:latest
   network_mode: host
   restart: unless-stopped
+  ulimits:
+    # /execute holds a connection for the whole downstream chain, so every
+    # in-flight stage costs an fd. With 48 workers, a 200-connection outbound
+    # pool, inbound workload connections and a 48-way health sweep, the
+    # default 1024 sits inside the working set: at lambda=10 the broker
+    # emitted 9,237 "socket.accept() out of system resource" errors and one
+    # run produced no output at all. The host's hard limit is 524288.
+    nofile:
+      soft: 65536
+      hard: 65536
   environment:
     # Compose only injects what a service declares. Without this, a value set
     # in the --env-file is available for ${...} interpolation in this file but
@@ -21,6 +31,16 @@ services:
   broker:
     image: neural-pubsub:latest
     network_mode: host
+    ulimits:
+      # /execute holds a connection for the whole downstream chain, so every
+      # in-flight stage costs an fd. With 48 workers, a 200-connection outbound
+      # pool, inbound workload connections and a 48-way health sweep, the
+      # default 1024 sits inside the working set: at lambda=10 the broker
+      # emitted 9,237 "socket.accept() out of system resource" errors and one
+      # run produced no output at all. The host's hard limit is 524288.
+      nofile:
+        soft: 65536
+        hard: 65536
     volumes:
       - ../results:/results
     entrypoint:
