@@ -540,8 +540,8 @@ class BaseBroker(abc.ABC):
             # broker inherits the fix instead of one remembering it.
             broker._http_client = httpx.AsyncClient(
                 limits=httpx.Limits(
-                    max_connections=200,
-                    max_keepalive_connections=100,
+                    max_connections=1000,
+                    max_keepalive_connections=500,
                 ),
             )
             if broker.transport == "kafka" and broker.kafka_bootstrap:

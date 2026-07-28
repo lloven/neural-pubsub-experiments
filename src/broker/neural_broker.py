@@ -1417,8 +1417,8 @@ class NeuralBroker:
             # checks compete for connections.
             self._http_client = httpx.AsyncClient(
                 limits=httpx.Limits(
-                    max_connections=200,
-                    max_keepalive_connections=100,
+                    max_connections=1000,
+                    max_keepalive_connections=500,
                 ),
             )
             if self.config.transport == "kafka" and self.config.kafka_bootstrap:

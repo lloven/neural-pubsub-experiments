@@ -25,8 +25,15 @@ import pytest
 
 # Sized to the largest fleet these brokers run: 48 workers, each pipeline
 # holding several connections concurrently, plus a 48-way probe sweep.
-MIN_MAX_CONNECTIONS = 200
-MIN_KEEPALIVE = 100
+# Sized to the CONTESTED regime, which is where the campaign's hypotheses live.
+# At lambda=10 the fleet holds ~30 pipelines in flight, each pinning 8 stage
+# connections for the whole downstream chain: 240 concurrent, plus a 48-way
+# health sweep = 288 against the previous ceiling of 200. The rr-randomised cell
+# died there -- 802 PoolTimeouts and no output file -- because interleaved
+# routing spreads a pipeline's stages across all four hosts, so keepalive reuse
+# collapses exactly when demand peaks.
+MIN_MAX_CONNECTIONS = 1000
+MIN_KEEPALIVE = 500
 
 
 def _limits_of(client: httpx.AsyncClient) -> httpx.Limits:
