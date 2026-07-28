@@ -27,17 +27,42 @@ logger = logging.getLogger(__name__)
 EVICTION_QUORUM_FRACTION = 0.25
 
 
-def is_worker_fault(exc: BaseException) -> bool:
-    """Whether a failed probe is evidence about the WORKER.
+#: Failures that are positive evidence the worker is unreachable or rejecting.
+#: An ALLOWLIST, deliberately. The first version of this predicate was
+#: ``not isinstance(exc, httpx.PoolTimeout)`` -- a blocklist, which evicts on any
+#: failure nobody has thought to exclude yet, and which duly evicted live workers
+#: on ``ReadError`` and ``RemoteProtocolError`` while no worker process ever died
+#: (0 container restarts across four hosts for an entire campaign). A blocklist
+#: grows forever; an allowlist is bounded by what actually counts as evidence.
+WORKER_FAULTS: tuple[type[BaseException], ...] = (
+    httpx.ConnectError,        # refused / no route -- the worker is not there
+    httpx.ConnectTimeout,      # unreachable within the connect budget
+    httpx.HTTPStatusError,     # it answered, and the answer was an error
+)
 
-    A pool timeout means this broker could not obtain a connection from its own
-    pool. That is a statement about the broker's resources, not the worker's
-    liveness, but it arrives through the same ``except`` clause as a refused
-    connection. Because every probe in a sweep shares one pool, exhaustion
-    makes them fail together -- perfectly correlated across exactly the
-    population the check is supposed to discriminate within.
+
+def is_worker_fault(exc: BaseException) -> bool:
+    """Whether a failed request is evidence about the WORKER, not the transport.
+
+    Two failure classes reach this through the same ``except`` clause and neither
+    says anything about worker liveness:
+
+    * **Pool exhaustion.** A pool timeout means this broker could not obtain a
+      connection from its own pool -- a statement about the broker's resources.
+      Every probe in a sweep shares one pool, so exhaustion makes them fail
+      together, perfectly correlated across exactly the population the check is
+      supposed to discriminate within.
+
+    * **A broken connection mid-request.** ``ReadError`` and
+      ``RemoteProtocolError`` are what a recycled or reset keepalive looks like,
+      and ``/execute`` is the request most exposed to one: it does not return
+      until the whole downstream chain completes, seconds later.
+
+    Deciding that a worker is actually gone is the health check's job. It probes
+    with a short request, where these races do not arise, and it requires
+    consecutive failures before acting.
     """
-    return not isinstance(exc, httpx.PoolTimeout)
+    return isinstance(exc, WORKER_FAULTS)
 
 
 def evictable(proposed: list[str], total: int) -> list[str]:

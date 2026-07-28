@@ -110,3 +110,55 @@ class TestReRegistration:
             "readmission must clear the failure count, or the worker is "
             "evicted again on the next failed probe"
         )
+
+
+class TestOnlyPositiveEvidenceEvicts:
+    """A transport error mid-request is not evidence the worker is gone.
+
+    `is_worker_fault` was written as "everything except PoolTimeout", which is a
+    blocklist: it evicts on any failure nobody has thought to exclude yet. Live
+    campaign logs then showed workers evicted on `ReadError` and
+    `RemoteProtocolError` while **no worker process ever died** -- 0 container
+    restarts across all four hosts for the whole campaign.
+
+    Both errors are what a broken *connection* looks like, and `/execute` is
+    exactly the request most exposed to one: it does not return until the whole
+    downstream chain completes, seconds later, which is when a keepalive
+    connection is most likely to be recycled or reset by either end.
+
+    So the predicate is inverted to an allowlist. Eviction requires positive
+    evidence the worker is unreachable or rejecting -- a refused connection or an
+    error status. Everything else re-places the stage and leaves the registry
+    alone; deciding liveness is the health check's job, and it probes with a
+    short request where these races do not arise.
+
+    A blocklist grows forever. An allowlist is bounded by what actually counts
+    as evidence.
+    """
+
+    @pytest.mark.parametrize("exc", [
+        httpx.ReadError("peer closed"),
+        httpx.RemoteProtocolError("server disconnected"),
+        httpx.WriteError("broken pipe"),
+        httpx.PoolTimeout("pool"),
+    ])
+    def test_transport_failures_do_not_evict(self, exc):
+        b = _broker()
+        assert not b._is_worker_fault(exc), (
+            f"{type(exc).__name__} evicted a live worker; the campaign lost "
+            f"70% of its runs to exactly this"
+        )
+
+    @pytest.mark.parametrize("exc", [
+        httpx.ConnectError("connection refused"),
+        httpx.ConnectTimeout("unreachable"),
+    ])
+    def test_unreachability_still_evicts(self, exc):
+        b = _broker()
+        assert b._is_worker_fault(exc)
+
+    def test_an_error_status_still_evicts(self):
+        b = _broker()
+        resp = httpx.Response(503, request=httpx.Request("GET", "http://w/health"))
+        assert b._is_worker_fault(
+            httpx.HTTPStatusError("boom", request=resp.request, response=resp))
