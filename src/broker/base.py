@@ -600,6 +600,17 @@ class BaseBroker(abc.ABC):
                     )
                 del broker._workers[node_id]
                 broker._on_worker_change()
+                # WARNING, not INFO: this is the third and last path that can
+                # remove a worker, and it was the only silent one. Fleet size
+                # is the denominator of what a campaign measures, so every
+                # removal must name the worker and the resulting size -- see
+                # health_safety.evict_for_dispatch_failure for the same rule at
+                # the dispatch site.
+                logger.warning(
+                    "Worker '%s' deregistered via DELETE /register. Fleet is "
+                    "now %d. The placement rotation has been rebuilt.",
+                    node_id, len(broker._workers),
+                )
             return {"status": "deregistered", "node_id": node_id}
 
         @app.post("/publish", response_model=PublishResponse)
