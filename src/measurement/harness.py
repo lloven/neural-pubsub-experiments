@@ -568,6 +568,13 @@ class MetricsCollector:
                 "routing_accuracy_f1",
             ]
             + [f"stage_{sid}_ms" for sid in all_stage_ids]
+            # WHERE each stage ran, beside how long it took. The heterogeneity
+            # campaign's primary estimand is the fraction of ASSIGNMENTS landing
+            # on a given worker class; without this column every analysis has to
+            # infer the class from the duration, which is a different quantity
+            # and fails wherever the two classes overlap or one is absent.
+            # PipelineTrace.placement already holds it on every dispatch.
+            + [f"worker_{sid}" for sid in all_stage_ids]
         )
 
         # Compute completion rate
@@ -619,6 +626,7 @@ class MetricsCollector:
                 }
                 for sid in all_stage_ids:
                     row[f"stage_{sid}_ms"] = stage_lats.get(sid, "")
+                    row[f"worker_{sid}"] = t.placement.get(sid, "")
                 writer.writerow(row)
 
     async def export_json(self, path: str) -> None:
