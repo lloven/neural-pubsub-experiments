@@ -364,12 +364,45 @@ _RSYNC_EXCLUDES = [
 ]
 
 
+def _write_deploy_marker(dry_run: bool = False) -> str:
+    """Record the source commit so an rsynced platform can be identified.
+
+    Clusters are populated by rsync, never by git push, so the copy on a VM has
+    no history. Without a marker, a study repo running ON a VM cannot verify it
+    is executing against its pinned platform -- and the check that exists to
+    make a campaign reproducible would have to be skipped there.
+    """
+    import subprocess as _sp
+    root = Path(__file__).parent.parent
+    try:
+        out = _sp.run(["git", "rev-parse", "HEAD"], cwd=root,
+                      capture_output=True, text=True).stdout
+        sha = out.strip() if isinstance(out, str) else ""
+    except Exception:                                   # noqa: BLE001
+        sha = ""
+    # Never let recording identity break a deploy: a missing marker degrades
+    # the pin check to "cannot verify", which the caller already handles.
+    if sha and not dry_run:
+        try:
+            (root / ".deployed-commit").write_text(sha + "\n")
+        except OSError:
+            pass
+    return sha
+
+
 def deploy_code(dry_run: bool = False) -> None:
     """Rsync the codebase from the local VM to all remote VMs.
 
     Skips the local VM (detected via is_local_vm).  Excludes .git,
     results, and caches to keep the transfer fast.
     """
+    # Record the source commit before copying, so every deployed tree carries
+    # its identity. rsync moves files, not history; without this a study repo
+    # running ON a VM cannot verify it is executing against its pinned platform.
+    sha = _write_deploy_marker(dry_run=dry_run)
+    if sha:
+        logger.info("Deploy marker: %s", sha[:12])
+
     src = str(DEPLOY_DIR.parent) + "/"  # trailing slash = contents only
     for vm in VMS:
         if is_local_vm(vm):
