@@ -144,6 +144,9 @@ class BaseBroker(abc.ABC):
         # Consecutive failed health probes per worker. Owned here so
         # register_worker can clear it without depending on a subclass.
         self._worker_failures: dict[str, int] = {}
+        # Largest fleet seen. The dispatch path's eviction floor is a fraction
+        # of this rather than of the current size, which would ratchet down.
+        self._peak_fleet: int = 0
 
         self._active_pipelines: dict[str, PipelineState] = {}
         self._pipelines_lock = asyncio.Lock()
@@ -496,8 +499,9 @@ class BaseBroker(abc.ABC):
         eviction here is a measurement problem rather than a capacity one.
         """
         async with self._workers_lock:
+            self._peak_fleet = max(self._peak_fleet, len(self._workers))
             removed = health_safety.evict_for_dispatch_failure(
-                self._workers, node_id, exc)
+                self._workers, node_id, exc, peak_fleet=self._peak_fleet)
             if removed:
                 self._on_worker_change()
                 self._worker_failures.pop(node_id, None)

@@ -35,10 +35,22 @@ EVICTION_QUORUM_FRACTION = 0.25
 #: (0 container restarts across four hosts for an entire campaign). A blocklist
 #: grows forever; an allowlist is bounded by what actually counts as evidence.
 WORKER_FAULTS: tuple[type[BaseException], ...] = (
-    httpx.ConnectError,        # refused / no route -- the worker is not there
-    httpx.ConnectTimeout,      # unreachable within the connect budget
+    httpx.ConnectError,        # refused / no route -- the remote ANSWERED
     httpx.HTTPStatusError,     # it answered, and the answer was an error
 )
+
+#: Deliberately NOT in the list above, and each for the same reason: they can be
+#: produced by a saturated broker against perfectly healthy workers.
+#:
+#:   PoolTimeout       -- our own pool ran dry
+#:   ReadError         -- a connection broke mid-response
+#:   RemoteProtocolError, WriteError
+#:   ConnectTimeout    -- our clock ran out. A REFUSAL is the remote host
+#:                        answering "nothing is listening"; a TIMEOUT is only
+#:                        the absence of an answer in time. At lambda=10 one run
+#:                        evicted 27 of 48 workers on ConnectTimeout, spread
+#:                        7/7/7/6 across four independent hosts -- a genuine
+#:                        worker fault does not distribute itself uniformly.
 
 
 def is_worker_fault(exc: BaseException) -> bool:
@@ -86,8 +98,24 @@ def evictable(proposed: list[str], total: int) -> list[str]:
     return list(proposed)[:cap]
 
 
+def dispatch_floor(peak_fleet: int) -> int:
+    """Fewest workers the DISPATCH path may leave behind.
+
+    The health check caps a single sweep at 25% of the fleet. The dispatch path
+    has no sweep -- it removes one worker per failed dispatch -- so the same
+    intent has to be expressed as a floor on what remains rather than a limit
+    per action. Without it the path removed 27 of 48 one at a time.
+
+    Deciding a worker is genuinely gone remains the health check's job: it
+    probes with a short request, requires consecutive failures, and is quorum
+    capped. This floor only stops the dispatch path from doing that job badly.
+    """
+    return int(peak_fleet * (1.0 - EVICTION_QUORUM_FRACTION))
+
+
 def evict_for_dispatch_failure(workers: dict, node_id: str,
-                               exc: BaseException) -> bool:
+                               exc: BaseException,
+                               peak_fleet: int | None = None) -> bool:
     """Apply the same rule at the *dispatch* failure site. Returns True if removed.
 
     The health-check loop is not the only path that deletes a worker: a failed
@@ -105,6 +133,18 @@ def evict_for_dispatch_failure(workers: dict, node_id: str,
     worse than a wrong one.
     """
     if node_id not in workers:
+        return False
+    # Quorum cap, same rule the health loop has always applied. `evictable`
+    # existed and only the health path used it, so the dispatch path could
+    # remove the fleet one worker at a time -- 27 of 48 in a single run.
+    floor = dispatch_floor(peak_fleet if peak_fleet else len(workers))
+    if len(workers) <= floor:
+        logger.error(
+            "Refusing to evict '%s': %d workers remain and the dispatch path "
+            "may not take the fleet below %d. A correlated failure indicts the "
+            "broker; the health check owns liveness decisions.",
+            node_id, len(workers), floor,
+        )
         return False
     if not is_worker_fault(exc):
         logger.warning(

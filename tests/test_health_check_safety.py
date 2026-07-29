@@ -151,7 +151,6 @@ class TestOnlyPositiveEvidenceEvicts:
 
     @pytest.mark.parametrize("exc", [
         httpx.ConnectError("connection refused"),
-        httpx.ConnectTimeout("unreachable"),
     ])
     def test_unreachability_still_evicts(self, exc):
         b = _broker()
@@ -162,3 +161,53 @@ class TestOnlyPositiveEvidenceEvicts:
         resp = httpx.Response(503, request=httpx.Request("GET", "http://w/health"))
         assert b._is_worker_fault(
             httpx.HTTPStatusError("boom", request=resp.request, response=resp))
+
+
+class TestConnectTimeoutIsAmbiguousToo:
+    """A timeout is our clock running out; a refusal is the worker answering.
+
+    At lambda=10 a run evicted 27 of 48 workers on ConnectTimeout and the fleet
+    fell to 21. The evictions were spread evenly across all four domains --
+    7/7/7/6 -- which is the signature the health-check guard already exists to
+    recognise: a failure correlated across the whole population indicts the
+    checker, not the population. A genuine worker fault does not distribute
+    itself uniformly over four independent hosts.
+
+    ConnectError and ConnectTimeout are not the same evidence. A refused
+    connection is the remote host actively answering "nothing is listening".
+    A connect TIMEOUT means only that we ran out of time, which a saturated
+    broker event loop produces against perfectly healthy workers.
+
+    So ConnectTimeout joins PoolTimeout and the transport errors as
+    inconclusive, and the quorum cap -- which the health loop has had all along
+    -- is extended to the dispatch path, where 27 of 48 should never have been
+    reachable in one run.
+    """
+
+    def test_connect_timeout_does_not_evict(self):
+        b = _broker()
+        assert not b._is_worker_fault(httpx.ConnectTimeout("timed out")), (
+            "a connect timeout evicted live workers uniformly across four "
+            "domains; that pattern indicts the broker"
+        )
+
+    def test_connect_error_still_evicts(self):
+        """A refusal is the remote host answering. That is real evidence."""
+        b = _broker()
+        assert b._is_worker_fault(httpx.ConnectError("connection refused"))
+
+    def test_the_dispatch_path_is_also_quorum_capped(self):
+        """`evictable` existed but only the health loop used it."""
+        b = _broker(48)
+        removed = 0
+        for i in range(48):
+            wid = f"d{1 + i // 12}-worker-{i % 12}"
+            if wid in b._workers:
+                import asyncio
+                if asyncio.run(b._evict_on_dispatch_failure(
+                        wid, httpx.ConnectError("refused"))):
+                    removed += 1
+        assert removed <= 12, (
+            f"the dispatch path removed {removed} of 48 workers; the health "
+            f"loop caps a sweep at 25% and this path had no cap at all"
+        )
