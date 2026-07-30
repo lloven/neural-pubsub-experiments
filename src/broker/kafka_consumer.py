@@ -28,7 +28,15 @@ import httpx
 logger = logging.getLogger(__name__)
 
 # Pipeline types used in experiments (must match workload generator).
-EXPERIMENT_TOPICS = ("cqi_prediction", "anomaly_detection", "sensor_fusion")
+# DERIVED from the pipeline registry, not maintained beside it. The broker
+# publishes to a topic named after `pipeline_type`, so any registered pipeline
+# missing here is accepted, published, and never dispatched -- 0 completions
+# with an empty error column, because nothing fails. That is exactly what
+# happened to the 8-stage O-RAN pipelines (cqi_chain, anomaly_sp,
+# ran_entangled), which were absent from the hand-written tuple this replaces.
+from src.broker.base import _PIPELINE_FACTORIES  # noqa: E402
+
+EXPERIMENT_TOPICS = tuple(sorted(_PIPELINE_FACTORIES))
 
 # Default max concurrent HTTP dispatches.
 DEFAULT_MAX_CONCURRENT = 20

@@ -1,0 +1,150 @@
+# KAFKA-transport compose for the 4-domain deployment.
+#
+# Distinct from docker-compose.vm-ablation.yaml, which is HTTP-only. Workers are
+# identical in both (they always receive /execute over HTTP); what changes is how
+# a stage assignment REACHES a worker.
+#
+# WHY THIS EXISTS
+#
+# Under HTTP the broker holds one outbound connection per in-flight stage for the
+# whole downstream chain, because /execute does not return until the chain
+# completes. That is the resource that ran out three times at lambda=10 on the
+# heterogeneous grid: file descriptors first, then the connection pool, then a
+# retry storm (1,557 dispatch failures, 777 re-dispatch failures) that the
+# substrate had no backpressure to damp -- the rho<=0.99 admission cap lives on a
+# congestion-pricing path that was never enabled.
+#
+# Under Kafka the broker publishes and returns. An in-flight stage costs a queue
+# entry rather than a held connection, and the consumer sidecar dispatches under
+# a bounded semaphore -- which IS the admission control the substrate has never
+# had. Kafka does not merely move the bottleneck; it supplies the missing bound.
+#
+# USAGE (per VM, as with the other composes):
+#   docker compose --env-file deploy/vm1-edge-du.env \
+#     -f deploy/docker-compose.vm-kafka.yaml up -d
+#
+# Only the broker host runs kafka + the sidecar; peer VMs run workers only.
+
+x-worker-common: &worker-common
+  image: neural-pubsub:latest
+  network_mode: host
+  restart: unless-stopped
+  ulimits:
+    nofile:
+      soft: 65536
+      hard: 65536
+
+services:
+  # Apache Kafka in KRaft mode: no ZooKeeper, one process, and the reference
+  # implementation of the protocol under test rather than a compatible
+  # reimplementation. Single-node is deliberate -- Kafka here is transport, not
+  # an object of study, and a replicated cluster would add failure modes the
+  # campaign is not measuring.
+  kafka:
+    image: apache/kafka:3.7.0
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: "PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://127.0.0.1:9092"
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@127.0.0.1:9093"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      CLUSTER_ID: "5L6g3nShT-eMCtK--X86sw"
+    healthcheck:
+      test: ["CMD-SHELL",
+             "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server 127.0.0.1:9092 >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 10s
+      retries: 40
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+
+  broker:
+    image: neural-pubsub:latest
+    network_mode: host
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - ../results:/results
+    entrypoint:
+      - python3
+      - -m
+      - ${BROKER_MODULE:-src.broker.static_broker}
+    environment:
+      TRANSPORT: kafka
+      KAFKA_BOOTSTRAP: "127.0.0.1:9092"
+      # Fail fast if the transport does not actually take effect. A broker that
+      # silently ran HTTP here would produce a complete, plausible corpus of the
+      # wrong experiment -- the failure shape this campaign has hit repeatedly.
+      REQUIRE_TRANSPORT: kafka
+      BROKER_DOMAIN: ${BROKER_DOMAIN}
+      BROKER_PORT: ${BROKER_PORT:-8080}
+      BROKER_ID: ${BROKER_ID:-static-${BROKER_DOMAIN}}
+      PLACEMENT: ${PLACEMENT:-round_robin}
+      RR_KEY_ORDER: ${RR_KEY_ORDER:-sorted}
+      PLACEMENT_MODE: ${PLACEMENT_MODE:-neural}
+      GOVERNANCE_ENABLED: ${GOVERNANCE_ENABLED:-true}
+      PEERS: ${PEERS:-}
+    restart: unless-stopped
+
+  # Consumes assignments from Kafka and HTTP-POSTs them to the target worker,
+  # under a bounded semaphore. Without this service, messages accumulate in
+  # Kafka and nothing ever dispatches them -- the run would produce an empty
+  # corpus rather than an error, so its absence must be loud.
+  kafka-consumer:
+    image: neural-pubsub:latest
+    network_mode: host
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    entrypoint:
+      - python3
+      - -m
+      - src.broker.kafka_consumer
+      - --kafka-bootstrap
+      - "127.0.0.1:9092"
+      - --broker-url
+      - "http://127.0.0.1:${BROKER_PORT:-8080}"
+      # Sized to the fleet, not left at a default: 48 workers with several
+      # concurrent stages each, bounded well below the point where the workers
+      # themselves stop accepting.
+      - --max-concurrent
+      - "${KAFKA_MAX_CONCURRENT:-256}"
+    restart: unless-stopped
+
+  # Worker entrypoint is copied verbatim from the ablation compose so the two
+  # deployments differ ONLY in transport. Workers always receive /execute over
+  # HTTP; Kafka changes how the assignment reaches them, not what they run.
+  worker-0:
+    <<: *worker-common
+    entrypoint:
+      - python3
+      - -m
+      - src.worker.ablation_worker
+      - --node-id=${BROKER_DOMAIN}-worker-0
+      - --domain=${BROKER_DOMAIN}
+      - --slice=${WORKER_SLICE}
+      - --broker-url=${WORKER_BROKER_URL:-http://localhost:8080}
+      - --port=8081
+      - --callback-url=http://${VM_IP:-localhost}:8081
+      - --bid-cost=${WORKER_BID_COST_MS:-100}
+      - --processing-speed=${WORKER_PROCESSING_SPEED:-1.0}

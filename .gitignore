@@ -42,3 +42,7 @@ notes/
 
 # Local VM config override (real IPs/SSH aliases)
 scripts/multi_vm_config_local.py
+
+# Deployment-state marker: which commit is live on the VM. Environment
+# state, not source -- rsync carries files, not history.
+.deployed-commit
