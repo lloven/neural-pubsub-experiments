@@ -408,11 +408,19 @@ def agentic_toolchain_4stage() -> PipelineDAG:
     """
     dag = PipelineDAG()
 
+    # SCALED to fit a worker. The measured ratios are 1.333 / 1.000 / 0.964;
+    # normalising to the tool branch put `plan` at 1.333 against the platform's
+    # unit worker capacity, so a capacity-enforcing broker could never place it
+    # -- the market arm rejected 283 of 283 publishes with HTTP 503, while the
+    # rotation broker (no feasibility check) placed it silently. Multiplying
+    # every demand by k = 0.400/1.333 preserves the ratios EXACTLY and puts the
+    # heaviest stage at 0.400, the same as cqi_chain's heaviest, so both
+    # pipelines sit in one feasibility regime.
     stages = [
-        ("plan",      "predict",         1.333, 2.0, "device"),
-        ("tool_a",    "feature_extract", 1.000, 2.0, "edge"),
-        ("tool_b",    "feature_extract", 1.000, 2.0, "edge"),
-        ("aggregate", "aggregate",       0.964, 1.0, "cloud"),
+        ("plan",      "predict",         0.4000, 2.0, "device"),
+        ("tool_a",    "feature_extract", 0.3001, 2.0, "edge"),
+        ("tool_b",    "feature_extract", 0.3001, 2.0, "edge"),
+        ("aggregate", "aggregate",       0.2893, 1.0, "cloud"),
     ]
     for sid, stype, demand, rate, domain in stages:
         dag.add_stage(Stage(sid, stype, demand, rate, metadata={"domain": domain}))
