@@ -16,6 +16,17 @@ x-worker-common: &worker-common
   image: neural-pubsub:latest
   network_mode: host
   restart: unless-stopped
+  environment:
+    # Rung-3 compute backend. Declared here because an env var that reaches
+    # docker compose but is not declared in the service's environment block
+    # never reaches the container -- the WORKER_PROCESSING_SPEED drop, at
+    # deployment time. Interpolated with inert defaults: unset, every value
+    # renders the sleep backend and every previously collected run reproduces.
+    - WORKER_COMPUTE_BACKEND=${WORKER_COMPUTE_BACKEND:-sleep}
+    - WORKER_INFERENCE_ENDPOINT=${WORKER_INFERENCE_ENDPOINT:-}
+    - WORKER_INFERENCE_MODEL=${WORKER_INFERENCE_MODEL:-}
+    - WORKER_INFERENCE_TOKENS_PER_DEMAND=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}
+    - WORKER_INFERENCE_TIMEOUT_S=${WORKER_INFERENCE_TIMEOUT_S:-120.0}
   ulimits:
     # /execute holds a connection for the whole downstream chain, so every
     # in-flight stage costs an fd. With 48 workers, a 200-connection outbound

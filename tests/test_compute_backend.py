@@ -260,3 +260,27 @@ class TestBackendReachesTheCSV:
         asyncio.run(scenario())
         (row,) = list(csvmod.DictReader(open(tmp_path / "out.csv")))
         assert row["backend_plan"] == "endpoint"
+
+
+class TestComposeDeclaresTheInferenceEnv:
+    """A value that reaches docker compose but is not declared in the service's
+    environment block never reaches the container -- the WORKER_PROCESSING_SPEED
+    drop, at deployment time. The five inference vars must be declared with
+    inert defaults in the worker template of the campaign compose file."""
+
+    def test_worker_common_declares_all_five(self):
+        import pathlib
+        text = (pathlib.Path(__file__).resolve().parents[1]
+                / "deploy" / "docker-compose.vm-ablation.yaml").read_text()
+        for var, default in (
+            ("WORKER_COMPUTE_BACKEND", "sleep"),
+            ("WORKER_INFERENCE_ENDPOINT", ""),
+            ("WORKER_INFERENCE_MODEL", ""),
+            ("WORKER_INFERENCE_TOKENS_PER_DEMAND", "256.0"),
+            ("WORKER_INFERENCE_TIMEOUT_S", "120.0"),
+        ):
+            needle = f"{var}=${{{var}:-{default}}}"
+            assert needle in text, (
+                f"compose must declare {needle}; without it the var reaches "
+                f"compose and dies there"
+            )
