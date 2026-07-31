@@ -43,6 +43,12 @@ class RegisterRequest(BaseModel):
     capacity: float
     url: str = ""  # Optional; workers may omit if they call from their own URL
     bid_cost_ms: float = 0.0  # Market-mode: advertised processing cost per stage (ms)
+    # Processing-TIME multiplier (m=2.0 -> stages take twice as long). Optional
+    # and inert at its default: only the capacity-aware placement mode reads
+    # it, and a fleet that omits it reproduces the nominal-capacity topology
+    # exactly. The broker otherwise never learns m -- the market's bid folds it
+    # together with a per-domain base and cannot be inverted.
+    processing_speed: float = 1.0
 
 
 class RegisterResponse(BaseModel):
@@ -97,6 +103,9 @@ class WorkerInfo:
     url: str
     current_load: float = 0.0
     bid_cost_ms: float = 0.0  # Market-mode: advertised processing cost per stage (ms)
+    # See RegisterRequest.processing_speed. Default 1.0 keeps every existing
+    # placement mode's view of the fleet unchanged.
+    processing_speed: float = 1.0
 
 
 @dataclass

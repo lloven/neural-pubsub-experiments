@@ -337,6 +337,12 @@ class Worker:
             # worker bids 2x → its domain becomes more expensive → market
             # routes to cheaper (faster) domains.
             "bid_cost_ms": self.config.bid_cost_ms * self.config.processing_speed,
+            # Arm B1: report the multiplier itself, not only its effect on the
+            # bid. The bid folds m together with a per-domain base and cannot
+            # be inverted, so a capacity-aware placement rule cannot recover m
+            # from it. Only the capacity_aware mode reads this; every other
+            # mode's view of the fleet is unchanged.
+            "processing_speed": self.config.processing_speed,
         }
         if self.config.callback_url:
             payload["url"] = self.config.callback_url

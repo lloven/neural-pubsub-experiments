@@ -79,6 +79,31 @@ from src.pipeline.dag import PipelineDAG
 logger = logging.getLogger(__name__)
 
 
+def effective_capacity(worker) -> float:
+    """Capacity discounted by how slowly this worker actually computes.
+
+    The optimiser's objective ranks workers by nominal ``capacity``, which
+    under capacity heterogeneity is not the capacity that decides how long a
+    stage takes: a worker with a processing-TIME multiplier ``m`` needs ``m``
+    times as long for the same demand, so the capacity it effectively offers is
+    ``capacity / m``. Arm B1 supplies exactly this one variable and changes
+    nothing else, so that the optimiser's measured failure can be attributed to
+    the omission rather than to the arm being a strawman.
+
+    The division is the sign that matters: ``m = 2.0`` (slow) must REDUCE
+    effective capacity. Multiplying instead would build a slower-is-better
+    optimiser and the arm would measure the wrong thing.
+    """
+    m = getattr(worker, "processing_speed", 1.0)
+    if m <= 0.0:
+        raise ValueError(
+            f"processing_speed must be positive, got {m!r} for worker "
+            f"{getattr(worker, 'node_id', '?')!r}: a non-positive multiplier "
+            f"has no physical reading and would divide by zero."
+        )
+    return worker.capacity / m
+
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -374,12 +399,20 @@ class NeuralBroker:
         It is not async-safe by itself; callers must hold ``_workers_lock``
         or ensure single-threaded access.
         """
+        # Arm B1: the capacity-aware mode is the ONLY one that sees effective
+        # capacity. Every other mode keeps the nominal view it has always had,
+        # so their corpora remain reproducible from their own pins.
+        capacity_of = (
+            effective_capacity
+            if self.config.placement_mode == "capacity_aware"
+            else (lambda w: w.capacity)
+        )
         nodes = [
             ExecutionUnit(
                 node_id=w.node_id,
                 domain_id=w.domain_id,
                 slice_id=w.slice_id,
-                capacity=w.capacity,
+                capacity=capacity_of(w),
                 current_load=w.current_load,
             )
             for w in self._workers.values()
@@ -1691,6 +1724,7 @@ class NeuralBroker:
                     current_load=0.0,
                     url=worker_url,
                     bid_cost_ms=req.bid_cost_ms,
+                    processing_speed=req.processing_speed,
                 )
                 self._rebuild_topology()
 
@@ -2139,11 +2173,13 @@ def _parse_args() -> argparse.Namespace:
         default=os.environ.get("PLACEMENT_MODE", "neural"),
         choices=[
             "neural", "market", "locality", "latency", "spillover",
-            "sharded_oracle",
+            "sharded_oracle", "capacity_aware",
         ],
         help="Placement strategy: neural (S3), market (price-based), "
         "locality (local-only), latency (greedy), spillover (local+overflow), "
-        "sharded_oracle (4-broker centralised, designated coordinator).",
+        "sharded_oracle (4-broker centralised, designated coordinator), "
+        "capacity_aware (the neural objective over EFFECTIVE capacity, "
+        "capacity/m, rather than nominal capacity).",
     )
     parser.add_argument(
         "--wan-cost",
