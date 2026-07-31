@@ -387,6 +387,44 @@ def cqi_prediction_chain_8stage() -> PipelineDAG:
     return dag
 
 
+def agentic_toolchain_4stage() -> PipelineDAG:
+    """4-stage LLM tool-use agent, from an instrumented real execution.
+
+    plan (device) -> {tool_a, tool_b} (edge, parallel) -> aggregate (cloud):
+    the canonical tool-using pattern, series-parallel, fan-out two.
+
+    Demands are the MEASURED per-stage wall-clock of a real multi-step agent
+    (mistral-7b-instruct-q4, 5 tasks), normalised to the tool branch:
+
+        plan 1354.3 ms -> 1.333    tool 1016.3 ms -> 1.000
+        aggregate 980.0 ms -> 0.964
+
+    They are deliberately NOT the token counts of the same profile. Tokens and
+    wall-clock are anti-correlated here: the aggregate stage reads the longest
+    prompt (163 tokens against plan's 80) and is the FASTEST, because prompt
+    ingestion is cheap and it emits a short synthesis. A worker whose compute is
+    a sleep would, on token weights, spend the most time exactly where the real
+    agent spends the least.
+    """
+    dag = PipelineDAG()
+
+    stages = [
+        ("plan",      "predict",         1.333, 2.0, "device"),
+        ("tool_a",    "feature_extract", 1.000, 2.0, "edge"),
+        ("tool_b",    "feature_extract", 1.000, 2.0, "edge"),
+        ("aggregate", "aggregate",       0.964, 1.0, "cloud"),
+    ]
+    for sid, stype, demand, rate, domain in stages:
+        dag.add_stage(Stage(sid, stype, demand, rate, metadata={"domain": domain}))
+
+    dag.add_edge(Edge("plan", "tool_a", latency_bound=30.0))
+    dag.add_edge(Edge("plan", "tool_b", latency_bound=30.0))
+    dag.add_edge(Edge("tool_a", "aggregate", latency_bound=30.0))
+    dag.add_edge(Edge("tool_b", "aggregate", latency_bound=30.0))
+
+    return dag
+
+
 def ran_anomaly_detection_8stage() -> PipelineDAG:
     """8-stage RAN anomaly detection (series-parallel, gamma=0).
 

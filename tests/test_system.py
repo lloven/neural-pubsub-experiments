@@ -271,12 +271,23 @@ def _read_csv(path: Path) -> tuple[list[str], list[dict[str, str]]]:
     return fieldnames, rows
 
 
-def _fix_permissions(results_dir: Path) -> None:
-    """Make Docker-written files readable by host user."""
+def _fix_permissions(target: Path) -> None:
+    """Make ONE Docker-written file readable by the host user.
+
+    This used to ``chmod -R`` the whole project ``results/`` tree, because the
+    compose file hard-mounts ``./results:/app/results`` and the tests therefore
+    write into the shared corpus. That cost is O(corpus): once the campaign had
+    accumulated a few thousand CSVs, the recursive chmod over a virtiofs mount
+    ran past the 30 s timeout and every system test failed with
+    ``TimeoutExpired`` -- a working substrate reported as broken, on a clock
+    that only ever gets worse as more runs land.
+
+    Only the file just written needs its mode fixed, so chmod exactly that one.
+    """
     subprocess.run(
         ["docker", "run", "--rm",
-         "-v", f"{results_dir.resolve()}:/data",
-         "alpine", "chmod", "-R", "a+rw", "/data"],
+         "-v", f"{target.parent.resolve()}:/data",
+         "alpine", "chmod", "a+rw", f"/data/{target.name}"],
         capture_output=True, timeout=30, check=False,
     )
 
@@ -325,7 +336,7 @@ class TestBaselineProducesCSV:
             )
 
             # Fix permissions so we can read Docker-written files
-            _fix_permissions(host_results)
+            _fix_permissions(host_csv)
 
             # Verify CSV exists
             assert host_csv.exists(), (
@@ -501,7 +512,7 @@ class TestFailureInjectionProducesFailures:
                     break
                 time.sleep(3)
 
-            _fix_permissions(host_results)
+            _fix_permissions(host_csv)
 
             # CSV should exist (workload completed)
             assert host_csv.exists(), (
@@ -652,7 +663,7 @@ class TestSeedDeterminism:
                     results_dir=host_results,
                     timeout_s=_TEST_DURATION_S + 120,
                 )
-                _fix_permissions(host_results)
+                _fix_permissions(host_csv)
 
                 assert host_csv.exists(), f"CSV not produced for run {run_idx}"
                 _, rows = _read_csv(host_csv)
@@ -725,7 +736,7 @@ class TestCSVSchemaConsistencyAcrossPhases:
                     results_dir=host_results,
                     timeout_s=_TEST_DURATION_S + 120,
                 )
-                _fix_permissions(host_results)
+                _fix_permissions(host_csv)
 
                 assert host_csv.exists(), f"CSV not produced for {label} config"
                 fieldnames, _ = _read_csv(host_csv)

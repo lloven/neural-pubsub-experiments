@@ -48,6 +48,7 @@ from src.pipeline.patterns import (
     ran_anomaly_detection_8stage,
     ran_intelligence_suite_8stage,
     sensor_fusion_pipeline,
+    agentic_toolchain_4stage,
 )
 
 logger = logging.getLogger(__name__)
@@ -82,6 +83,8 @@ _PIPELINE_FACTORIES: dict[str, Any] = {
     ),
     # 8-stage O-RAN pipelines (Tier 2 market experiments)
     "cqi_chain": lambda cfg: cqi_prediction_chain_8stage(),
+    # 4-stage tool-use agent with measured per-stage demands (see patterns.py).
+    "agentic_sp": lambda cfg: agentic_toolchain_4stage(),
     "anomaly_sp": lambda cfg: ran_anomaly_detection_8stage(),
     "ran_entangled": lambda cfg: ran_intelligence_suite_8stage(),
 }
