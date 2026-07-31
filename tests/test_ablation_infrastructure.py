@@ -80,7 +80,7 @@ class TestAblationComposeFile:
         """
         from pathlib import Path
         content = Path("deploy/docker-compose.vm-ablation.yaml").read_text()
-        assert "MARKET_LOAD_AWARE=true" in content, (
+        assert "MARKET_LOAD_AWARE=${MARKET_LOAD_AWARE:-true}" in content, (
             "Ablation compose must set MARKET_LOAD_AWARE=true in environment"
         )
 
@@ -102,7 +102,7 @@ class TestAblationComposeFile:
         """
         from pathlib import Path
         content = Path("deploy/docker-compose.vm-ablation.yaml").read_text()
-        assert "DYNAMIC_BIDDING=true" in content
+        assert "DYNAMIC_BIDDING=${DYNAMIC_BIDDING:-true}" in content
 
     def test_main_compose_does_not_enable_dynamic_bidding(self):
         """Main campaign compose must NOT enable dynamic bidding."""

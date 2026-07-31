@@ -58,12 +58,20 @@ services:
       - BROKER_MODULE=${BROKER_MODULE:-src.broker.neural_broker}
       - RR_KEY_ORDER=${RR_KEY_ORDER:-sorted}
       - GOVERNANCE_ENABLED=${GOVERNANCE_ENABLED:-false}
-      # ABLATION: enable load-aware placement + dynamic congestion pricing
-      # via env vars. Must NOT be CLI flags because StaticBroker (rr-global)
-      # rejects unknown argparse flags. NeuralBroker reads these env vars
-      # as defaults for its CLI options.
-      - MARKET_LOAD_AWARE=true
-      - DYNAMIC_BIDDING=true
+      # ABLATION: load-aware placement + dynamic congestion pricing.
+      # Must NOT be CLI flags because StaticBroker (rr-global) rejects unknown
+      # argparse flags. NeuralBroker reads these env vars as defaults for its
+      # CLI options.
+      #
+      # Interpolated, not literal. These were pinned to `true` here, which wins
+      # over anything the caller exports, so the pricing term could not be
+      # ablated without editing the platform -- the same defect class as
+      # WORKER_PROCESSING_SPEED, and for the same reason: a value documented as
+      # reachable from outside that a compose file quietly fixes. Unset, both
+      # still render `true`, so every run already collected from this file is
+      # reproduced exactly.
+      - MARKET_LOAD_AWARE=${MARKET_LOAD_AWARE:-true}
+      - DYNAMIC_BIDDING=${DYNAMIC_BIDDING:-true}
       - PLACEMENT_MODE=${PLACEMENT_MODE:-neural}
       - PLACEMENT=${PLACEMENT:-round_robin}
       - WAN_COST_MS=${WAN_COST_MS:-0}
