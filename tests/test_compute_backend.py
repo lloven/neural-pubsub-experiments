@@ -105,6 +105,45 @@ class TestEnvPlumbing:
         assert args.compute_backend == "sleep"
 
 
+class TestBackendIsRecorded:
+    """Which backend actually served a stage must be in the result.
+
+    A rung-3 run's admissibility turns on "no stage fell back to sleep", and a
+    silent fallback would otherwise masquerade as a fast tier -- exactly the
+    kind of thing that reads as a placement finding. The field records what
+    EXECUTED, so it is set on the path taken, not copied from config.
+    """
+
+    def test_sleep_backend_is_recorded(self):
+        worker = Worker(_config())
+        with patch("asyncio.sleep", new=AsyncMock()):
+            result = asyncio.run(worker.execute_stage(_assignment()))
+        assert result.compute_backend == "sleep"
+
+    def test_endpoint_backend_is_recorded(self):
+        worker = Worker(_config(
+            compute_backend="endpoint",
+            inference_endpoint="http://localhost:8971",
+        ))
+        with patch.object(Worker, "_infer", new=AsyncMock()):
+            result = asyncio.run(worker.execute_stage(_assignment()))
+        assert result.compute_backend == "endpoint"
+
+    def test_backend_survives_the_wire_model(self):
+        from src.worker.worker import StageResultModel
+        worker = Worker(_config(
+            compute_backend="endpoint",
+            inference_endpoint="http://localhost:8971",
+        ))
+        with patch.object(Worker, "_infer", new=AsyncMock()):
+            result = asyncio.run(worker.execute_stage(_assignment()))
+        wire = StageResultModel(**{
+            k: v for k, v in vars(result).items()
+            if k in StageResultModel.model_fields
+        })
+        assert wire.compute_backend == "endpoint"
+
+
 class TestEndpointBackend:
     def test_endpoint_backend_infers_instead_of_sleeping(self):
         worker = Worker(_config(

@@ -246,6 +246,11 @@ class StageResult:
     output_data: bytes = field(default_factory=bytes)
     success: bool = True
     error: Optional[str] = None
+    # Which backend ACTUALLY served this stage. Set on the path taken, not
+    # copied from config: a rung-3 run's admissibility turns on "no stage fell
+    # back to sleep", and a silent fallback would otherwise look like a fast
+    # tier and read as a placement finding.
+    compute_backend: str = "sleep"
 
 
 # ---------------------------------------------------------------------------
@@ -273,6 +278,7 @@ class StageResultModel(BaseModel):
     output_data: bytes = b""
     success: bool = True
     error: Optional[str] = None
+    compute_backend: str = "sleep"
 
 
 class HealthModel(BaseModel):
@@ -558,9 +564,11 @@ class Worker:
         start_time = time.time()
         error: Optional[str] = None
         success = True
+        backend_used = self.config.compute_backend
 
         try:
             if self.config.compute_backend == "endpoint":
+                backend_used = "endpoint"
                 logger.debug(
                     "Executing stage '%s' (pipeline=%s, demand=%.3f) as inference.",
                     assignment.stage_id,
@@ -569,6 +577,7 @@ class Worker:
                 )
                 await self._infer(assignment)
             else:
+                backend_used = "sleep"
                 logger.debug(
                     "Executing stage '%s' (pipeline=%s, demand=%.3f, sleep=%.3f s).",
                     assignment.stage_id,
@@ -602,6 +611,7 @@ class Worker:
             output_data=b"",
             success=success,
             error=error,
+            compute_backend=backend_used,
         )
 
         # Sharded-oracle: if the dispatcher specified an explicit
