@@ -42,3 +42,9 @@ notes/
 
 # Local VM config override (real IPs/SSH aliases)
 scripts/multi_vm_config_local.py
+
+# Deploy-time identity marker written by deploy_code(); it exists so an
+# rsynced platform (which has files but no history) can prove which commit it
+# came from. In a real checkout git history is the authority, so the marker is
+# an artifact here and must not make the tree read as dirty to the pin gate.
+.deployed-commit
