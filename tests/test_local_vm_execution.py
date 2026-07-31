@@ -51,6 +51,32 @@ class TestLocalVmDetection:
         with patch("socket.gethostname", return_value=VMS[0].name):
             assert is_local_vm(VMS[0], local_vm_override=None) is True
 
+    def test_local_when_own_ip_matches_ssh_host(self):
+        """In-cluster configs address every VM by IP, including the local one.
+
+        The orchestrator's own hostname matches neither the config's ``name``
+        (``vm1``) nor its ``ssh_host`` (an IP), so hostname comparison alone
+        reports the local VM as remote -- and collection then rsyncs
+        ``results/`` into a destination nested inside it.
+        """
+        from scripts.multi_vm_runner import is_local_vm
+        with patch("socket.gethostname", return_value="orchestrator-host"), \
+             patch("scripts.multi_vm_runner._source_ip_for",
+                   return_value=VMS[0].ssh_host):
+            assert is_local_vm(VMS[0]) is True
+
+    def test_not_local_when_own_ip_differs(self):
+        from scripts.multi_vm_runner import is_local_vm
+        with patch("socket.gethostname", return_value="orchestrator-host"), \
+             patch("scripts.multi_vm_runner._source_ip_for",
+                   return_value="10.0.0.9"):
+            assert is_local_vm(VMS[1]) is False
+
+    def test_unresolvable_ssh_alias_is_not_local(self):
+        """A laptop config's SSH aliases do not resolve; that is not localness."""
+        from scripts.multi_vm_runner import _source_ip_for
+        assert _source_ip_for("no-such-host.invalid") is None
+
 
 # ---------------------------------------------------------------------------
 # Task 1.2: _exec dispatch

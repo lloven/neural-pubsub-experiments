@@ -77,6 +77,22 @@ _LOCAL_VM_OVERRIDE: str | None = None
 import socket
 
 
+def _source_ip_for(host: str) -> str | None:
+    """Local address the kernel would use to reach *host*, or None.
+
+    Equals *host* itself exactly when *host* is one of this machine's own
+    addresses. The UDP "connect" sends no packet -- it only asks the routing
+    table -- so this costs nothing and needs no reachability. Returns None for
+    an SSH alias or any name that does not resolve.
+    """
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect((host, 22))
+            return sock.getsockname()[0]
+    except OSError:
+        return None
+
+
 def is_local_vm(
     vm: VMConfig, local_vm_override: str | None = None,
 ) -> bool:
@@ -89,12 +105,15 @@ def is_local_vm(
     Detection priority:
     1. Explicit override (--local-vm CLI or module-level _LOCAL_VM_OVERRIDE).
     2. Hostname match against vm.name or vm.ssh_host.
+    3. vm.ssh_host is one of this machine's own addresses.
     """
     override = local_vm_override or _LOCAL_VM_OVERRIDE
     if override:
         return vm.name == override or vm.ssh_host == override
     hostname = socket.gethostname()
-    return hostname == vm.name or hostname == vm.ssh_host
+    if hostname == vm.name or hostname == vm.ssh_host:
+        return True
+    return _source_ip_for(vm.ssh_host) == vm.ssh_host
 
 
 def _local_run(
