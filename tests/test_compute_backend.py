@@ -105,6 +105,51 @@ class TestEnvPlumbing:
         assert args.compute_backend == "sleep"
 
 
+class TestEndpointFanout:
+    """One VM's workers must be able to span several endpoints.
+
+    The rung-3 heterogeneity lever is workers-per-server. Compose puts
+    WORKER_INFERENCE_ENDPOINT in a shared block, so a VM's 12 workers would all
+    land on one server and the achievable ratio would be 12-vs-24 (=2), not the
+    registered 8-vs-24 (=3). A comma-separated list, split deterministically by
+    node id, expresses the registered provisioning with ONE env var and no
+    per-worker compose entries.
+    """
+
+    def test_a_single_endpoint_is_used_by_every_worker(self):
+        cfg = _config(compute_backend="endpoint",
+                      inference_endpoint="http://a:11434")
+        assert Worker(cfg).endpoint_for_this_worker() == "http://a:11434"
+
+    def test_a_list_splits_workers_across_endpoints(self):
+        eps = "http://a:11434,http://b:11435,http://c:11436"
+        chosen = set()
+        for i in range(12):
+            cfg = _config(node_id=f"d3-worker-{i}", compute_backend="endpoint",
+                          inference_endpoint=eps)
+            chosen.add(Worker(cfg).endpoint_for_this_worker())
+        assert chosen == {"http://a:11434", "http://b:11435", "http://c:11436"}
+
+    def test_the_split_is_even_across_a_twelve_worker_vm(self):
+        """Uneven spread would silently change the provisioning ratio."""
+        eps = "http://a:11434,http://b:11435,http://c:11436"
+        counts = {}
+        for i in range(12):
+            cfg = _config(node_id=f"d3-worker-{i}", compute_backend="endpoint",
+                          inference_endpoint=eps)
+            e = Worker(cfg).endpoint_for_this_worker()
+            counts[e] = counts.get(e, 0) + 1
+        assert sorted(counts.values()) == [4, 4, 4], counts
+
+    def test_the_choice_is_deterministic(self):
+        eps = "http://a:11434,http://b:11435"
+        cfg = _config(node_id="d3-worker-7", compute_backend="endpoint",
+                      inference_endpoint=eps)
+        a = Worker(cfg).endpoint_for_this_worker()
+        b = Worker(cfg).endpoint_for_this_worker()
+        assert a == b, "a run must be reproducible from its config"
+
+
 class TestBackendIsRecorded:
     """Which backend actually served a stage must be in the result.
 

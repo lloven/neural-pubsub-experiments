@@ -492,6 +492,28 @@ class Worker:
     # Stage execution
     # ------------------------------------------------------------------
 
+    def endpoint_for_this_worker(self) -> str:
+        """This worker's inference endpoint, from a single URL or a list.
+
+        The rung-3 heterogeneity lever is HOW MANY WORKERS SHARE A SERVER, and
+        compose gives every worker on a VM the same environment. Accepting a
+        comma-separated list and splitting it here lets one VM's workers span
+        several servers, which is what makes the registered 8-per-server fast
+        tier expressible at all -- per-VM assignment could only reach 12.
+
+        The split is by the trailing integer of the node id when there is one,
+        so a 12-worker VM lands 4/4/4 across three servers rather than however
+        a hash happened to fall. Deterministic: a run must be reproducible from
+        its config.
+        """
+        endpoints = [e.strip() for e in
+                     self.config.inference_endpoint.split(",") if e.strip()]
+        if len(endpoints) <= 1:
+            return endpoints[0] if endpoints else ""
+        tail = self.config.node_id.rsplit("-", 1)[-1]
+        index = int(tail) if tail.isdigit() else abs(hash(self.config.node_id))
+        return endpoints[index % len(endpoints)]
+
     async def _infer(self, assignment: StageAssignment) -> None:
         """Run the stage as a real model call. Service time is what it takes.
 
@@ -529,7 +551,7 @@ class Worker:
             timeout=self.config.inference_timeout_s
         )
         response = await client.post(
-            f"{self.config.inference_endpoint.rstrip('/')}/v1/completions",
+            f"{self.endpoint_for_this_worker().rstrip('/')}/v1/completions",
             json=payload,
             timeout=self.config.inference_timeout_s,
         )
