@@ -213,3 +213,50 @@ class TestEndpointBackend:
             result = asyncio.run(worker.execute_stage(_assignment()))
         assert result.success is False
         assert "connection refused" in (result.error or "")
+
+
+class TestBackendReachesTheCSV:
+    """The rung-3 gate is 'no stage fell back to sleep', judged FROM THE CSV.
+
+    The worker records the backend and the wire model carries it, but the chain
+    died at the broker: StageResultRequest dropped the field and the harness
+    never stored it, so the gate had no instrument. Additive end to end.
+    """
+
+    def test_the_result_request_carries_the_backend(self):
+        from src.broker.models import StageResultRequest
+        req = StageResultRequest(
+            pipeline_id="p1", stage_id="plan", node_id="w0",
+            start_time=1.0, end_time=2.0, processing_time_ms=1000.0,
+            compute_backend="endpoint",
+        )
+        assert req.compute_backend == "endpoint"
+
+    def test_it_defaults_to_sleep_for_old_workers(self):
+        """A fleet of pre-fork workers must still parse."""
+        from src.broker.models import StageResultRequest
+        req = StageResultRequest(
+            pipeline_id="p1", stage_id="plan", node_id="w0",
+            start_time=1.0, end_time=2.0, processing_time_ms=1000.0,
+        )
+        assert req.compute_backend == "sleep"
+
+    def test_the_csv_grows_a_backend_column_per_stage(self, tmp_path):
+        import asyncio
+        import csv as csvmod
+        from src.measurement.harness import MetricsCollector, TimestampRecord
+
+        async def scenario():
+            h = MetricsCollector()
+            for ev, meta in (("created", {"pipeline_type": "agentic_sp"}),
+                             ("stage_result_received",
+                              {"compute_backend": "endpoint"})):
+                await h.record(TimestampRecord(
+                    pipeline_id="p1", stage_id="plan", event=ev,
+                    timestamp=1.0, node_id="w0", metadata=meta))
+            await h.complete_pipeline("p1", success=True)
+            await h.export_csv(str(tmp_path / "out.csv"))
+
+        asyncio.run(scenario())
+        (row,) = list(csvmod.DictReader(open(tmp_path / "out.csv")))
+        assert row["backend_plan"] == "endpoint"

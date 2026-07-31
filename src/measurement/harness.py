@@ -86,6 +86,7 @@ class PipelineTrace:
         pipeline_type: Logical type / template name of the pipeline.
         timestamps:    Ordered list of TimestampRecord objects.
         placement:     Map of stage_id to the node_id it ran on.
+        backends:      Map of stage_id to the compute backend that served it.
         success:       Whether the pipeline completed successfully.
         error:         Error message if success is False, else None.
     """
@@ -94,6 +95,7 @@ class PipelineTrace:
     pipeline_type: str
     timestamps: list[TimestampRecord] = field(default_factory=list)
     placement: dict[str, str] = field(default_factory=dict)
+    backends: dict[str, str] = field(default_factory=dict)
     success: bool = False
     error: Optional[str] = None
     partial: bool = False
@@ -367,6 +369,12 @@ class MetricsCollector:
             trace.timestamps.append(record)
             if record.node_id and record.stage_id:
                 trace.placement[record.stage_id] = record.node_id
+            # Which backend served the stage, when the result reports it. The
+            # rung-3 gate "no stage fell back to sleep" is judged from the CSV,
+            # so dropping this here would leave that gate without an instrument.
+            backend = record.metadata.get("compute_backend")
+            if backend and record.stage_id:
+                trace.backends[record.stage_id] = backend
 
     async def complete_pipeline(
         self,
@@ -537,11 +545,16 @@ class MetricsCollector:
         # Build the union of all stage_ids seen across every trace so that
         # the CSV has a consistent set of columns regardless of which stages
         # each individual pipeline executed.
+        # The union covers latencies AND placements AND backends: a stage that
+        # was dispatched but produced no start/end pair (e.g. its result was the
+        # only event that arrived) would otherwise silently lose its worker_ and
+        # backend_ columns.
         all_stage_ids: list[str] = sorted(
             {
                 sid
                 for t in traces
-                for sid in t.stage_latencies_ms()
+                for sid in (set(t.stage_latencies_ms())
+                            | set(t.placement) | set(t.backends))
             }
         )
 
@@ -575,6 +588,7 @@ class MetricsCollector:
             # and fails wherever the two classes overlap or one is absent.
             # PipelineTrace.placement already holds it on every dispatch.
             + [f"worker_{sid}" for sid in all_stage_ids]
+            + [f"backend_{sid}" for sid in all_stage_ids]
         )
 
         # Compute completion rate
@@ -627,6 +641,7 @@ class MetricsCollector:
                 for sid in all_stage_ids:
                     row[f"stage_{sid}_ms"] = stage_lats.get(sid, "")
                     row[f"worker_{sid}"] = t.placement.get(sid, "")
+                    row[f"backend_{sid}"] = t.backends.get(sid, "")
                 writer.writerow(row)
 
     async def export_json(self, path: str) -> None:

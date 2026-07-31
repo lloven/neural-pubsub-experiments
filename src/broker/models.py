@@ -68,6 +68,10 @@ class StageResultRequest(BaseModel):
     output_data: str = ""
     success: bool = True
     error: Optional[str] = None
+    # Which backend actually served the stage ("sleep" | "endpoint"). Defaults
+    # to sleep so a fleet of pre-fork workers still parses. The rung-3
+    # admissibility gate reads this from the exported CSV.
+    compute_backend: str = "sleep"
 
 
 class HealthResponse(BaseModel):
