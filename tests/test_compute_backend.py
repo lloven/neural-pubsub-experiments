@@ -1,0 +1,131 @@
+"""The worker's compute backend is selectable, and `sleep` stays the default.
+
+Rung 3 of the realism ladder replaces simulated service time with real model
+inference. That is a change to the MEASUREMENT PATH of a published platform, so
+the fork is written to be inert by default: with nothing configured, the worker
+must sleep exactly as before, and these tests are what makes "exactly as
+before" checkable rather than asserted.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from src.worker.worker import StageAssignment, Worker, WorkerConfig
+
+
+def _config(**kw) -> WorkerConfig:
+    base = dict(
+        node_id="w0",
+        domain_id="d1",
+        slice_id="urllc",
+        capacity=10.0,
+        broker_url="http://broker:8080",
+    )
+    base.update(kw)
+    return WorkerConfig(**base)
+
+
+def _assignment(demand: float = 0.4) -> StageAssignment:
+    return StageAssignment(
+        pipeline_id="p1",
+        stage_id="predict",
+        stage_type="predict",
+        computational_demand=demand,
+        input_data=b"",
+        metadata={},
+    )
+
+
+class TestBackendSelection:
+    def test_default_backend_is_sleep(self):
+        assert _config().compute_backend == "sleep"
+
+    def test_unknown_backend_is_rejected_at_construction(self):
+        """A typo must fail loudly, not silently fall back to sleeping."""
+        with pytest.raises(ValueError, match="compute_backend"):
+            _config(compute_backend="endpint")
+
+    def test_endpoint_backend_requires_an_endpoint_url(self):
+        with pytest.raises(ValueError, match="inference_endpoint"):
+            _config(compute_backend="endpoint")
+
+
+class TestInertness:
+    """The default path must be byte-for-byte the old behaviour."""
+
+    def test_sleep_backend_sleeps_demand_times_speed(self):
+        worker = Worker(_config(processing_speed=2.0))
+        with patch("asyncio.sleep", new=AsyncMock()) as slept:
+            asyncio.run(worker.execute_stage(_assignment(demand=0.4)))
+        slept.assert_awaited_once_with(0.8)
+
+    def test_sleep_backend_makes_no_inference_call(self):
+        worker = Worker(_config())
+        with patch("asyncio.sleep", new=AsyncMock()), \
+             patch.object(Worker, "_infer", new=AsyncMock()) as infer:
+            asyncio.run(worker.execute_stage(_assignment()))
+        infer.assert_not_awaited()
+
+
+class TestEnvPlumbing:
+    """An env var that reaches the container but is never passed through is
+    silently dropped -- exactly how WORKER_PROCESSING_SPEED once left every
+    worker running at 1.0. The backend selector must not repeat it."""
+
+    def test_backend_and_endpoint_come_from_the_environment(self):
+        from src.worker.worker import _parse_args
+        env = {
+            "WORKER_COMPUTE_BACKEND": "endpoint",
+            "WORKER_INFERENCE_ENDPOINT": "http://localhost:8971",
+            "WORKER_INFERENCE_MODEL": "meta-llama/Llama-3.1-8B-Instruct",
+            "WORKER_INFERENCE_TOKENS_PER_DEMAND": "512",
+        }
+        argv = ["worker", "--node-id", "w0", "--domain", "d1",
+                "--slice", "urllc", "--capacity", "10",
+                "--broker-url", "http://broker:8080"]
+        with patch.dict("os.environ", env, clear=False), \
+             patch("sys.argv", argv):
+            args = _parse_args()
+        assert args.compute_backend == "endpoint"
+        assert args.inference_endpoint == "http://localhost:8971"
+        assert args.inference_model == "meta-llama/Llama-3.1-8B-Instruct"
+        assert args.inference_tokens_per_demand == 512.0
+
+    def test_environment_default_is_sleep(self):
+        from src.worker.worker import _parse_args
+        argv = ["worker", "--node-id", "w0", "--domain", "d1",
+                "--slice", "urllc", "--capacity", "10",
+                "--broker-url", "http://broker:8080"]
+        with patch.dict("os.environ", {}, clear=True), patch("sys.argv", argv):
+            args = _parse_args()
+        assert args.compute_backend == "sleep"
+
+
+class TestEndpointBackend:
+    def test_endpoint_backend_infers_instead_of_sleeping(self):
+        worker = Worker(_config(
+            compute_backend="endpoint",
+            inference_endpoint="http://localhost:8971",
+        ))
+        with patch("asyncio.sleep", new=AsyncMock()) as slept, \
+             patch.object(Worker, "_infer", new=AsyncMock()) as infer:
+            result = asyncio.run(worker.execute_stage(_assignment()))
+        infer.assert_awaited_once()
+        slept.assert_not_awaited()
+        assert result.success is True
+
+    def test_inference_failure_marks_the_stage_failed(self):
+        """A dead endpoint must not be recorded as a fast stage."""
+        worker = Worker(_config(
+            compute_backend="endpoint",
+            inference_endpoint="http://localhost:8971",
+        ))
+        with patch.object(Worker, "_infer",
+                          new=AsyncMock(side_effect=RuntimeError("connection refused"))):
+            result = asyncio.run(worker.execute_stage(_assignment()))
+        assert result.success is False
+        assert "connection refused" in (result.error or "")

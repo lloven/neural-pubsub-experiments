@@ -132,6 +132,12 @@ def parse_capabilities(raw: Optional[str]) -> dict[str, Capability]:
 # ---------------------------------------------------------------------------
 
 
+#: Selectable worker compute backends. "sleep" is the default and is the
+#: behaviour every previously published corpus was collected under; "endpoint"
+#: is the rung-3 fork that makes a stage a real model call.
+COMPUTE_BACKENDS = frozenset({"sleep", "endpoint"})
+
+
 @dataclass
 class WorkerConfig:
     """Configuration for a worker node.
@@ -157,6 +163,33 @@ class WorkerConfig:
     port: int = 8081
     bid_cost_ms: float = 0.0  # Market-mode: advertised processing cost per stage (ms)
     callback_url: str = ""  # Explicit callback URL for host networking; empty = auto from port
+
+    # --- compute backend (rung 3) -------------------------------------
+    # "sleep"    : simulated service time, demand x processing_speed (DEFAULT,
+    #              and the behaviour every published corpus was collected on)
+    # "endpoint" : the stage IS a model call; service time is whatever the
+    #              inference server takes, and processing_speed stops being the
+    #              service-time law. Selected per deployment, never per run.
+    compute_backend: str = "sleep"
+    inference_endpoint: str = ""
+    inference_model: str = ""
+    inference_timeout_s: float = 120.0
+    # max_tokens = ceil(demand x this). The registration pins the constant;
+    # the default is deliberately not a calibrated value.
+    inference_tokens_per_demand: float = 256.0
+
+    def __post_init__(self) -> None:
+        if self.compute_backend not in COMPUTE_BACKENDS:
+            raise ValueError(
+                f"compute_backend must be one of {sorted(COMPUTE_BACKENDS)}, "
+                f"got {self.compute_backend!r}. A typo must not silently fall "
+                f"back to simulated service time."
+            )
+        if self.compute_backend == "endpoint" and not self.inference_endpoint:
+            raise ValueError(
+                "compute_backend='endpoint' requires inference_endpoint; "
+                "without it the worker would report instant stages."
+            )
 
 
 @dataclass
@@ -447,6 +480,49 @@ class Worker:
     # Stage execution
     # ------------------------------------------------------------------
 
+    async def _infer(self, assignment: StageAssignment) -> None:
+        """Run the stage as a real model call. Service time is what it takes.
+
+        Under this backend ``processing_speed`` no longer sets the service-time
+        law -- the model and the hardware do -- so a campaign that varies
+        capacity must do so through the fleet's endpoints, not through the
+        multiplier. The multiplier still scales the advertised bid, which keeps
+        the placement signal well defined.
+
+        The prompt is taken from the assignment's metadata when the workload
+        supplies one, so a measured agent's real prompts can be driven through
+        without a further platform change.
+        """
+        import math
+
+        prompt = assignment.metadata.get("prompt") or (
+            f"[{assignment.stage_type}] stage {assignment.stage_id} "
+            f"of pipeline {assignment.pipeline_id}"
+        )
+        max_tokens = max(
+            1,
+            math.ceil(
+                assignment.computational_demand
+                * self.config.inference_tokens_per_demand
+            ),
+        )
+        payload = {
+            "model": self.config.inference_model,
+            "prompt": prompt,
+            "max_tokens": max_tokens,
+            "temperature": 0.0,   # deterministic: seed-to-seed variation must
+                                  # come from the system, not from sampling
+        }
+        client = self._http_client or httpx.AsyncClient(
+            timeout=self.config.inference_timeout_s
+        )
+        response = await client.post(
+            f"{self.config.inference_endpoint.rstrip('/')}/v1/completions",
+            json=payload,
+            timeout=self.config.inference_timeout_s,
+        )
+        response.raise_for_status()
+
     async def execute_stage(self, assignment: StageAssignment) -> StageResult:
         """Simulate execution of a pipeline stage.
 
@@ -478,14 +554,23 @@ class Worker:
         success = True
 
         try:
-            logger.debug(
-                "Executing stage '%s' (pipeline=%s, demand=%.3f, sleep=%.3f s).",
-                assignment.stage_id,
-                assignment.pipeline_id,
-                assignment.computational_demand,
-                sleep_s,
-            )
-            await asyncio.sleep(sleep_s)
+            if self.config.compute_backend == "endpoint":
+                logger.debug(
+                    "Executing stage '%s' (pipeline=%s, demand=%.3f) as inference.",
+                    assignment.stage_id,
+                    assignment.pipeline_id,
+                    assignment.computational_demand,
+                )
+                await self._infer(assignment)
+            else:
+                logger.debug(
+                    "Executing stage '%s' (pipeline=%s, demand=%.3f, sleep=%.3f s).",
+                    assignment.stage_id,
+                    assignment.pipeline_id,
+                    assignment.computational_demand,
+                    sleep_s,
+                )
+                await asyncio.sleep(sleep_s)
         except Exception as exc:  # noqa: BLE001
             error = str(exc)
             success = False
@@ -685,6 +770,46 @@ def _parse_args():
         dest="bid_cost_ms",
         help="Market-mode advertised processing cost per stage in ms (default 0.0).",
     )
+    # Compute backend (rung 3). Environment defaults for the same reason
+    # --processing-speed has them: a value set in a VM env file must not reach
+    # the container and then be dropped on the floor. A malformed value raises
+    # here, and an unknown backend raises in WorkerConfig, because degrading
+    # quietly to simulated service time is the failure that would be invisible
+    # in the results.
+    parser.add_argument(
+        "--compute-backend",
+        default=os.environ.get("WORKER_COMPUTE_BACKEND", "sleep"),
+        dest="compute_backend",
+        help="'sleep' (default, simulated) or 'endpoint' (real inference); "
+             "or $WORKER_COMPUTE_BACKEND.",
+    )
+    parser.add_argument(
+        "--inference-endpoint",
+        default=os.environ.get("WORKER_INFERENCE_ENDPOINT", ""),
+        dest="inference_endpoint",
+        help="Base URL of the inference server, or $WORKER_INFERENCE_ENDPOINT.",
+    )
+    parser.add_argument(
+        "--inference-model",
+        default=os.environ.get("WORKER_INFERENCE_MODEL", ""),
+        dest="inference_model",
+        help="Model name passed to the inference server, or $WORKER_INFERENCE_MODEL.",
+    )
+    parser.add_argument(
+        "--inference-tokens-per-demand",
+        type=float,
+        default=float(os.environ.get("WORKER_INFERENCE_TOKENS_PER_DEMAND", "256.0")),
+        dest="inference_tokens_per_demand",
+        help="max_tokens = ceil(demand x this), or "
+             "$WORKER_INFERENCE_TOKENS_PER_DEMAND.",
+    )
+    parser.add_argument(
+        "--inference-timeout-s",
+        type=float,
+        default=float(os.environ.get("WORKER_INFERENCE_TIMEOUT_S", "120.0")),
+        dest="inference_timeout_s",
+        help="Per-call inference timeout in seconds, or $WORKER_INFERENCE_TIMEOUT_S.",
+    )
     return parser.parse_args()
 
 
@@ -702,6 +827,11 @@ def main() -> None:
         port=args.port,
         callback_url=args.callback_url,
         bid_cost_ms=args.bid_cost_ms,
+        compute_backend=args.compute_backend,
+        inference_endpoint=args.inference_endpoint,
+        inference_model=args.inference_model,
+        inference_tokens_per_demand=args.inference_tokens_per_demand,
+        inference_timeout_s=args.inference_timeout_s,
     )
     worker = Worker(config)
     asyncio.run(worker.run())
