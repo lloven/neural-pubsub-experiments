@@ -80,3 +80,25 @@ def test_existing_pipelines_are_untouched():
     assert sum(demands) == pytest.approx(1.70), (
         "cqi_chain's demands moved; the 97-run corpus depends on them")
     assert len(_PIPELINE_FACTORIES) == 9, "expected 8 existing + agentic_sp"
+
+
+def test_the_workload_generator_can_publish_it():
+    """The generator keeps its own template dict beside the broker registry --
+    a second enumeration of the same set in a second file. Registering a
+    pipeline in one and not the other let a registered grid launch and die at
+    the workload's first breath. Every broker pipeline the generator is meant
+    to drive must be publishable."""
+    from src.workload.generator import WorkloadGenerator, build_pipeline_mix_from_env
+    import os
+    assert "agentic_sp" in WorkloadGenerator._TEMPLATES
+    dag = WorkloadGenerator._TEMPLATES["agentic_sp"]()
+    assert set(dag.stages) == {"plan", "tool_a", "tool_b", "aggregate"}
+    old = os.environ.get("PIPELINE_TYPE")
+    os.environ["PIPELINE_TYPE"] = "agentic_sp"
+    try:
+        assert build_pipeline_mix_from_env() == {"agentic_sp": 1.0}
+    finally:
+        if old is None:
+            os.environ.pop("PIPELINE_TYPE", None)
+        else:
+            os.environ["PIPELINE_TYPE"] = old

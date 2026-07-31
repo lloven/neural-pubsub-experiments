@@ -36,7 +36,7 @@ import numpy as np
 import yaml
 
 from src.pipeline.dag import PipelineDAG
-from src.pipeline.patterns import (
+from src.pipeline.patterns import (agentic_toolchain_4stage,
     anomaly_detection_pipeline,
     cqi_prediction_pipeline,
     cqi_prediction_chain_8stage,
@@ -151,6 +151,11 @@ class WorkloadGenerator:
         "cqi_chain": cqi_prediction_chain_8stage,
         "anomaly_sp": ran_anomaly_detection_8stage,
         "ran_entangled": ran_intelligence_suite_8stage,
+        # 4-stage tool-use agent with measured demands (see patterns.py). This
+        # dict is a SECOND enumeration of the broker's pipeline registry, and a
+        # type present there but absent here launches a registered grid that
+        # dies at the workload's first publish.
+        "agentic_sp": agentic_toolchain_4stage,
     }
 
     # Maximum number of concurrent in-flight publish calls.
