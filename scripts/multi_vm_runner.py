@@ -380,6 +380,11 @@ _RSYNC_EXCLUDES = [
     "*.pyc", ".mypy_cache", "logs", ".env.local",
     # Never overwrite per-VM config (SSH aliases differ laptop vs VM1)
     "scripts/multi_vm_config_local.py",
+    # Never overwrite the HOST-LOCAL action log. It is written on the VM and
+    # the workstation's copy is stale by construction; without this, every
+    # deploy replaced the remote log with an April snapshot and silently
+    # destroyed entries that had been verified present hours earlier.
+    "OPERATIONS_LOG.md",
 ]
 
 

@@ -305,3 +305,19 @@ class TestDeployCode:
         for c in rsync_calls:
             args_str = str(c)
             assert "neural-pubsub" in args_str
+
+
+class TestDeployPreservesHostLocalRecords:
+    """A deploy must not overwrite records that only exist on the host.
+
+    OPERATIONS_LOG.md is the per-host action log required for shared
+    infrastructure: it is written ON the VM and has no laptop counterpart worth
+    pushing. It was absent from the exclude list, so every deploy_code() rsync
+    replaced the remote log with the workstation's stale copy -- silently
+    destroying an append that had been verified present hours earlier. Same
+    class as the multi_vm_config_local.py clobber the list already guards.
+    """
+
+    def test_operations_log_is_excluded_from_deploys(self):
+        from scripts.multi_vm_runner import _RSYNC_EXCLUDES
+        assert "OPERATIONS_LOG.md" in _RSYNC_EXCLUDES
