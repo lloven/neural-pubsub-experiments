@@ -284,3 +284,36 @@ class TestComposeDeclaresTheInferenceEnv:
                 f"compose must declare {needle}; without it the var reaches "
                 f"compose and dies there"
             )
+
+
+class TestTheReportPayloadCarriesTheBackend:
+    """The worker's result POST hand-builds its payload dict, and it dropped
+    compute_backend: the worker recorded the backend, the wire model could
+    carry it, and the POST omitted it -- so the broker defaulted every stage
+    to sleep and gate G4 failed a pilot window whose service-time medians
+    prove real inference ran. The earlier wire-model test missed this by
+    constructing the model itself instead of exercising the payload builder.
+    """
+
+    def test_report_result_payload_includes_compute_backend(self):
+        from src.worker.worker import StageResult
+        worker = Worker(_config())
+        result = StageResult(
+            pipeline_id="p1", stage_id="plan", node_id="w0",
+            start_time=1.0, end_time=2.0, processing_time_ms=1000.0,
+            compute_backend="endpoint",
+        )
+        captured = {}
+
+        class FakeResponse:
+            def raise_for_status(self):
+                pass
+
+        class FakeClient:
+            async def post(self, url, json=None, timeout=None):
+                captured["payload"] = json
+                return FakeResponse()
+
+        worker._http_client = FakeClient()
+        asyncio.run(worker._report_result(result))
+        assert captured["payload"]["compute_backend"] == "endpoint"

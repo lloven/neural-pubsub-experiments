@@ -665,6 +665,13 @@ class Worker:
             "processing_time_ms": result.processing_time_ms,
             "success": result.success,
             "error": result.error,
+            # Which backend actually served the stage. This hand-built dict is
+            # exactly where the field went missing once: the worker recorded
+            # it, the wire model could carry it, and the POST dropped it -- so
+            # the broker defaulted every stage to "sleep" and the rung-3
+            # admissibility gate failed a window whose service-time medians
+            # prove real inference ran.
+            "compute_backend": result.compute_backend,
         }
         if self._http_client is None:
             logger.warning(
