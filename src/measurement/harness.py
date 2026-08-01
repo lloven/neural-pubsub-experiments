@@ -549,12 +549,18 @@ class MetricsCollector:
         # was dispatched but produced no start/end pair (e.g. its result was the
         # only event that arrived) would otherwise silently lose its worker_ and
         # backend_ columns.
+        # PIPELINE-LEVEL ids are excluded: '__pipeline__' is a record about
+        # the pipeline, not a stage, and emitting worker___pipeline__ makes
+        # every consumer that counts worker_* columns divide by one stage too
+        # many. That defect produced a fabricated phi of 0.4001 where the four
+        # real assignments give 0.5002.
         all_stage_ids: list[str] = sorted(
             {
                 sid
                 for t in traces
                 for sid in (set(t.stage_latencies_ms())
                             | set(t.placement) | set(t.backends))
+                if not (sid.startswith("__") and sid.endswith("__"))
             }
         )
 

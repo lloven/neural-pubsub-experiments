@@ -317,3 +317,37 @@ class TestTheReportPayloadCarriesTheBackend:
         worker._http_client = FakeClient()
         asyncio.run(worker._report_result(result))
         assert captured["payload"]["compute_backend"] == "endpoint"
+
+
+class TestNoPseudoStageColumns:
+    """A pipeline-level record must not become a per-stage CSV column.
+
+    Widening the stage-id union to cover placement and backend keys pulled in
+    the pipeline-level '__pipeline__' record, emitting worker___pipeline__ =
+    a constant broker label. Every analysis that counts worker_* columns then
+    divides by one stage too many: the rung-3 phi read 0.4001 where the four
+    real assignments give 0.5002 -- a fabricated departure from the
+    structurally pinned value, in the abstract.
+    """
+
+    def test_pipeline_level_records_do_not_become_stage_columns(self, tmp_path):
+        import asyncio, csv as csvmod
+        from src.measurement.harness import MetricsCollector, TimestampRecord
+
+        async def scenario():
+            h = MetricsCollector()
+            await h.record(TimestampRecord(
+                pipeline_id="p1", stage_id="plan", event="created",
+                timestamp=1.0, node_id="w0",
+                metadata={"pipeline_type": "agentic_sp"}))
+            await h.record(TimestampRecord(
+                pipeline_id="p1", stage_id="__pipeline__", event="dispatched",
+                timestamp=1.0, node_id="static-d1", metadata={}))
+            await h.complete_pipeline("p1", success=True)
+            await h.export_csv(str(tmp_path / "o.csv"))
+
+        asyncio.run(scenario())
+        cols = list(csvmod.DictReader(open(tmp_path / "o.csv")).fieldnames)
+        assert "worker___pipeline__" not in cols, cols
+        assert "backend___pipeline__" not in cols, cols
+        assert "worker_plan" in cols
