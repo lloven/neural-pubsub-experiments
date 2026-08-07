@@ -388,23 +388,26 @@ def cqi_prediction_chain_8stage() -> PipelineDAG:
 
 
 def agentic_toolchain_4stage() -> PipelineDAG:
-    """4-stage LLM tool-use agent, from an instrumented real execution.
+    """4-stage LLM tool-use agent; demands are a fixed design constant.
 
     plan (device) -> {tool_a, tool_b} (edge, parallel) -> aggregate (cloud):
     the canonical tool-using pattern, series-parallel, fan-out two.
 
-    Demands are the MEASURED per-stage wall-clock of a real multi-step agent
-    (mistral-7b-instruct-q4, 5 tasks), normalised to the tool branch:
+    Demands carry NO provenance claim. An earlier draft described them as the
+    measured per-stage wall-clock of a real multi-step agent; the study's
+    registration withdrew that reading -- the ratio below is retained as a
+    fixed design constant of this pipeline, asserting nothing about any real
+    agent, normalised to the tool branch:
 
         plan 1354.3 ms -> 1.333    tool 1016.3 ms -> 1.000
         aggregate 980.0 ms -> 0.964
 
-    They are deliberately NOT the token counts of the same profile. Tokens and
-    wall-clock are anti-correlated here: the aggregate stage reads the longest
-    prompt (163 tokens against plan's 80) and is the FASTEST, because prompt
-    ingestion is cheap and it emits a short synthesis. A worker whose compute is
-    a sleep would, on token weights, spend the most time exactly where the real
-    agent spends the least.
+    They are deliberately NOT proportional to token counts. Under a
+    token-weighted ratio the aggregate stage -- which carries the longest
+    prompt, 163 tokens against plan's 80 -- would receive the most simulated
+    work; this fixed ratio instead gives it the least, by design. A worker
+    whose compute is a sleep therefore does not silently reproduce a
+    token-weighted profile.
     """
     dag = PipelineDAG()
 
