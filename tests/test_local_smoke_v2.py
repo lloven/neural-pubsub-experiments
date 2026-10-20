@@ -163,3 +163,23 @@ def test_led0_overcommitment_is_its_measurement_not_a_smoke_failure():
     assert not ls.gates_ok({**row, "arm": "DEP", "V-6": 1})
     assert ls.gates_ok({**row, "arm": "LED0", "V-1": 16, "V-6": 16})
     assert not ls.gates_ok({**row, "arm": "LED0", "V-2": 1}) and not ls.gates_ok({**row, "arm": "LED0", "inference_gate": "FAIL x"})
+
+
+@pytest.mark.parametrize("arm,mode", [("B1", "b1_v2"), ("RR", "rr_global")])
+def test_centralised_arms_are_vm1s_v1_broker_fed_by_both_generators(tmp_path, arm, mode):
+    """B1-v2 and rr-global (V-9): one v1 broker on vm1 (oracle mode, every worker registers there) logging its
+    decisions into the run dir; both edge generators post to it, on the same seed and clock as the v2 arms."""
+    procs = {p.name: p for p in _plan(arm, tmp_path)}
+    brokers = [p for n, p in procs.items() if n.startswith("broker-")]
+    assert [b.name for b in brokers] == ["broker-vm1"]
+    b = brokers[0]
+    assert b.argv[1:3] == ["-m", "src.broker.neural_broker"] and b.port == 8080
+    assert (b.env["PLACEMENT_MODE"], b.env["EPOCH_LOG_DIR"], b.env["RUN_ID"]) == (mode, str(tmp_path), arm)
+    assert b.env["CAPACITY_DIR"] == "deploy/local/capacity" and b.env["WORKER_INFERENCE_MODEL_MAP"] == "deploy/local/models.yaml"
+    assert b.env["EPOCH_T0"] == str(T0) and b.env["WORKER_INFERENCE_TOKENS_PER_DEMAND"] == str(ls.TOKENS_PER_DEMAND)
+    assert {p.argv[p.argv.index("--broker-url") + 1] for n, p in procs.items() if "-worker-" in n} == {"http://127.0.0.1:8080"}
+    for o in ("E1", "E2"):
+        a = ls.generator_argv(o, run_dir=str(tmp_path), seed=5, lam_star=8.0, warmup_s=0.0, duration_s=2.0,
+                              t0=1010.0, epoch_t0=T0, epoch_s=DELTA, arm=arm)
+        assert a[a.index("--broker-url") + 1] == "http://127.0.0.1:8080" and a[a.index("--origin") + 1] == o
+    assert ls.broker_ports(arm) == [8080] and ls.broker_ports("DEP") == [8080, 8081, 8082]

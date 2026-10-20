@@ -32,6 +32,9 @@ ROOT = Path(__file__).resolve().parents[1]
 CAP_DIR = "deploy/local/capacity"
 MODELS = "deploy/local/models.yaml"
 ARMS = ("DEP", "EXA", "CBBA", "HBA", "SL2", "MKT0", "FED0", "LED0", "GOV0", "PX0")
+#: The centralised arms (V-9): vm1's v1 broker in oracle mode, every worker registered there, fed by the same two
+#: edge generators; replayed on the route-free path (W*(F) and W_dep; no counts, so no route-level gates).
+CENTRAL = {"B1": "b1_v2", "RR": "rr_global"}
 #: The tiny model's passes cost about 0.18 ms per 1k tokens on the laptop; at this many tokens per demand unit a
 #: pipeline's model stages take tens of ms, so C_v = P* x Delta binds at a few tens of pipelines per second.
 TOKENS_PER_DEMAND = 262144.0
@@ -83,6 +86,10 @@ def _owner() -> dict[str, str]:
     return owner
 
 
+def broker_ports(arm: str) -> list[int]:
+    return [BROKER_PORT["vm1"]] if arm in CENTRAL else list(BROKER_PORT.values())
+
+
 def processes(arm: str, *, run_dir: str, epoch_t0: float, epoch_s: float, seed: int = 11) -> list[Proc]:
     """Servers, brokers and workers of one arm's run (the generators start later, on the offered clock)."""
     from scripts.multi_vm_runner import ARMS as SWITCHES
@@ -97,12 +104,20 @@ def processes(arm: str, *, run_dir: str, epoch_t0: float, epoch_s: float, seed: 
                                       "--epoch-t0", str(epoch_t0), "--port", str(port)], port=port)
              for vm, port in INFERENCE_PORT.items()]
     address = [f"{vm}=127.0.0.1:{p}" for vm, p in BROKER_PORT.items()]
-    env = {**clock, **knobs, **Flags.from_env(SWITCHES[arm]).record(), "HBA_SEED": str(seed)}
-    procs += [Proc(f"broker-{vm}", [py, "-m", "src.broker.domain_broker", "--vm", vm, "--port", str(port),
-                                    "--host", "127.0.0.1", "--address", *address, "--capacity-dir", CAP_DIR,
-                                    "--models", MODELS, "--run-dir", run_dir, "--run-id", arm], env, port)
-              for vm, port in BROKER_PORT.items()]
-    owner, port = _owner(), FIRST_WORKER_PORT
+    if arm in CENTRAL:
+        env = {**clock, **knobs, **Flags().record(), "PLACEMENT_MODE": CENTRAL[arm], "EPOCH_LOG_DIR": run_dir,
+               "RUN_ID": arm, "CAPACITY_DIR": CAP_DIR, "WORKER_INFERENCE_MODEL_MAP": MODELS}
+        procs.append(Proc("broker-vm1", [py, "-m", "src.broker.neural_broker", "--domain", "E1", "--host",
+                                         "127.0.0.1", "--port", str(BROKER_PORT["vm1"])], env, BROKER_PORT["vm1"]))
+        owner = {vm: "vm1" for vm in VMS}
+    else:
+        env = {**clock, **knobs, **Flags.from_env(SWITCHES[arm]).record(), "HBA_SEED": str(seed)}
+        procs += [Proc(f"broker-{vm}", [py, "-m", "src.broker.domain_broker", "--vm", vm, "--port", str(port),
+                                        "--host", "127.0.0.1", "--address", *address, "--capacity-dir", CAP_DIR,
+                                        "--models", MODELS, "--run-dir", run_dir, "--run-id", arm], env, port)
+                  for vm, port in BROKER_PORT.items()]
+        owner = _owner()
+    port = FIRST_WORKER_PORT
     for vm in VMS:
         for i in range(capacity(vm)["n_w"]):
             procs.append(Proc(f"{vm}-worker-{i}", [
@@ -118,8 +133,9 @@ def processes(arm: str, *, run_dir: str, epoch_t0: float, epoch_s: float, seed: 
 
 
 def generator_argv(origin: str, *, run_dir: str, seed: int, lam_star: float, warmup_s: float, duration_s: float,
-                   t0: float, epoch_t0: float, epoch_s: float, kappa: float = 1.0) -> list[str]:
-    """One edge generator; its deploy dir (in the run dir) links the topology, WAN table, local models and fixtures."""
+                   t0: float, epoch_t0: float, epoch_s: float, kappa: float = 1.0, arm: str = "DEP") -> list[str]:
+    """One edge generator; its deploy dir (in the run dir) links the topology, WAN table, local models and fixtures.
+    A centralised arm's generators both post to vm1's broker."""
     d = Path(run_dir) / "deploy"
     d.mkdir(parents=True, exist_ok=True)
     for name, src in (("topology.yaml", "deploy/topology.yaml"), ("wan.yaml", "deploy/wan.yaml"),
@@ -127,7 +143,8 @@ def generator_argv(origin: str, *, run_dir: str, seed: int, lam_star: float, war
         if not (d / name).exists():
             (d / name).symlink_to(ROOT / src)
     return [sys.executable, "-m", "src.workload.edge_generator", "--origin", origin,
-            "--broker-url", f"http://127.0.0.1:{BROKER_PORT[EDGE_VM[origin]]}", "--seed", str(seed),
+            "--broker-url", f"http://127.0.0.1:{BROKER_PORT['vm1' if arm in CENTRAL else EDGE_VM[origin]]}",
+            "--seed", str(seed),
             "--lam-star", str(lam_star), "--kappa", str(kappa), "--warmup", str(warmup_s), "--duration",
             str(duration_s), "--t0", str(t0), "--epoch-t0", str(epoch_t0), "--epoch-s", str(epoch_s),
             "--tokens-per-demand", str(TOKENS_PER_DEMAND), "--light-ms-per-demand", str(LIGHT_MS_PER_DEMAND),
@@ -252,14 +269,14 @@ def run_arm(arm: str, out_root, *, epochs: int = 20, epoch_s: float = EPOCH_S, l
         t0 = epoch_t0 + epoch_s * math.ceil((time.time() + 3 * epoch_s - epoch_t0) / epoch_s)
         gens = [start(Proc(f"gen-{o}", generator_argv(o, run_dir=str(run_dir), seed=seed, lam_star=lam_star,
                                                        warmup_s=warm, duration_s=epochs * epoch_s, t0=t0,
-                                                       epoch_t0=epoch_t0, epoch_s=epoch_s)))
+                                                       epoch_t0=epoch_t0, epoch_s=epoch_s, arm=arm)))
                 for o in EDGE_VM]
         for g in gens:
             if g.wait(timeout=t0 - time.time() + warm + epochs * epoch_s + 120) != 0:
                 raise RuntimeError(f"{arm}: a generator exited {g.returncode}; see {logs}")
         try:  # the pipelines still running finish (bounded), then two ticks close the last epoch lines
             _wait(lambda: all(httpx.get(f"http://127.0.0.1:{p}/health", timeout=1).json()["active_pipelines"] == 0
-                              for p in BROKER_PORT.values()), 30, "brokers drained")
+                              for p in broker_ports(arm)), 30, "brokers drained")
         except TimeoutError:
             pass
         time.sleep(2 * epoch_s)
@@ -268,12 +285,21 @@ def run_arm(arm: str, out_root, *, epochs: int = 20, epoch_s: float = EPOCH_S, l
         (run_dir / "inference-metrics.json").write_text(json.dumps(metrics, indent=1))
     finally:
         _stop(running)
-    results, totals = (replay.replay_run(run_dir, tokens_per_demand=TOKENS_PER_DEMAND, time_limit_s=REPLAY_LIMIT_S)
-                       if replay_applies(arm) else ([], {"w_f_brackets": "n/a"}))
+    if arm in CENTRAL:
+        results, totals = replay_route_free(run_dir)
+    elif replay_applies(arm):
+        results, totals = replay.replay_run(run_dir, tokens_per_demand=TOKENS_PER_DEMAND, time_limit_s=REPLAY_LIMIT_S)
+    else:
+        results, totals = [], {"w_f_brackets": "n/a"}
     t_measure = t0 + warm
     row = {"arm": arm, **summarize(run_dir, metrics, t_measure=t_measure, epoch_t0=epoch_t0, epoch_s=epoch_s,
-                                   replayed=results), "w_f_brackets": totals["w_f_brackets"]}
-    if not replay_applies(arm):
+                                   replayed=results), "w_f_brackets": totals["w_f_brackets"],
+           "offered_sequence_hash": sorted({json.loads(p.read_text())["offered_sequence_hash"]
+                                            for p in run_dir.glob("gen-*.json")}),
+           **{k: totals.get(k) for k in ("w_f", "w_dep", "w_f_minus_w_dep")}}
+    if arm in CENTRAL:
+        row.update({"V-1": "n/a", "V-2": "n/a", "V-6": "n/a"})
+    elif not replay_applies(arm):
         row.update({"V-1": "n/a", "V-2": "n/a", "V-6": "n/a", "epochs": len({r.epoch for r in read_run(run_dir)
                                                                             if r.epoch >= row["k0"]})})
     if warm:  # HBA's consensus warm-up: logged, excluded from the measured epochs, reported as control overhead
@@ -283,6 +309,21 @@ def run_arm(arm: str, out_root, *, epochs: int = 20, epoch_s: float = EPOCH_S, l
                    warmup_control_ms=sum(c.get("control_ms", 0.0) for c in ctl))
     (run_dir / "summary.json").write_text(json.dumps(row, indent=1))
     return row
+
+
+def replay_route_free(run_dir):
+    """A centralised arm: stream A's route-free replay (``replay_sl2_epoch``: W*(F) on the menus rebuilt on each
+    tick snapshot, and W_dep) epoch by epoch, relabelled; W*(P) and its terms do not apply (no counts)."""
+    import dataclasses
+    from scripts.replay import replay
+    from src.market.routes import load_topology
+
+    topo = load_topology(ROOT / "deploy" / "topology.yaml")
+    res = [dataclasses.replace(replay.replay_sl2_epoch(ep, TOKENS_PER_DEMAND, topo, REPLAY_LIMIT_S),
+                               arm="central", outside_proved_region=False) for ep in replay.load_epochs(run_dir)]
+    w_f, w_dep = sum(r.w_f for r in res), sum(r.w_dep for r in res)
+    return res, {"w_f": w_f, "w_dep": w_dep, "w_f_minus_w_dep": w_f - w_dep,
+                 "w_f_brackets": sum(r.w_f_bracket for r in res)}
 
 
 def run(arms, out_root, *, epochs: int = 20, **kw) -> list[dict]:
