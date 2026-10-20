@@ -1,13 +1,26 @@
-"""C-S5 (07b:203; V13 ruling 4): the domain broker serves its RttTable read-only on ``GET /rtt``.
+"""The v2 domain broker service (07b V4, V4b): v1 worker wire protocol, Export push, staleness, /rtt.
 
-Stream B's run-time WAN check reads min_k (what admission uses), the EWMA and the
+C-S5 (07b:203; V13 ruling 4): the broker serves its RttTable read-only on ``GET /rtt``;
+stream B's run-time WAN check reads min_k (what admission uses), the EWMA and the
 probe count per peer, and compares them with the shaped delay table.
 """
 
+import asyncio
+
+import pytest
 from fastapi.testclient import TestClient
 
-from src.broker.domain_broker import DomainBroker
+from src.broker.domain_broker import DomainBroker, DomainConfig
+from src.market import routes
+from src.measurement.epoch_log import read_epochs
 from src.measurement.rtt import RttTable
+from tests.federation_http import CAP, TPD, URL, Fed, offered
+from tests.test_export import _table
+from tests.test_route_admission import TOPO
+
+
+def _cfg(domain):
+    return DomainConfig(domain=domain, topology=TOPO, capacity_s=CAP, table=_table(), tokens_per_demand=TPD)
 
 
 def test_rtt_endpoint_serves_min_ewma_and_probe_count():
@@ -15,7 +28,7 @@ def test_rtt_endpoint_serves_min_ewma_and_probe_count():
     for ms in (30.0, 10.0, 20.0):
         rtt.observe("C", ms)
     rtt.observe("E2", 4.0)
-    client = TestClient(DomainBroker("E1", rtt).build_app())
+    client = TestClient(DomainBroker(_cfg("E1"), rtt=rtt).build_app())
     r = client.get("/rtt")
     assert r.status_code == 200
     assert r.json() == {
@@ -24,13 +37,200 @@ def test_rtt_endpoint_serves_min_ewma_and_probe_count():
                   "E2": {"min_k_ms": 4.0, "ewma_ms": 4.0, "probes": 1}},
     }
     # Unprobed: an empty peer map, no inf in the JSON.
-    assert TestClient(DomainBroker("C").build_app()).get("/rtt").json()["peers"] == {}
+    assert TestClient(DomainBroker(_cfg("C")).build_app()).get("/rtt").json()["peers"] == {}
 
 
 def test_rtt_endpoint_is_read_only():
     rtt = RttTable()
     rtt.observe("C", 5.0)
-    client = TestClient(DomainBroker("E1", rtt).build_app())
+    client = TestClient(DomainBroker(_cfg("E1"), rtt=rtt).build_app())
     for method in ("post", "put", "delete"):
         assert getattr(client, method)("/rtt").status_code == 405
     assert rtt.snapshot() == ({"C": 5.0}, {"C": 5.0}) and rtt.probes("C") == 1
+
+
+def test_speaks_v1_worker_wire_protocol():
+    async def go():
+        fed = Fed(workers=[("w1a", "d1", "E1")])
+        await fed.start()
+        (reg,) = fed.router.calls("e1", "/register")
+        assert set(reg) >= {"node_id", "domain_id", "slice_id", "capacity", "url"}  # v1 RegisterRequest
+        health = (await fed.client.get("http://e1/health")).json()
+        assert health["workers"] == 1 and health["status"] == "ok" and health["domain_id"] == "E1"
+        await fed.tick(0)
+        out = await fed.submit(offered("r1", template="ran_entangled"))
+        assert out["decision"]["route_id"] == "ran_entangled/E1/E1/eo"
+        await fed.drain()
+        edge = routes.tier_segments(routes.TEMPLATES["ran_entangled"]())["edge"]
+        execs = fed.router.calls("w1a", "/execute")
+        assert sorted(e["stage_id"] for e in execs) == sorted(edge)  # DU stages ran on the device executor
+        for e in execs:  # the v1 StageAssignment, result to the dispatching host
+            assert set(e) >= {"pipeline_id", "stage_id", "stage_type", "computational_demand", "input_data",
+                              "metadata", "result_url"}
+            assert e["pipeline_id"] == "r1" and e["result_url"] == "http://e1"
+        results = fed.router.calls("e1", "/result")
+        assert len(results) == len(edge) and all(r["success"] and r["node_id"] == "w1a" for r in results)
+        assert fed.brokers["E1"].completed["r1"]["success"] is True
+        # Worker labels map to topology domains: vm4's d4 belongs to C, d1 does not.
+        body = {"node_id": "x", "slice_id": "s", "capacity": 1.0, "url": "http://x"}
+        assert (await fed.client.post("http://c/register", json={**body, "domain_id": "d1"})).status_code == 409
+        assert (await fed.client.post("http://c/register", json={**body, "domain_id": "d4"})).status_code == 200
+        assert fed.brokers["C"].workers["x"].vm == "vm4"
+        await fed.close()
+
+    asyncio.run(go())
+
+
+def test_export_pushed_every_epoch():
+    async def go():
+        fed = Fed(workers=())
+        await fed.start()
+        for k in range(5):
+            await fed.tick(k)
+        for d in URL:
+            for p, url in URL.items():
+                if p == d:
+                    continue
+                got = [m["epoch"] for m in fed.router.calls(url[7:], "/v2/export") if m["domain_id"] == d]
+                assert got == list(range(5)), (d, p, got)  # one Export per peer per epoch, tagged
+                assert fed.brokers[p].peers[d].epoch == 4
+        msg = fed.router.calls("c", "/v2/export")[-1]
+        assert set(msg) >= {"domain_id", "epoch", "t_sent", "blocks", "rtt_min_ms", "rtt_ewma_ms"}
+        assert all({"count", "full", "price", "reserve"} <= set(b) for b in msg["blocks"].values())
+        await fed.close()
+
+    asyncio.run(go())
+
+
+def test_peer_export_staleness_recorded(tmp_path):
+    async def go():
+        fed = Fed(tmp_path, workers=())
+        await fed.start()
+        await fed.tick(0)
+        fed.clock.t += 0.3
+        d0 = (await fed.submit(offered("a")))["decision"]
+        assert d0["peer_export_age_ms"] == pytest.approx({"C": 300.0, "E2": 300.0})
+        assert d0["price_age_ms"] == pytest.approx(300.0)
+        # Epoch 1: C's Export is late (C has not ticked): E1 decides on C's epoch-0 Export.
+        fed.clock.t = 1002.0
+        await asyncio.gather(fed.brokers["E1"].epoch_tick(1), fed.brokers["E2"].epoch_tick(1))
+        fed.clock.t = 1002.1
+        d1 = (await fed.submit(offered("b")))["decision"]
+        assert d1["peer_export_age_ms"]["C"] == pytest.approx(2100.0)
+        assert d1["peer_export_age_ms"]["E2"] == pytest.approx(100.0)
+        assert d1["route_id"] is None and d1["reject_reason"] == "epoch_skew"  # C refuses tag 1
+        await fed.close()
+        recs = {r.epoch: r for r in read_epochs(tmp_path / "epochs-E1.jsonl")}
+        assert recs[0].peer_export_age_ms == pytest.approx({"C": 300.0, "E2": 300.0})
+        assert recs[1].peer_export_age_ms["C"] == pytest.approx(2100.0)
+        assert [d.peer_export_age_ms["C"] for d in recs[1].decisions] == pytest.approx([2100.0])
+
+    asyncio.run(go())
+
+
+def test_two_phase_reservation_over_http_aborts_on_refusal():
+    async def go():
+        cap = {"vm1": 1.5, "vm2": 0.01, "vm3": 0.25, "vm4": 0.25}  # E2 exports no slot: its ingress buys E1's
+        fed = Fed(cap=cap, workers=())
+        await fed.start()
+        await fed.tick(0)
+        e1, c = fed.brokers["E1"].domain_host, fed.brokers["C"].domain_host
+        before = e1.budget[("E1", "cb")]
+        assert before > 0 and fed.brokers["E2"].peers["C"].counts[("C", "all")] > 0
+        c.budget[("C", "all")] = 0  # C's authoritative count is gone; its Export still shows room
+        n = len(fed.router.log)
+        d = (await fed.submit(offered("r1", origin="E2")))["decision"]
+        assert d["route_id"] is None and d["reject_reason"] == "capacity"
+        calls = [(h, p) for h, _, p, _ in fed.router.log[n:]]
+        # E2 coordinates: Reserve at E1 (held), Reserve at C refused, Abort of the E1 hold; no Commit anywhere.
+        assert calls == [("e2", "/v2/submit"), ("e1", "/v2/reserve"), ("c", "/v2/reserve"), ("e1", "/v2/abort")]
+        assert e1.budget[("E1", "cb")] == before and not e1._holds and not c._holds
+        # With C's slot back, the same route commits on both hosts, edge block first.
+        c.budget[("C", "all")] = 1
+        n = len(fed.router.log)
+        d = (await fed.submit(offered("r2", origin="E2")))["decision"]
+        assert d["route_id"] == "cqi_chain/E2/E1/cb" and d["reject_reason"] is None
+        calls = [(h, p) for h, _, p, _ in fed.router.log[n:] if p != "/v2/segment"]
+        assert calls[:7] == [("e2", "/v2/submit"), ("e1", "/v2/reserve"), ("c", "/v2/reserve"), ("e1", "/v2/alive"),
+                             ("c", "/v2/alive"), ("e1", "/v2/commit"), ("c", "/v2/commit")]
+        cloud = routes.tier_segments(routes.TEMPLATES["cqi_chain"]())["cloud"]
+        assert {s for s, vm in d["stage_vms"].items() if vm in ("vm3", "vm4")} >= {
+            s for s in cloud if routes.stage_class(routes.TEMPLATES["cqi_chain"]().get_stage(s)) == "model"}
+        assert e1.budget[("E1", "cb")] == before - 1 and c.budget[("C", "all")] == 0
+        assert not e1._holds and not c._holds
+        await fed.drain()  # no workers anywhere: the segment fails and every host on the route releases r2
+        assert fed.brokers["E2"].completed["r2"]["success"] is False
+        assert "r2" not in e1.live[("E1", "cb")] and "r2" not in c.live[("C", "all")]
+        await fed.close()
+
+    asyncio.run(go())
+
+
+# ------------------------------------------------------------------ in-process federation over HTTP
+
+from src.broker.domain_broker import domain_of_vm, route_of  # noqa: E402
+from src.broker.route_dispatch import segments  # noqa: E402
+from src.market.allocators import REJECT_REASONS  # noqa: E402
+from src.measurement.epoch_log import read_run  # noqa: E402
+from tests.federation_http import ARMS, VM_OF_WORKER, drive  # noqa: E402
+
+
+def _decisions(recs, arm):
+    lines = [r for r in recs if (r.domain == "exa") == (arm == "EXA")]
+    return [d for r in lines for d in r.decisions], [a for r in lines for a in r.arrivals]
+
+
+@pytest.mark.parametrize("arm", list(ARMS))
+def test_submit_to_dispatch_end_to_end_in_process(tmp_path, arm):
+    fed = Fed(tmp_path, flags=ARMS[arm])
+    offered_ = asyncio.run(drive(fed, epochs=30, per_epoch=6, seed=7))
+    recs = read_run(tmp_path)
+    for d in URL:  # one line per epoch per broker, Exports pushed at every tick
+        assert [r.epoch for r in recs if r.domain == d] == list(range(31)), d
+    decisions, arrivals = _decisions(recs, arm)
+    assert sorted(d.req_id for d in decisions) == sorted(r.req_id for r in offered_)  # each decided once
+    assert sorted(a.req_id for a in arrivals) == sorted(r.req_id for r in offered_)
+    admitted = [d for d in decisions if d.route_id]
+    assert 0 < len(admitted) < len(decisions)  # binding, not vacuous
+    assert all(d.reject_reason in REJECT_REASONS for d in decisions if not d.route_id)
+    origin = {r.req_id: r.origin for r in offered_}
+    template = {r.req_id: r.template for r in offered_}
+    ran = {(e["pipeline_id"], e["stage_id"]): w for w in VM_OF_WORKER
+           for e in fed.router.calls(w, "/execute")}
+    for d in admitted:
+        assert fed.brokers[origin[d.req_id]].completed[d.req_id]["success"] is True, d.req_id
+        route = route_of(d.route_id, TOPO)
+        for dom, ids in segments(routes.TEMPLATES[template[d.req_id]](), route):
+            for sid in ids:
+                if dom == "local":  # DU: the origin's device executor, never a worker
+                    assert (d.req_id, sid) not in ran
+                    continue
+                vm = VM_OF_WORKER[ran[(d.req_id, sid)]]
+                assert domain_of_vm(TOPO, vm) == dom, (d.req_id, sid)
+                if sid in d.stage_vms:  # model stages on the VM their commit assigned
+                    assert vm == d.stage_vms[sid]
+    assert {r.req_id for r in offered_} - {d.req_id for d in admitted} == {
+        d.req_id for d in decisions if not d.route_id}
+    assert not any(b.segs or b.domain_host._holds for b in fed.brokers.values())
+    if arm == "EXA":
+        assert any(r.vcg_payments for r in recs if r.domain == "exa")
+        assert len(fed.router.calls("c", "/v2/bids")) == 2 * 30  # each edge, every epoch
+    if arm == "CBBA":  # consensus messages over HTTP: tasks, rounds and outcomes, both directions
+        keys = {m["key"] for m in fed.router.calls("e1", "/cbba/round") if m["agent"] == "E2"}
+        assert "tasks" in keys and any(x.endswith("/r2") for x in keys) and any("outcome" in x for x in keys)
+    else:
+        assert not fed.router.calls(path="/cbba/round")
+
+
+@pytest.mark.parametrize("arm", list(ARMS))
+def test_epoch_log_replays_with_identities(tmp_path, arm):
+    from scripts.replay import replay
+
+    asyncio.run(drive(Fed(tmp_path, flags=ARMS[arm]), epochs=12, per_epoch=8, seed=3, drain_each=False))
+    results, totals = replay.replay_run(tmp_path, tokens_per_demand=TPD)
+    for r in results:
+        assert r.failures == [], (r.epoch, r.failures)  # V-1, V-2, V-6
+        assert r.exposure + r.rule + r.staleness == pytest.approx(r.w_f - r.w_dep)
+    assert totals["epochs_failed"] == 0 and totals["w_dep"] > 0 and totals["w_f"] > totals["w_dep"]
+    if arm == "EXA":
+        assert {r.arm for r in results if r.epoch > 0} == {"EXA"}
