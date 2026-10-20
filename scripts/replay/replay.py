@@ -36,7 +36,10 @@ the epoch's leaf family laminar and the LP vertex integral; V-6 per-block
 admissions within the count, the admitted mix packs on the tick residuals,
 logged counts within the exact count.
 
-Usage: ``python -m scripts.replay.replay RUN_DIR [--tokens-per-demand X]``; the run
+Epoch-myopia (E-G, ``--hindsight-k K``): M_K = W_hind - W_myo and W_hind - W_dep over K-epoch
+windows, outside the identity (``scripts.replay.hindsight``; planning/16 section 3 item 2).
+
+Usage: ``python -m scripts.replay.replay RUN_DIR [--tokens-per-demand X] [--hindsight-k K]``; the run
 manifest supplies tokens_per_demand and the service-curve sha256, the flag only overrides.
 """
 
@@ -86,18 +89,23 @@ def route_of(m: MenuEntry) -> Route:
     return Route(template, origin, edge, kind, tuple(m.blocks))
 
 
-def route_recipes(route: Route, arrival: Arrival, tpd: float) -> dict[str, Counter]:
-    """Model-stage recipe per market domain on the route; a fragment's comes from its logged stage list."""
+def route_stages(route: Route, arrival: Arrival) -> dict[str, list]:
+    """Model stages per market domain on the route; a fragment's come from its logged stage list."""
     if route.kind == "frag":
-        rec = Counter(stage_key(s, tpd) for s in arrival.stages if stage_class(s) == "model")
-        return {route.domains[0]: rec} if rec else {}
+        ss = [s for s in arrival.stages if stage_class(s) == "model"]
+        return {route.domains[0]: ss} if ss else {}
     dag = TEMPLATES[arrival.template]()
     out = {}
     for dom, ids in segments(dag, route):
-        rec = Counter(stage_key(s, tpd) for s in map(dag.get_stage, ids) if stage_class(s) == "model")
-        if dom != "local" and rec:
-            out[dom] = rec
+        ss = [s for s in map(dag.get_stage, ids) if stage_class(s) == "model"]
+        if dom != "local" and ss:
+            out[dom] = ss
     return out
+
+
+def route_recipes(route: Route, arrival: Arrival, tpd: float) -> dict[str, Counter]:
+    """Model-stage recipe per market domain on the route."""
+    return {d: Counter(stage_key(s, tpd) for s in ss) for d, ss in route_stages(route, arrival).items()}
 
 
 # ---------------------------------------------------------------- W*(F)
@@ -346,13 +354,19 @@ def replay_epoch(ep: Epoch, tpd: float, time_limit_s: float | None = None) -> Ep
 SUMMED = ("w_f", "w_p", "w_p_exact", "w_post", "w_dep", "exposure", "inner", "certification", "rule", "staleness")
 
 
-def replay_run(run_dir, tokens_per_demand: float | None = None, time_limit_s: float | None = None):
-    """(per-epoch results, run totals); tokens_per_demand defaults to the run manifest's."""
+def replay_run(run_dir, tokens_per_demand: float | None = None, time_limit_s: float | None = None,
+               hindsight_k: int | None = None):
+    """(per-epoch results, run totals); tokens_per_demand defaults to the run manifest's.
+
+    ``hindsight_k`` (E-G): over consecutive windows of K epochs (the last may be shorter), the totals
+    add M_K = W_hind - W_myo and W_hind - W_dep, summed over windows (``scripts.replay.hindsight``).
+    """
     manifest = read_manifest(run_dir)
     tpd = tokens_per_demand if tokens_per_demand is not None else manifest.get("tokens_per_demand")
     if tpd is None:
         raise ValueError(f"{run_dir}: no tokens_per_demand in the run manifest and none given")
-    results = [replay_epoch(ep, tpd, time_limit_s) for ep in load_epochs(run_dir)]
+    epochs = load_epochs(run_dir)
+    results = [replay_epoch(ep, tpd, time_limit_s) for ep in epochs]
     totals = {k: sum(getattr(r, k) for r in results) for k in SUMMED}
     by_age: dict[str, float] = defaultdict(float)
     for r in results:
@@ -365,6 +379,14 @@ def replay_run(run_dir, tokens_per_demand: float | None = None, time_limit_s: fl
         gate_failures=dict(Counter(f.split()[0] for r in results for f in r.failures)),
         fallback_epochs=sum(not r.export_exact for r in results), w_f_brackets=sum(r.w_f_bracket for r in results),
         w_f_solve_s_median=statistics.median([r.w_f_solve_s for r in results]) if results else 0.0)
+    if hindsight_k:
+        from scripts.replay import hindsight as hs
+
+        windows = [epochs[i:i + hindsight_k] for i in range(0, len(epochs), hindsight_k)]
+        hind = [hs.w_hind(w, hindsight_k, tpd=tpd) for w in windows]
+        totals.update(hindsight_k=hindsight_k, hindsight_windows=len(windows),
+                      m_k=sum(h - hs.w_myo(w, hindsight_k, tpd=tpd) for h, w in zip(hind, windows)),
+                      w_hind_minus_w_dep=sum(h - hs.w_dep(w) for h, w in zip(hind, windows)))
     return results, totals
 
 
@@ -373,8 +395,9 @@ def main(argv=None) -> int:
     p.add_argument("run_dir")
     p.add_argument("--tokens-per-demand", type=float, default=None, help="override the run manifest's value")
     p.add_argument("--time-limit-s", type=float, default=None, help="W*(F) cap per epoch (LP bracket beyond)")
+    p.add_argument("--hindsight-k", type=int, default=None, help="E-G: report M_K and W_hind - W_dep over K-epoch windows")
     a = p.parse_args(argv)
-    results, totals = replay_run(a.run_dir, a.tokens_per_demand, a.time_limit_s)
+    results, totals = replay_run(a.run_dir, a.tokens_per_demand, a.time_limit_s, a.hindsight_k)
     for r in results:
         for f in r.failures:
             print(f"epoch {r.epoch}: {f}")
