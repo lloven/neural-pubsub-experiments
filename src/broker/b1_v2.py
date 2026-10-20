@@ -90,6 +90,8 @@ class CentralisedPlacer:
         self.table, self.rtt, self.tpd = table, dict(rtt_min_s), tokens_per_demand
         self.light_s, self.device_s = light_s_per_demand, device_s_per_demand
         self.ledger = CommittedWork()
+        self.events: list[dict] = []    # every O_v change since the log's last tick (G-c), DomainBroker schema
+        self.alias: dict[str, str] = {}  # ledger key -> the logged req id (the arrival's, a fragment's own)
         self.continuous = mode == "b1_continuous"   # within-epoch reuse (B1-continuous only)
         self.tick()
         self.domain_of = {e.vm: n for n, e in topology.edges.items()}
@@ -162,10 +164,12 @@ class CentralisedPlacer:
 
     # -- placement --------------------------------------------------------
 
-    def place(self, pipeline_id: str, dag, request, *, edge: str | None = None
+    def place(self, pipeline_id: str, dag, request, *, edge: str | None = None, name: str | None = None
               ) -> tuple[dict[str, str] | None, str | None]:
         """{stage_id: vm} and None, committed to O_v; or None and the reject reason. ``edge`` pins the route's
-        edge (an append runs at its parent's edge, F-3)."""
+        edge (an append runs at its parent's edge, F-3); ``name`` is the req id the ledger events carry."""
+        if name is not None:
+            self.alias[pipeline_id] = name
         if self.mode == "sl":   # stage items, outside the route menu (13 I-4)
             self.posted = self.posted_prices(dag)
             got = self._plan(dag, request, self.candidates("edge", request))
@@ -203,6 +207,7 @@ class CentralisedPlacer:
         for tier, n in used.items():
             self._rr[tier] += n
         self.ledger.commit(pipeline_id, commit)
+        self._event("commit", pipeline_id, stages={sid: [vm, sec] for sid, (vm, sec) in commit.items()})
         for vm, sec in commit.values():
             self.drawn[vm] += sec
         self.active[pipeline_id] = dag
@@ -265,25 +270,35 @@ class CentralisedPlacer:
             return "budget"
         return plan, commit, max(fin.values()), used
 
-    def append(self, pipeline_id: str, dag, request, *, edge: str | None = None
+    def append(self, pipeline_id: str, dag, request, *, edge: str | None = None, name: str | None = None
                ) -> tuple[dict[str, str] | None, str | None]:
         """A W5 append's stages (``dag``) placed for running pipeline ``pipeline_id`` at its route's ``edge``;
         committed beside it, released with it."""
-        return self.place(append_key(pipeline_id), dag, request, edge=edge)
+        return self.place(append_key(pipeline_id), dag, request, edge=edge, name=name)
 
-    def done(self, pipeline_id: str, stage_id: str) -> None:
-        """A stage completed (or was revoked): its work leaves O_v (non-model stages were never committed)."""
+    def done(self, pipeline_id: str, stage_id: str, op: str = "complete") -> None:
+        """A stage completed (``op`` "revoke": was skipped): its work leaves O_v (non-model stages were never
+        committed)."""
         for key in (pipeline_id, append_key(pipeline_id)):
-            try:
+            open_ = self.ledger._open.get(key) or {}
+            if stage_id in open_:
+                vm = open_[stage_id][0]
                 self.ledger.remove(key, stage_id)
+                self._event(op, key, stage_id=stage_id, vms=[vm])
                 return
-            except KeyError:
-                pass
 
     def release(self, pipeline_id: str) -> None:
         for key in (pipeline_id, append_key(pipeline_id)):
+            if self.ledger._open.get(key):
+                self._event("release", key, vms=sorted({vm for vm, _ in self.ledger._open[key].values()}))
             self.ledger.release(key)
             self.active.pop(key, None)
+            self.alias.pop(key, None)
+
+    def _event(self, op: str, key: str, **kw) -> None:
+        """``vms`` (complete, revoke, release) names the VMs whose domains' lines the event goes on; a commit's
+        stages name theirs."""
+        self.events.append({"op": op, "req_id": self.alias.get(key, key), "t": time.time(), **kw})
 
 
 def append_key(pipeline_id: str) -> str:
@@ -320,9 +335,11 @@ class CentralEpochLog:
         topo = placer.topology
         self.vms = {n: (e.vm,) for n, e in topo.edges.items()} | {n: tuple(c.vms) for n, c in topo.clouds.items()}
         self.logs = {d: EpochLog(run_dir, d) for d in self.vms} if run_dir else {}
+        self.run_dir = Path(run_dir) if run_dir else None
         self.k: int | None = None
         self.lines: dict = {}
         self.view = None
+        self.stage_info: dict[str, dict[str, list]] = {}   # pipeline -> stage -> [logged req id, vm, t_dispatch]
 
     def tick(self, k: int) -> None:
         """Close the open epoch's lines and snapshot epoch ``k`` (a no-op unless ``k`` is later)."""
@@ -334,13 +351,15 @@ class CentralEpochLog:
         self.flush()
         p, t = self.placer, self.now()
         p.tick()
+        ledger = self._split(p.events)
+        p.events = []
         rtt = {d: {next(iter(pair - {d})): 1000 * s for pair, s in p.rtt.items() if d in pair} for d in self.vms}
         self.lines = {d: EpochRecord(
             run_id=self.run_id, domain=d, epoch=k, t_tick=t, epoch_s=self.clock.delta_s,
             capacity_s={v: p.capacity[v] for v in vms}, outstanding_s={v: p.outstanding(v) for v in vms},
             residuals_s={v: p.snapshot[v] for v in vms},
             service_s={v: dict(p.table[v]) for v in vms}, rtt_min_ms=rtt[d], flags=self.flags,
-            control={"arm": p.mode}) for d, vms in self.vms.items()}
+            control={"arm": p.mode}, ledger=ledger.get(d, [])) for d, vms in self.vms.items()}
         self.view = EpochView.snapshot(k, {}, {}, p.topology, p.table, p.rtt, p.tpd, light_s_per_demand=p.light_s,
                                        device_s_per_demand=p.device_s)
         self.k = k
@@ -362,6 +381,62 @@ class CentralEpochLog:
         line.arrivals.append(a)
         line.decisions.append(d)
         return d
+
+    def _split(self, events) -> dict[str, list[dict]]:
+        """domain -> its events: a commit's stages split by their VMs' domains, other ops on each named VM's."""
+        dom, out = self.placer.domain_of, defaultdict(list)
+        for e in events:
+            e = dict(e)
+            if e["op"] == "commit":
+                by = defaultdict(dict)
+                for sid, (vm, sec) in e["stages"].items():
+                    by[dom[vm]][sid] = [vm, sec]
+                for d, st in by.items():
+                    out[d].append({**e, "stages": st})
+            else:
+                for d in dict.fromkeys(dom[v] for v in e.pop("vms")):
+                    out[d].append(e)
+        return out
+
+    # -- the v2 stage CSV (V-7, G-b, G-c's completions), as the DomainBroker hosts write it
+
+    def plan(self, pipeline_id: str, vm_plan: Mapping[str, str], req_id: str) -> None:
+        """The admitted stages' VMs; their rows carry ``req_id`` (the arrival's or the fragment's)."""
+        info = self.stage_info.setdefault(pipeline_id, {})
+        info.update({sid: [req_id, vm, None] for sid, vm in vm_plan.items()})
+
+    def dispatched(self, pipeline_id: str, stage_id: str, t: float) -> None:
+        info = self.stage_info.get(pipeline_id, {}).get(stage_id)
+        if info is not None:
+            info[2] = t
+
+    def drop(self, pipeline_id: str) -> None:
+        self.stage_info.pop(pipeline_id, None)
+
+    def stage_result(self, pipeline_id: str, stage_id: str, row: Mapping, req_id: str | None = None) -> None:
+        """One ``stages-<domain>.csv`` row (``domain_broker.stage_row``), the domain that of the stage's VM;
+        ``row``: vm, backend, model_sha256, ms, server_ms, success and t_dispatch (the dispatch epoch's time)."""
+        import csv
+
+        from src.broker.domain_broker import STAGE_COLUMNS, stage_row
+
+        if self.run_dir is None:
+            return
+        info = self.stage_info.get(pipeline_id, {}).get(stage_id) or [req_id or pipeline_id, row.get("vm"), None]
+        row = {**row, "vm": row.get("vm") or info[1]}
+        t = row.get("t_dispatch") if row.get("t_dispatch") is not None else info[2]
+        d = self.placer.domain_of[row["vm"]]
+        out = stage_row(req_id or info[0], stage_id, d, row, self.clock.index(self.now() if t is None else t))
+        cols = STAGE_COLUMNS
+        if self.placer.mode == "sl":  # every SL record is labelled (15 section 3.3)
+            cols, out = (*cols, "outside_proved_region"), {**out, "outside_proved_region": True}
+        path = self.run_dir / f"stages-{d}.csv"
+        new = not path.exists()
+        with path.open("a", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=cols)
+            if new:
+                w.writeheader()
+            w.writerow(out)
 
     def flush(self) -> None:
         for d, rec in self.lines.items():
