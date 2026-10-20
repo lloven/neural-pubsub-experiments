@@ -1468,7 +1468,7 @@ class DomainBroker:
 
 def config_from_args(argv=None, env: Mapping[str, str] = os.environ) -> tuple[DomainConfig, int, str]:
     """(config, port, host) from the deploy files (topology, ``<capacity-dir>/<vm>.json`` for every VM, models.yaml)
-    and the env: EPOCH_T0 (required), EPOCH_S, the section 3.3 flags, OFFERED_TEMPLATES, WORKER_INFERENCE_TOKENS_PER_DEMAND,
+    and the env: EPOCH_T0 (required), EPOCH_S, the section 3.3 flags, OFFERED_TEMPLATES, POSTED_CAP, POSTED_ONSET, WORKER_INFERENCE_TOKENS_PER_DEMAND,
     WORKER_LIGHT_MS_PER_DEMAND, and the runner's HBA_SEED, CBBA_PARALLELISM and CBBA_MAX_ROUNDS. C_v = P*_v x Delta; s-hat from each VM's bench curve at its stage models."""
     import argparse
     import json
@@ -1493,7 +1493,13 @@ def config_from_args(argv=None, env: Mapping[str, str] = os.environ) -> tuple[Do
     ap.add_argument("--run-id", default=env.get("RUN_ID", ""))
     ap.add_argument("--templates", default=env.get("OFFERED_TEMPLATES") or ",".join(TEMPLATES),
                     help="comma-separated templates the run offers (V-5: the blocks' recipe sets); default all")
+    ap.add_argument("--max-factor", type=float, default=float(env.get("POSTED_CAP") or DEFAULT_MAX_FACTOR),
+                    help="posted price cap g_max (env POSTED_CAP; tuned on tuning seeds, 12-PLAN V5 ruling 2)")
+    ap.add_argument("--onset", type=float, default=float(env.get("POSTED_ONSET") or 0.0),
+                    help="posted price congestion onset u_0 in [0, 1) (env POSTED_ONSET)")
     a = ap.parse_args(argv)
+    if not 0.0 <= a.onset < 1.0 or a.max_factor < 1.0:
+        ap.error(f"posted price: onset {a.onset} must be in [0, 1) and cap {a.max_factor} at least 1")
     templates = tuple(t for t in a.templates.split(",") if t)
     if not templates or set(templates) - set(TEMPLATES):
         ap.error(f"--templates {a.templates!r}: valid {sorted(TEMPLATES)}")
@@ -1530,7 +1536,8 @@ def config_from_args(argv=None, env: Mapping[str, str] = os.environ) -> tuple[Do
                        light_s_per_demand=float(env.get("WORKER_LIGHT_MS_PER_DEMAND") or 100.0) / 1000,
                        cbba_max_rounds=int(env.get("CBBA_MAX_ROUNDS") or DEFAULT_MAX_ROUNDS),
                        cbba_parallelism=float(env.get("CBBA_PARALLELISM") or 1.0),
-                       hba_seed=int(env.get("HBA_SEED") or 0), templates=templates)
+                       hba_seed=int(env.get("HBA_SEED") or 0), templates=templates,
+                       onset=a.onset, max_factor=a.max_factor)
     return cfg, a.port, a.host
 
 

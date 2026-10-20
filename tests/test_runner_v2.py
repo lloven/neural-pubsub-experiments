@@ -317,7 +317,8 @@ def test_edge_generator_takes_a_single_template():
                                                            epoch_s=2.0, workload_env=W)
 
 
-def test_matrix_tuning_rows_refused_until_the_broker_reads_cap_and_onset(tmp_path, monkeypatch):
+def test_matrix_tuning_rows_set_the_posted_cap_and_onset(tmp_path, monkeypatch):
+    """Stream A: the DomainBroker CLI reads POSTED_CAP and POSTED_ONSET, so the posted cap/onset grid runs."""
     from scripts import experiment_matrix_v2 as mx
     rows = mx.build_tuning()
     path = _matrix(tmp_path, rows)
@@ -325,8 +326,18 @@ def test_matrix_tuning_rows_refused_until_the_broker_reads_cap_and_onset(tmp_pat
     got = _matrix_main(monkeypatch, ["--matrix", str(path), "--select", "knob == 'parallelism'"])
     assert [k["extra_env"]["CBBA_PARALLELISM"] for k in got] == [str(r["parallelism"]) for r in rows
                                                                   if r["knob"] == "parallelism"]
-    with pytest.raises(SystemExit, match="cannot run"):
-        _matrix_main(monkeypatch, ["--matrix", str(path)])
+    got = _matrix_main(monkeypatch, ["--matrix", str(path)])
+    want = [(str(r["cap"]), str(r["onset"])) for r in rows if r["knob"] == "posted_cap_onset"]
+    assert [(k["extra_env"]["POSTED_CAP"], k["extra_env"]["POSTED_ONSET"]) for k in got
+            if "POSTED_CAP" in k["extra_env"]] == want and len(want) == 3 * 2 * len(mx.TUNING_SEEDS)
+
+
+def test_posted_cap_and_onset_reach_the_brokers_and_flags_json(tmp_path, monkeypatch, n_w):
+    from src.market.pricing import DEFAULT_MAX_FACTOR
+    flags, env = _run_of(tmp_path / "a", monkeypatch, extra_env={"POSTED_CAP": "20.0", "POSTED_ONSET": "0.5"})
+    assert (flags["POSTED_CAP"], flags["POSTED_ONSET"]) == (env["POSTED_CAP"], env["POSTED_ONSET"]) == ("20.0", "0.5")
+    flags, env = _run_of(tmp_path / "b", monkeypatch)  # the broker's defaults, recorded
+    assert (flags["POSTED_CAP"], flags["POSTED_ONSET"]) == (str(DEFAULT_MAX_FACTOR), "0.0")
 
 
 def test_b1_rr_rows_no_longer_refused(tmp_path, monkeypatch, n_w):

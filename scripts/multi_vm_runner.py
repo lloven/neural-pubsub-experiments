@@ -1309,7 +1309,9 @@ def run_single(
     knobs = {}
     if v2:
         from src.market.cbba import DEFAULT_MAX_ROUNDS
-        for k, v in (("HBA_SEED", str(seed)), ("CBBA_PARALLELISM", "1.0"), ("CBBA_MAX_ROUNDS", str(DEFAULT_MAX_ROUNDS))):
+        from src.market.pricing import DEFAULT_MAX_FACTOR
+        for k, v in (("HBA_SEED", str(seed)), ("CBBA_PARALLELISM", "1.0"), ("CBBA_MAX_ROUNDS", str(DEFAULT_MAX_ROUNDS)),
+                     ("POSTED_CAP", str(DEFAULT_MAX_FACTOR)), ("POSTED_ONSET", "0.0")):
             knobs[k] = extra_env.setdefault(k, v)
     # Centralised arms (B1-v2, rr-global): the v2 edge generators post to vm1's broker, which writes its decisions
     # in the v2 epoch-log schema into the run directory (12-PLAN BINDING ruling 1, gate V-9).
@@ -1537,8 +1539,6 @@ def matrix_refusal(row: dict, wan: bool = True) -> str | None:
         return "no peer-price refresh-interval knob on the DomainBroker"
     if row["fault"] not in MATRIX_FAULTS:
         return f"fault {row['fault']} is not wired"
-    if row["knob"] == "posted_cap_onset":
-        return "the DomainBroker CLI reads no price cap or onset from the environment (stream A)"
     return None
 
 
@@ -1600,6 +1600,8 @@ def run_matrix(args) -> None:
         extra_env = {}
         if r["knob"] == "parallelism":
             extra_env["CBBA_PARALLELISM"] = str(r["parallelism"])
+        if r["knob"] == "posted_cap_onset":  # the DomainBroker CLI's POSTED_CAP / POSTED_ONSET (stream A)
+            extra_env.update(POSTED_CAP=str(r["cap"]), POSTED_ONSET=str(r["onset"]))
         run_single(config=MATRIX_CONFIG[r["arm"]], seed=r["seed"], run_id=r["run_id"],
                    placement_mode=cfg["placement"], governance_config=cfg["governance"],
                    oracle_mode=cfg.get("oracle_mode", False), arm=cfg.get("arm"), v2=cfg.get("v2", False),
