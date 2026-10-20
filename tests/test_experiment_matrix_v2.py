@@ -103,3 +103,29 @@ def test_b1_continuous_only_in_e_c(variant):
     if variant == "right-sized":
         s = mx.summary(rows)
         assert (s["testbed_runs"], s["with_reserve"], round(s["total_hours"], 1)) == (578, 636, 162.3)
+
+
+@pytest.mark.parametrize("variant", ("right-sized", "full"))
+def test_scale_out_rows_cross_delta_with_nested_shapes(variant):
+    """E-S (O1, 12-PLAN section 13 item 4): every arm (HBA included) x workload x nested shape (K clouds, M edges
+    each, K (M + 1) brokers) x Delta in {0.5, 1, 2, 4} s, five seeds, local; the testbed rows keep Delta 2 s."""
+    rows = mx.build(variant)
+    es = [r for r in rows if r["experiment"] == "E-S"]
+    assert {r["delta"] for r in es} == {0.5, 1.0, 2.0, 4.0}
+    assert {r["delta"] for r in rows if r["experiment"] != "E-S"} == {2.0}
+    assert all(r["brokers"] == r["clouds"] * (r["edges_per_cloud"] + 1) for r in rows)
+    assert {r["brokers"] for r in es} == {3, 4, 8, 16, 32}
+    shapes = {(r["clouds"], r["edges_per_cloud"]) for r in es}
+    assert shapes == set(mx.SCALE_OUT_SHAPES) and len(shapes) == 9
+    cells = {(r["arm"], r["workload"], r["clouds"], r["edges_per_cloud"], r["delta"]) for r in es}
+    assert len(cells) == 3 * 2 * 9 * 4 and len(es) == 5 * len(cells)
+    assert all(f"K{r['clouds']}M{r['edges_per_cloud']}" in r["run_id"] and f"D{r['delta']:g}" in r["run_id"]
+               for r in es)
+    s = mx.summary(rows)
+    assert s["local_runs"] == 1080 and s["local_hours"] == pytest.approx(133.2, abs=0.05)
+
+
+def test_matrix_csv_round_trips_new_columns(tmp_path):
+    rows = [r for r in mx.build("right-sized") if r["experiment"] == "E-S"][:5]
+    mx.write_csv(rows, tmp_path / "m.csv")
+    assert mx.read_matrix(tmp_path / "m.csv") == rows

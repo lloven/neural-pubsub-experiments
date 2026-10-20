@@ -4,7 +4,7 @@ expected minutes, and the ledger rows or hypothesis it serves.
 
 Sources: planning/15 sections 3.1-3.5, 08b sections 2, 5 and 6, and the 12-PLAN section 12 rulings (deadline
 levels on E-A only; posted cap/onset and CBBA ``parallelism`` tuned on tuning seeds only; HBA warm-up excluded;
-SL2 on W0 only and outside the proved region; HBA also in the scale-out; right-sized 558 runs, 614 with reserve,
+SL2 on W0 only and outside the proved region; HBA also in the scale-out; E-S over nested shapes x Delta; right-sized 558 runs, 614 with reserve,
 157.1 h; B1-continuous in E-C adds 20: 578 runs, 636 with reserve, 162.3 h). The v1 matrix (``scripts/experiment_matrix.py``) is untouched.
 
     python -m scripts.experiment_matrix_v2 --variant right-sized --out matrix.csv
@@ -54,8 +54,8 @@ HYPOTHESIS = {
     "E-D": "COAST clauses under saturation; prices move with load",
     "E-E": "E1-C cut rejects or re-routes E1 cloud-bound requests; recovery within staleness bound plus health window",
     "E-F": "worker-failure factorial (C-S2 disclosure)",
-    "E-S": "scale-out: DEP decision latency flat in B; per-broker messages grow with fan-out; staleness grows "
-           "with depth (strengthens R1-11, R2-10)",
+    "E-S": "scale-out: DEP decision latency flat in B; per-broker messages grow with fan-out; staleness and the "
+           "staleness term grow with Delta (strengthens R1-11, R2-10)",
 }
 ARM_HYPOTHESIS = {
     "MKT0": "MKT0: welfare below DEP", "FED0": "FED0: completion and welfare below DEP",
@@ -66,22 +66,27 @@ ARM_HYPOTHESIS = {
            "accounting, compared with B1-v2 on realised welfare on the shared offered sequence, never against "
            "the per-epoch W*(F) (12-PLAN BINDING ruling 2)",
 }
+#: E-S nested shapes (K clouds, M edges per cloud; O1, F-9): two per broker count B = K (M + 1), one deeper fan-out
+#: and one with more clouds, plus the testbed's own shape (K 1, M 2) as the anchor; Delta crossed with each.
+SCALE_OUT_SHAPES = ((1, 2), (1, 3), (2, 1), (1, 7), (2, 3), (2, 7), (4, 3), (4, 7), (8, 3))
+SCALE_OUT_DELTAS = (0.5, 1.0, 2.0, 4.0)
+TESTBED_DELTA = 2.0
 HBA_NOTE = "consensus warm-up before the measurement window, excluded from measured epochs (V4c ruling 2)"
 
 FIELDS = ("run_id", "experiment", "arm", "workload", "rho", "deadline", "dynamic_f", "mix", "fault", "refresh",
-          "brokers", "depth", "knob", "cap", "onset", "parallelism", "seed", "seed_role", "venue", "warmup_s",
+          "brokers", "clouds", "edges_per_cloud", "delta", "knob", "cap", "onset", "parallelism", "seed", "seed_role", "venue", "warmup_s",
           "measurement_s", "minutes", "outside_proved_region", "ledger_rows", "hypothesis", "notes")
-_INT = {"brokers", "depth", "seed", "warmup_s", "measurement_s"}
-_FLOAT = {"rho", "dynamic_f", "cap", "onset", "parallelism", "minutes"}
+_INT = {"brokers", "clouds", "edges_per_cloud", "seed", "warmup_s", "measurement_s"}
+_FLOAT = {"rho", "delta", "dynamic_f", "cap", "onset", "parallelism", "minutes"}
 
 
 def _row(experiment, arm, seed, *, workload="W0", rho=1.0, deadline="tight", dynamic_f=0.0, mix="uniform",
-         fault="none", refresh="default", brokers=3, depth=2, knob="", cap=None, onset=None, parallelism=None,
+         fault="none", refresh="default", clouds=1, edges_per_cloud=2, delta=TESTBED_DELTA, knob="", cap=None, onset=None, parallelism=None,
          seed_role="evaluation", venue="testbed", short=False, hypothesis=None, ledger=None) -> dict:
     outside = arm == "SL2"
     parts = [experiment, arm, f"{workload}-rho{rho:g}", deadline]
     parts += [f"f{dynamic_f:g}"] * (workload == "W5") + [mix] * (mix != "uniform") + [fault] * (fault != "none")
-    parts += ["refresh4x"] * (refresh == "4x") + [f"B{brokers}d{depth}"] * (experiment == "E-S")
+    parts += ["refresh4x"] * (refresh == "4x") + [f"K{clouds}M{edges_per_cloud}", f"D{delta:g}"] * (experiment == "E-S")
     if cap is not None:
         parts.append(f"cap{cap:g}-onset{onset:g}")
     if parallelism is not None:
@@ -95,7 +100,8 @@ def _row(experiment, arm, seed, *, workload="W0", rho=1.0, deadline="tight", dyn
         hyp += "; time cost of batched exact clearing under tight deadlines (NPS-only, 12-PLAN ruling 2)"
     return {"run_id": "_".join(parts), "experiment": experiment, "arm": arm, "workload": workload, "rho": rho,
             "deadline": deadline, "dynamic_f": dynamic_f, "mix": mix, "fault": fault, "refresh": refresh,
-            "brokers": brokers, "depth": depth, "knob": knob, "cap": cap, "onset": onset, "parallelism": parallelism,
+            "brokers": clouds * (edges_per_cloud + 1), "clouds": clouds, "edges_per_cloud": edges_per_cloud,
+            "delta": delta, "knob": knob, "cap": cap, "onset": onset, "parallelism": parallelism,
             "seed": seed, "seed_role": seed_role, "venue": venue, "warmup_s": 120 if short else 240,
             "measurement_s": 300 if short else 600, "minutes": SHORT_MIN if short else RUN_MIN,
             "outside_proved_region": outside, "ledger_rows": ledger, "hypothesis": hyp,
@@ -148,10 +154,11 @@ def _cells(full: bool):
     if full:
         for arm, kill in product(("DEP", "B1", "RR"), ("kill_quarter_cloud", "kill_half_cloud")):
             yield "E-F", arm, {"rho": 0.72, "fault": kill}, s(5)
-    # E-S (off-testbed, local Docker, short runs): HBA joins DEP and EXA (12-PLAN V4c/O2 ruling 1); anchor B 3 depth 2.
-    for arm, w in product(("DEP", "EXA", "HBA"), ("W0@1.3", "W4")):
-        for b, d in list(product((4, 8, 16, 32), (2, 3))) + [(3, 2)]:
-            yield "E-S", arm, {**_workload(w), "brokers": b, "depth": d, "venue": "local", "short": True}, s(5)
+    # E-S (off-testbed, local Docker, short runs): HBA joins DEP and EXA (12-PLAN V4c/O2 ruling 1); nested shapes
+    # x the Delta sweep (12-PLAN section 13 item 4).
+    for arm, w, (k, m), delta in product(("DEP", "EXA", "HBA"), ("W0@1.3", "W4"), SCALE_OUT_SHAPES, SCALE_OUT_DELTAS):
+        yield "E-S", arm, {**_workload(w), "clouds": k, "edges_per_cloud": m, "delta": delta, "venue": "local",
+                           "short": True}, s(5)
 
 
 def build(variant: str = "right-sized") -> list[dict]:
