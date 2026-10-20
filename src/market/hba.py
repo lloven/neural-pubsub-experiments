@@ -62,6 +62,7 @@ from typing import Mapping
 import numpy as np
 
 from src.market.allocators import EpochView, _no_room
+from src.market.cbba import _is_fragment
 from src.market.export import residuals
 from src.market.routes import TEMPLATES, Route, Topology, admissible_routes, tier_segments
 from src.measurement.epoch_log import Decision
@@ -102,13 +103,28 @@ def cbra_step(r: np.ndarray, adj: np.ndarray, p: HbaParams, d: np.ndarray) -> np
     return r + p.T * (d + p.kappa * c + p.D * f)
 
 
-def cbra(r: np.ndarray, adj: np.ndarray, p: HbaParams, rng: np.random.Generator) -> tuple[np.ndarray, int]:
-    """Algorithm 2 lines 3-4: Algorithm 1 steps while the average consensus error exceeds eps_bar."""
+def cbra(r: np.ndarray, adj: np.ndarray, p: HbaParams, rng: np.random.Generator, *, me: int | None = None,
+         exchange=None) -> tuple[np.ndarray, int]:
+    """Algorithm 2 lines 3-4: Algorithm 1 steps while the average consensus error exceeds eps_bar.
+
+    Distributed (``me`` and ``exchange``, the broker's ``POST /hba/round``): agent ``me`` owns row ``me``;
+    ``exchange(step, row)`` sends it to every agent and returns {agent index: row} of that step (step 0 before
+    the first update). Every agent then holds every row, so all take the same stopping decision; with a shared
+    disturbance seed each agent's row follows the central run exactly.
+    """
+    def sync(step, r):
+        if exchange is None:
+            return r
+        got = exchange(step, r[me].tolist())
+        return np.array([got[i] for i in range(r.shape[0])], float)
+
     steps = 0
     bound = p.d_star / math.sqrt(r.shape[1])
+    r = sync(0, r)
     while steps < p.max_cbra_steps and avg_consensus_error(r, adj) > p.eps_bar:
         r = cbra_step(r, adj, p, rng.uniform(-bound, bound, r.shape))
         steps += 1
+        r = sync(steps, r)
     return r, steps
 
 
@@ -122,6 +138,21 @@ def hormone_update(h: np.ndarray, ar: np.ndarray, r: np.ndarray, chi: np.ndarray
     share = np.divide(chi, chi.sum(1, keepdims=True), out=np.zeros_like(chi), where=chi.sum(1, keepdims=True) > 0)
     received = share.T @ out  # (72): agent l sends chi_li / sum_{j in N_l} chi_jl of its dHd-
     return (1 - p.k_rho) * h + gen + received - out  # (73), (74)
+
+
+def hormone_message(i: int, h: np.ndarray, ar_i: np.ndarray, r_i: np.ndarray, chi: np.ndarray, p: HbaParams) -> dict:
+    """Agent i's part of (70)-(72): its release, its diffusion out and the share it sends each agent, and its H."""
+    gen = float(p.k_g * (np.asarray(ar_i, float) / np.asarray(r_i, float)).sum())  # (70)
+    out = p.k_d * gen  # (71)
+    row = chi[i]
+    share = out * row / row.sum() if row.sum() > 0 else np.zeros_like(row)  # (72), sender side
+    return {"gen": gen, "out": out, "share": share.tolist(), "H": float(h[i])}
+
+
+def hormone_from_messages(msgs: list[dict], p: HbaParams) -> np.ndarray:
+    """(73)-(74) for every agent from every agent's ``hormone_message`` (agent order)."""
+    received = np.sum([m["share"] for m in msgs], axis=0)
+    return np.array([(1 - p.k_rho) * m["H"] + m["gen"] - m["out"] for m in msgs]) + received
 
 
 def _norm(w: np.ndarray) -> np.ndarray:
@@ -172,7 +203,9 @@ class HbaAllocator:
     priced = False
 
     def __init__(self, topology: Topology, capacity: Mapping[str, float], *, params: HbaParams = HbaParams(),
-                 seed: int = 0, gov0: bool = False, fed0: bool = False) -> None:
+                 seed: int = 0, gov0: bool = False, fed0: bool = False, consensus_seed: int | None = None) -> None:
+        """``consensus_seed``: the disturbance generator shared by every agent of a distributed run (``clear`` with
+        ``me``); pods then draw from ``seed``, which differs per agent."""
         self.topology, self.params, self.gov0, self.fed0 = topology, params, gov0, fed0
         self.edges = list(topology.edges)
         self.vms = [topology.edges[e].vm for e in self.edges]
@@ -182,10 +215,13 @@ class HbaAllocator:
         self.r = np.array([[self.capacity[v]] for v in self.vms], float)  # pools start at C_v
         self.H = np.zeros(n)
         self.rng = np.random.default_rng(seed)
+        self.cbra_rng = None if consensus_seed is None else np.random.default_rng(consensus_seed)
         self.last: HbaResult | None = None
 
     def menu(self, view: EpochView, request, gov0: bool | None = None) -> list[Route]:
         gov0 = self.gov0 if gov0 is None else gov0
+        if _is_fragment(request):  # an append: its one route (V12 ruling 4, as every arm)
+            return view.menu(request, [request.route])
         return view.menu(request, admissible_routes(request, self.topology, gov0=gov0, fed0=self.fed0))
 
     def _chi(self, view: EpochView) -> np.ndarray:
@@ -199,16 +235,26 @@ class HbaAllocator:
         return chi
 
     def _edge_s(self, view: EpochView, edge: str, request) -> float:
+        if _is_fragment(request):
+            return sum(view.stage_s(edge, s) for s in request.stages) if request.route.domains[0] == edge else 0.0
         dag = TEMPLATES[request.template]()
         return sum(view.stage_s(edge, dag.get_stage(s)) for s in tier_segments(dag)["edge"])
 
-    def _epoch(self, view: EpochView, serve, room, residual_after) -> HbaResult:
+    def _epoch(self, view: EpochView, serve, room, residual_after, me: str | None = None, exchange=None) -> HbaResult:
         """One iteration of Algorithm 2. ``serve(request, route)`` is the availability check (None or a reason);
         ``room(route)`` the same check without taking anything (for the reject reason);
-        ``residual_after(result)`` gives each edge VM's AR after the epoch's pods, for (70)."""
+        ``residual_after(result)`` gives each edge VM's AR after the epoch's pods, for (70).
+
+        Distributed (``me``, ``exchange(key, msg) -> {agent: msg}``): CBRA rows per step ("r<step>"), then, after
+        ``me``'s own pods, one hormone message per agent ("h"), which is also the epoch's barrier."""
         p = self.params
         chi = self._chi(view)
-        self.r, steps = cbra(self.r, self.adj, p, self.rng)
+        if exchange is None:
+            self.r, steps = cbra(self.r, self.adj, p, self.rng)
+        else:
+            i = self.edges.index(me)
+            self.r, steps = cbra(self.r, self.adj, p, self.cbra_rng or self.rng, me=i, exchange=lambda s, row: {
+                self.edges.index(a): v for a, v in exchange(f"r{s}", row).items()})
         res = HbaResult({}, {}, {}, 0.0, steps, steps * int(self.adj.sum()))
         for req in view.bids:
             menu = self.menu(view, req)
@@ -233,8 +279,12 @@ class HbaAllocator:
                 uncapped = self.menu(view, req, gov0=True)
                 res.reasons[req.req_id] = why if why not in (None, "capacity") else _no_room(menu, uncapped, room)
         left = residual_after(res)
-        ar = np.array([[left[v]] for v in self.vms], float)
-        self.H = hormone_update(self.H, ar, self.r, chi, p)
+        ar = np.array([[left.get(v, 0.0)] for v in self.vms], float)
+        if exchange is None:
+            self.H = hormone_update(self.H, ar, self.r, chi, p)
+        else:
+            got = exchange("h", hormone_message(i, self.H, ar[i], self.r[i], chi, p))
+            self.H = hormone_from_messages([got[e] for e in self.edges], p)
         res.messages += int((chi > 0).sum())
         self.last = res
         return res
@@ -265,14 +315,19 @@ class HbaAllocator:
 
         return dict(self._epoch(view, serve, room, residual_after).routes)
 
-    def clear(self, view: EpochView, hosts) -> HbaClearing:
-        """The availability check is each domain's authoritative Reserve and Commit (``reserve_route``)."""
+    def clear(self, view: EpochView, hosts, *, me: str | None = None, exchange=None) -> HbaClearing:
+        """The availability check is each domain's authoritative Reserve and Commit (``reserve_route``).
+
+        Distributed (the domain broker): ``me`` is this edge agent and ``view.bids`` its own pods; ``hosts`` maps
+        peers to proxies, so the reject reason reads the snapshot counts and AR is ``me``'s own residual."""
         from src.broker.admission import _route_stages, reserve_route, route_id  # admission imports allocators
 
         vms, refusals = {}, [0]
 
         def serve(req, route):
-            got, fail = reserve_route(route, req.req_id, view.epoch, hosts, _route_stages(route, req, None), req)
+            frag = req if _is_fragment(req) else None
+            got, fail = reserve_route(route, req.req_id, view.epoch, hosts, _route_stages(route, req, frag),
+                                      frag.request if frag else req)
             if fail is None:
                 vms[req.req_id] = got
             else:
@@ -282,9 +337,17 @@ class HbaAllocator:
         def residual_after(res):  # each agent's own residual after the epoch's commits (local information)
             return {v: x for e in self.edges for v, x in residuals(hosts[e].capacity, hosts[e].work).items()}
 
+        if me is not None:
+            def residual_after(res):  # noqa: F811 (only my own residual is local information)
+                return residuals(hosts[me].capacity, hosts[me].work)
+
+            def room(r):
+                return all(view.counts.get(b, 0) > 0 for b in r.blocks)
+        else:
+            def room(r):
+                return all(hosts[b[0]].budget_of(b) > 0 for b in r.blocks)
         ts = time.perf_counter()
-        res = self._epoch(view, serve, lambda r: all(hosts[b[0]].budget_of(b) > 0 for b in r.blocks),
-                          residual_after)
+        res = self._epoch(view, serve, room, residual_after, me=me, exchange=exchange)
         control = time.perf_counter() - ts
         res.refusals, res.stage_vms = refusals[0], vms
         decisions = [Decision(r.req_id, route_id(res.routes[r.req_id]), None, None, None, vms[r.req_id])

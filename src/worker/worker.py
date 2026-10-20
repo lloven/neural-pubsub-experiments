@@ -283,6 +283,8 @@ class StageResult:
     # sha256 of the model that served an endpoint stage, as the server reports
     # it; "" for light, device and sleep stages.
     model_sha256: str = ""
+    # the inference server's own service time of an endpoint stage (None otherwise)
+    server_ms: Optional[float] = None
 
 
 # ---------------------------------------------------------------------------
@@ -541,7 +543,7 @@ class Worker:
         """
         return await backends.run(assignment, self.config, self._http_client)
 
-    async def _run_endpoint(self, assignment: StageAssignment) -> str:
+    async def _run_endpoint(self, assignment: StageAssignment) -> backends.BackendResult:
         """Forward a model stage to the VM's inference server.
 
         The server's limiter bounds concurrency and thread-seconds per VM;
@@ -550,7 +552,7 @@ class Worker:
         t0 = time.perf_counter()
         res = await self._infer(assignment)
         self._service.update(assignment.stage_type, time.perf_counter() - t0)
-        return res.model_sha256
+        return res
 
     async def execute_stage(self, assignment: StageAssignment) -> StageResult:
         """Simulate execution of a pipeline stage.
@@ -582,7 +584,7 @@ class Worker:
         error: Optional[str] = None
         success = True
         backend_used = self.config.compute_backend
-        model_sha256 = ""
+        model_sha256, server_ms = "", None
 
         try:
             if self.config.compute_backend == "endpoint":
@@ -596,7 +598,8 @@ class Worker:
                     backend_used,
                 )
                 if backend_used == "endpoint":
-                    model_sha256 = await self._run_endpoint(assignment)
+                    res = await self._run_endpoint(assignment)
+                    model_sha256, server_ms = res.model_sha256, res.server_ms
                 else:
                     await backends.run(assignment, self.config, self._http_client)
             else:
@@ -636,6 +639,7 @@ class Worker:
             error=error,
             compute_backend=backend_used,
             model_sha256=model_sha256,
+            server_ms=server_ms,
         )
 
         # Sharded-oracle: if the dispatcher specified an explicit
@@ -675,6 +679,7 @@ class Worker:
             # prove real inference ran.
             "compute_backend": result.compute_backend,
             "model_sha256": result.model_sha256,
+            "server_ms": result.server_ms,
         }
         if self._http_client is None:
             logger.warning(

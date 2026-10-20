@@ -7,7 +7,8 @@
 | LED0 | ``RESERVATION_LEDGER=off`` | no hold, no within-epoch decrement (``DomainHost.reserve``)        |
 | GOV0 | ``GOVERNANCE=off``         | caps off the menus; would-be violations counted (admission)        |
 | PX0  | ``PRICES=fixed``           | block prices at reserve for the whole run (``DomainHost.tick``)    |
-| SL   | ``ARM=SL``                 | stream B's v1 path (V10s); recorded here only                      |
+| SL2  | ``ARM=SL2``                | stage items on the v2 broker (``market.stage_level``; V10s ruling 3) |
+|      | ``ARM=SL``                 | the v1-path SL (stream B's V10s), development only                 |
 
 F2-off is not built (12:103; 15 F-8). ``ALLOCATOR=exact`` selects the batched arm,
 ``cbba`` and ``hormone`` are later packages. Every switch is written to the run's
@@ -36,7 +37,7 @@ class Flags:
     reservation_ledger: str = "on"
     governance: str = "on"
     prices: str = "posted"
-    arm: str = ""  # labels an outside-region arm (SL); its behaviour lives on stream B's v1 path
+    arm: str = ""  # "SL2": the v2 stage-level arm, outside the proved region (src.market.stage_level)
 
     def __post_init__(self) -> None:
         for name, allowed in _VALUES.items():
@@ -57,3 +58,4 @@ class Flags:
     led0 = property(lambda self: self.reservation_ledger == "off")
     gov0 = property(lambda self: self.governance == "off")
     px0 = property(lambda self: self.prices == "fixed")
+    sl = property(lambda self: self.arm == "SL2")

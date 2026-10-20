@@ -227,6 +227,17 @@ def test_submit_to_dispatch_end_to_end_in_process(tmp_path, arm):
         assert "tasks" in keys and any(x.endswith("/r2") for x in keys) and any("outcome" in x for x in keys)
     else:
         assert not fed.router.calls(path="/cbba/round")
+    if arm == "HBA":  # pool rows and hormone diffusion over HTTP, both directions; replicas agree
+        for a, b in (("e1", "E2"), ("e2", "E1")):
+            keys = {m["key"] for m in fed.router.calls(a, "/hba/round") if m["agent"] == b}
+            assert {"r0", "h"} <= keys
+        e1, e2 = (fed.brokers[d]._hba for d in ("E1", "E2"))
+        assert e1.H == pytest.approx(e2.H) and e1.r == pytest.approx(e2.r) and e1.H.sum() > 0
+    else:
+        assert not fed.router.calls(path="/hba/round")
+    if arm in ("CBBA", "HBA"):  # the control plane's cost per epoch on the edge lines
+        ctl = [r.control for r in recs if r.domain in ("E1", "E2") and r.control]
+        assert len(ctl) >= 2 * 29 and all(c["control_ms"] >= 0 and c["messages"] > 0 for c in ctl)
 
 
 @pytest.mark.parametrize("arm", list(ARMS))
@@ -241,3 +252,210 @@ def test_epoch_log_replays_with_identities(tmp_path, arm):
     assert totals["epochs_failed"] == 0 and totals["w_dep"] > 0 and totals["w_f"] > totals["w_dep"]
     if arm == "EXA":
         assert {r.arm for r in results if r.epoch > 0} == {"EXA"}
+
+
+# ------------------------------------------------------------------ V4c item 3: F2 split weights
+
+
+@pytest.mark.parametrize("arm", ["DEP", "EXA"])
+def test_split_weights_are_the_previous_epochs_offered_shares(tmp_path, arm):
+    from src.market.export import recipe_seconds, residuals, split_export
+
+    async def go():
+        fed = Fed(tmp_path, flags=ARMS[arm], workers=())
+        await fed.start()
+        await fed.tick(0)
+        for i, t in enumerate(["cqi_chain", "anomaly_sp", "cqi_chain", "ran_entangled"]):
+            await fed.submit(offered(f"r{i}", template=t, value=1e-9))  # offered, then priced out or held
+        await fed.tick(1)
+        await fed.tick(2)
+        await fed.close()
+
+    asyncio.run(go())
+    e1 = {r.epoch: r for r in read_epochs(tmp_path / "epochs-E1.jsonl")}
+    e2 = {r.epoch: r for r in read_epochs(tmp_path / "epochs-E2.jsonl")}
+    assert e1[0].weights == (1.0, 1.0)  # no previous epoch
+    assert e1[1].weights == (3.0, 1.0)  # epoch 0 at E1: three cloud-bound, one edge-only arrival
+    assert e1[2].weights == (1.0, 1.0) and e2[1].weights == (1.0, 1.0)  # nothing offered: the even split
+    r = e1[1]
+    cb = [recipe_seconds(x, r.service_s["vm1"]) for x in r.recipes[("E1", "cb")]]
+    eo = [recipe_seconds(x, r.service_s["vm1"]) for x in r.recipes[("E1", "eo")]]
+    want = split_export(r.residuals_s["vm1"], cb, eo, (3.0, 1.0))
+    assert (r.export[("E1", "cb")], r.export[("E1", "eo")]) == want != split_export(r.residuals_s["vm1"], cb, eo)
+
+
+# ------------------------------------------------------------------ V4c item 4: stage CSV (v2 path)
+
+STAGE_COLUMNS = ["pipeline", "stage", "domain", "vm", "backend", "model_sha256", "service_ms", "queue_ms", "epoch",
+                 "success"]
+
+
+def test_stage_csv_rows_per_host(tmp_path):
+    import csv
+
+    async def go():
+        fed = Fed(tmp_path)
+        await fed.start()
+        await fed.tick(0)
+        assert (await fed.submit(offered("r1")))["decision"]["route_id"] == "cqi_chain/E1/E1/cb"
+        await fed.drain()
+        await fed.tick(1)
+        await fed.submit(offered("r2", template="ran_entangled", origin="E2"))
+        await fed.drain()
+        await fed.close()
+        return fed
+
+    fed = asyncio.run(go())
+    rows = {}
+    for d in ("E1", "E2", "C"):
+        with open(tmp_path / f"stages-{d}.csv") as f:
+            r = csv.DictReader(f)
+            assert r.fieldnames == STAGE_COLUMNS
+            rows[d] = list(r)
+    seg = {t: routes.tier_segments(routes.TEMPLATES[t]()) for t in ("cqi_chain", "ran_entangled")}
+    assert sorted(x["stage"] for x in rows["E1"]) == sorted(seg["cqi_chain"]["edge"])
+    assert sorted(x["stage"] for x in rows["C"]) == sorted(seg["cqi_chain"]["cloud"])
+    assert sorted(x["stage"] for x in rows["E2"]) == sorted(seg["ran_entangled"]["edge"])
+    ran = {(e["pipeline_id"], e["stage_id"]): VM_OF_WORKER[w] for w in VM_OF_WORKER
+           for e in fed.router.calls(w, "/execute")}
+    for d, xs in rows.items():
+        for x in xs:
+            assert x["domain"] == d and x["vm"] == ran[(x["pipeline"], x["stage"])]
+            assert x["backend"] == "sleep" and x["model_sha256"] == "" and x["success"] == "True"
+            assert float(x["service_ms"]) > 0 and float(x["queue_ms"]) == 0.0  # no server: the sleep is the service
+            assert x["epoch"] == ("0" if x["pipeline"] == "r1" else "1")
+
+
+def test_stage_row_splits_server_service_from_queue():
+    from src.broker.domain_broker import stage_row
+
+    row = {"node": "w", "vm": "vm3", "t_dispatch": 1001.0, "ms": 40.0, "backend": "endpoint", "model_sha256": "a",
+           "server_ms": 15.0, "success": True}
+    got = stage_row("r1", "nrt_aggregate", "C", row, epoch=0)
+    assert got == {"pipeline": "r1", "stage": "nrt_aggregate", "domain": "C", "vm": "vm3", "backend": "endpoint",
+                   "model_sha256": "a", "service_ms": 15.0, "queue_ms": 25.0, "epoch": 0, "success": True}
+
+
+# ------------------------------------------------------------------ V4c item 5: the real-time run() loop
+
+
+def test_run_loop_ticks_on_the_shared_epoch_clock(tmp_path):
+    """Three served loops on one EPOCH_T0 (real time, Delta = 0.2 s, ~1.4 s wall): every tick line's epoch is the
+    shared clock's index at its tick time. A tick that overruns skips the epochs it missed instead of ticking
+    them late (a loaded machine may make any broker skip, so only E1's forced skip is asserted), and an RTT probe that hangs (E2's /health) blocks neither the ticks nor the probes of other peers."""
+    import time
+
+    from src.measurement.epoch_clock import EpochClock
+
+    delta = 0.2
+    clock = EpochClock(time.time() + 0.05, delta)
+    fed = Fed(tmp_path, workers=(), now=time.time, epoch_clock=clock, http_timeout_s=5.0)
+    fed.router.hang_health.add("e2")
+    e1 = fed.brokers["E1"]
+    plain, slow = e1.epoch_tick, {}
+
+    async def overrun(k):
+        rec = await plain(k)
+        if not slow:  # E1's first tick overruns by 2.5 epochs
+            slow[k] = True
+            await asyncio.sleep(2.5 * delta)
+        return rec
+
+    e1.epoch_tick = overrun
+
+    async def go():
+        tasks = [asyncio.create_task(b.run()) for b in fed.brokers.values()]
+        await asyncio.sleep(7 * delta)
+        for b in fed.brokers.values():
+            b._stopped = True
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await fed.close()
+
+    asyncio.run(asyncio.wait_for(go(), 10))
+    for d in URL:
+        recs = read_epochs(tmp_path / f"epochs-{d}.jsonl")
+        ks = [r.epoch for r in recs]
+        assert len(ks) >= 3 and ks == sorted(set(ks)), (d, ks)
+        # the label is the clock's index at the tick (20 ms allowed for the hand-off to the tick thread)
+        assert all(r.epoch in (clock.index(r.t_tick), clock.index(r.t_tick - 0.02)) for r in recs), \
+            (d, [(r.epoch, r.t_tick) for r in recs])
+    (k1,) = slow
+    ks = [r.epoch for r in read_epochs(tmp_path / "epochs-E1.jsonl")]
+    assert ks[ks.index(k1) + 1] >= k1 + 2  # it ends inside epoch k1 + 2: epoch k1 + 1 is skipped, not ticked late
+    assert e1.rtt.probes("C") >= 3 and e1.rtt.probes("E2") == 0
+
+
+# ------------------------------------------------------------------ V4c binding addition: real admission time
+
+
+def test_posted_reply_carries_the_admission_time():
+    async def go():
+        fed = Fed(workers=())
+        await fed.start()
+        await fed.tick(0)
+        fed.clock.t += 0.25
+        ok = await fed.submit(offered("r1"))
+        no = await fed.submit(offered("r2", value=1e-9))
+        await fed.close()
+        return ok, no
+
+    ok, no = asyncio.run(go())
+    assert ok["decision"]["route_id"] and ok["t_admit"] == pytest.approx(1000.25)
+    assert no["decision"]["route_id"] is None and no["t_admit"] is None
+
+
+@pytest.mark.parametrize("arm", ["EXA", "CBBA", "HBA"])
+def test_batched_reply_waits_for_the_decision_and_its_admission_time(arm):
+    """``"wait": true``: the reply comes when the request is decided at tick k + 1, with the time it was admitted
+    (the W5 timer's anchor); without it the reply is "held" at once, as before."""
+    from tests.federation_http import _enc
+
+    async def go():
+        fed = Fed(flags=ARMS[arm], workers=())
+        await fed.start()
+        await fed.tick(0)
+        held = await fed.submit(offered("r0"))
+        waiting = asyncio.create_task(fed.client.post("http://e1/v2/submit", json={"request": _enc(offered("r1")),
+                                                                                      "wait": True}))
+        await asyncio.sleep(0.05)
+        assert not waiting.done()
+        await fed.tick(1)
+        reply = (await asyncio.wait_for(waiting, 5)).json()
+        await fed.close()
+        return held, reply
+
+    held, reply = asyncio.run(go())
+    assert held["status"] == "held"
+    assert reply["status"] == "decided" and reply["decision"]["req_id"] == "r1"
+    assert reply["decision"]["route_id"] and reply["t_admit"] == pytest.approx(1002.0)  # tick 1 of the fake clock
+
+
+def test_decision_spanning_a_tick_is_logged_in_its_tag_epoch(tmp_path):
+    """The origin ticks while one of its admissions is in flight (C commits after both ticked): the decision is
+    written to the line of the epoch whose tag it reserved under, which the replay checks it against."""
+    async def go():
+        fed = Fed(tmp_path, workers=())
+        await fed.start()
+        await fed.tick(0)
+        loop = asyncio.get_running_loop()
+        e1, c = fed.brokers["E1"], fed.brokers["C"]
+        plain = c.domain_host.commit
+
+        def commit_late(hid, stages):  # runs in C's market thread
+            fed.clock.t = 1000.3  # inside the holds' 0.5 s ttl (the hosts take the epoch index from the tick)
+            c.domain_host.tick(1)
+            asyncio.run_coroutine_threadsafe(e1.epoch_tick(1), loop).result(5)
+            return plain(hid, stages)
+
+        c.domain_host.commit = commit_late
+        d = (await fed.submit(offered("r1")))["decision"]
+        assert d["route_id"] == "cqi_chain/E1/E1/cb"
+        await fed.tick(2)
+        await fed.close()
+
+    asyncio.run(go())
+    lines = {r.epoch: r for r in read_epochs(tmp_path / "epochs-E1.jsonl")}
+    assert [x.req_id for x in lines[0].decisions] == ["r1"] and not lines[1].decisions
+    assert [a.req_id for a in lines[0].arrivals] == ["r1"]

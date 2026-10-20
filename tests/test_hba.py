@@ -176,3 +176,57 @@ def test_move_exponents_default_to_precursor_values():
     # Wu, Varzonova, Schranz, ICAART 2026 (doi 10.5220/0014318900004052), eq. (15): lambda = 2, gamma = 7.
     p = hba.HbaParams()
     assert (p.alpha_c, p.alpha_h) == (2.0, 7.0)
+
+
+# ------------------------------------------------------------ distributed rounds (V4c: POST /hba/round)
+
+
+def _threads(agents, run):
+    import threading
+
+    box, barrier, got = {}, threading.Barrier(len(agents)), {}
+
+    def exchange_for(a):
+        def exchange(key, msg):
+            box[(key, a)] = msg
+            barrier.wait()
+            out = {b: box[(key, b)] for b in agents}
+            barrier.wait()
+            return out
+        return exchange
+
+    ts = [threading.Thread(target=lambda a=a: got.__setitem__(a, run(a, exchange_for(a)))) for a in agents]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(10)
+    return got
+
+
+def test_distributed_cbra_equals_central():
+    """Each agent owns its pool row and exchanges it every step; with the shared consensus seed every agent ends
+    with the central run's pools and step count."""
+    p = hba.HbaParams()
+    adj = np.ones((3, 3)) - np.eye(3)
+    r0 = np.array([[3.0], [1.0], [2.2]])
+    central, steps = hba.cbra(r0, adj, p, np.random.default_rng(4))
+    assert steps > 1
+
+    def run(i, exchange):
+        return hba.cbra(r0, adj, p, np.random.default_rng(4), me=i,
+                        exchange=lambda step, row: exchange(f"r{step}", row))
+
+    got = _threads([0, 1, 2], run)
+    for i in range(3):
+        assert got[i][1] == steps and got[i][0] == pytest.approx(central)
+
+
+def test_distributed_hormone_equals_central():
+    """(70)-(74) from one message per agent (its release, diffusion shares and H) equal the central update."""
+    chi = np.array([[0, 1, 0], [1, 0, 0.5], [0, 0.5, 0]], float)
+    ar = np.array([[2.0], [1.0], [4.0]])
+    r = np.full((3, 1), 4.0)
+    h0 = np.array([1.0, 0.5, 0.0])
+    p = hba.HbaParams()
+    msgs = [hba.hormone_message(i, h0, ar[i], r[i], chi, p) for i in range(3)]
+    assert hba.hormone_from_messages(msgs, p) == pytest.approx(hba.hormone_update(h0, ar, r, chi, p))

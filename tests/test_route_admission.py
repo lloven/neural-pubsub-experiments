@@ -127,17 +127,6 @@ def test_abort_of_uncommitted_hold_restores_budget():
     assert e1.budget_of(("E1", "cb")) == 0
 
 
-def test_hold_open_at_tick_is_dropped_without_restoring_new_budget():
-    hosts, view, _ = federation()
-    e1 = hosts["E1"]
-    hid, _ = e1.reserve(("E1", "cb"), "h1", 0)
-    e1.tick(1)
-    n = e1.budget[("E1", "cb")]
-    assert e1.commit(hid, []) is None
-    e1.abort(hid)
-    assert e1.budget[("E1", "cb")] == n
-
-
 def test_menu_fixed_at_epoch_snapshot():
     hosts, view, (table, rtt, _) = federation()
     req = offered("r1", deadline_ms=2000.0)
@@ -264,3 +253,56 @@ def test_gov0_disables_host_recheck():
     req, route = _off_origin()
     vms, why = adm.reserve_route(route, req.req_id, 0, hosts, {}, request=req)
     assert why is None and req.req_id in hosts["E1"].live[("E1", "cb")]
+
+
+# ------------------------------------------------------------ V4c binding addition: atomic across a tick
+
+
+def test_tick_between_alive_and_commit_keeps_the_hold():
+    """A host that ticks between /v2/alive and /v2/commit keeps the hold (it carries its epoch tag and the new
+    epoch's budget is taken by it), so the route commits on every host."""
+    hosts, view, _ = federation()
+    c = hosts["C"]
+    plain = c.commit
+
+    def commit_after_tick(hid, stages):
+        c.tick(1)
+        return plain(hid, stages)
+
+    c.commit = commit_after_tick
+    _, d = hosts["E1"].admit(offered("r1"), view, hosts)
+    assert d.route_id == "cqi_chain/E1/E1/cb" and d.reject_reason is None
+    assert "r1" in c.live[("C", "all")] and sum(c.work.outstanding(v) for v in c.vms) > 0
+    assert c.budget[("C", "all")] == c.counts[("C", "all")] - 1  # the carried hold took a slot of epoch 1
+    assert "r1" in hosts["E1"].live[("E1", "cb")] and not c._holds and not hosts["E1"]._holds
+
+
+def test_carried_hold_aborted_restores_the_new_budget():
+    hosts, _, _ = federation()
+    c = hosts["C"]
+    hid, _ = c.reserve(("C", "all"), "r1", 0)
+    c.tick(1)
+    assert c.alive(hid) and c._holds[hid].tag == 0 and c.budget[("C", "all")] == c.counts[("C", "all")] - 1
+    c.abort(hid)
+    assert c.budget[("C", "all")] == c.counts[("C", "all")]
+
+
+@pytest.mark.parametrize("fail", ["none", "raise"])
+def test_failed_commit_unwinds_every_host(fail):
+    """Commit is never partial: a host whose commit fails (lapsed hold, lost call) makes every host that already
+    committed unwind it, with no residual O_v, live slot or hold anywhere, and a reason."""
+    hosts, view, _ = federation()
+    e1, c = hosts["E1"], hosts["C"]
+    before = {d: dict(h.budget) for d, h in hosts.items()}
+
+    def broken(hid, stages):
+        if fail == "raise":
+            raise RuntimeError("commit lost")
+        return None
+
+    c.commit = broken
+    _, d = e1.admit(offered("r1"), view, hosts)
+    assert d.route_id is None and d.reject_reason == "capacity"
+    for h in hosts.values():
+        assert all(h.work.outstanding(v) == 0 for v in h.vms) and not any("r1" in s for s in h.live.values())
+    assert not e1._holds and e1.budget == before["E1"]

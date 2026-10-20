@@ -36,6 +36,7 @@ class Router(httpx.AsyncBaseTransport):
         self.log: list[tuple[str, str, str, object]] = []
         self._t: dict[str, httpx.ASGITransport] = {}
         self.down: set[str] = set()  # hosts that refuse connections
+        self.hang_health: set[str] = set()  # hosts whose GET /health never answers (an RTT probe that hangs)
 
     def mount(self, host: str, app) -> None:
         self._t[host] = httpx.ASGITransport(app=app)
@@ -45,6 +46,8 @@ class Router(httpx.AsyncBaseTransport):
         self.log.append((request.url.host, request.method, request.url.path, body))
         if request.url.host in self.down:
             raise httpx.ConnectError(f"{request.url.host} down", request=request)
+        if request.url.host in self.hang_health and request.url.path == "/health":
+            await asyncio.Event().wait()
         return await self._t[request.url.host].handle_async_request(request)
 
     def calls(self, host: str | None = None, path: str | None = None, method: str = "POST"):
@@ -54,7 +57,7 @@ class Router(httpx.AsyncBaseTransport):
 
 class Fed:
     def __init__(self, run_dir=None, *, flags: Flags = Flags(), cap=None, workers=WORKERS, device_s=0.0005,
-                 speed=0.0005, **kw) -> None:
+                 speed=0.0005, now=None, epoch_clock=None, **kw) -> None:
         self.router, self.clock = Router(), Clock(T0)
         self.client = httpx.AsyncClient(transport=self.router, timeout=30.0)
         self.table = _table()
@@ -63,9 +66,9 @@ class Fed:
             cfg = DomainConfig(domain=d, topology=TOPO, capacity_s=dict(CAP if cap is None else cap),
                                table=self.table, tokens_per_demand=TPD,
                                peers={p: u for p, u in URL.items() if p != d}, self_url=url,
-                               clock=EpochClock(T0, DELTA), flags=flags, run_dir=run_dir, run_id="t",
+                               clock=epoch_clock or EpochClock(T0, DELTA), flags=flags, run_dir=run_dir, run_id="t",
                                device_s_per_demand=device_s, **kw)
-            b = self.brokers[d] = DomainBroker(cfg, client=self.client, now=self.clock)
+            b = self.brokers[d] = DomainBroker(cfg, client=self.client, now=now or self.clock)
             self.router.mount(url[len("http://"):], b.build_app())
         self.workers = []
         for node, label, d in workers:
@@ -111,7 +114,8 @@ def offered(rid, template="cqi_chain", origin="E1", value=100.0, deadline_ms=1e6
 TEMPLATES = list(routes.TEMPLATES)
 
 
-ARMS = {"DEP": Flags(), "EXA": Flags(allocator="exact"), "CBBA": Flags(allocator="cbba")}
+ARMS = {"DEP": Flags(), "EXA": Flags(allocator="exact"), "CBBA": Flags(allocator="cbba"),
+        "HBA": Flags(allocator="hormone")}
 
 
 async def drive(fed: Fed, *, epochs: int, per_epoch: int, seed: int = 0, drain_each: bool = True) -> list:
