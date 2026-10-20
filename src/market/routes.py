@@ -190,3 +190,38 @@ def admissible_routes(request, topology: Topology, *, gov0: bool = False, fed0: 
         else:
             menu.append(Route(request.template, request.origin, e, "eo", ((e, "eo"),)))
     return menu
+
+
+# ---------------------------------------------------------------------------
+# Leaf-block family
+# ---------------------------------------------------------------------------
+
+
+def leaf_family(topology: Topology, templates, split: str | None = "F2", *, fragments: bool = True) -> dict[Block, frozenset]:
+    """Exported block -> the route leaves (``Route.key``) it constrains.
+
+    Leaves are every route of every template from every origin, plus (with
+    ``fragments``) the one fragment leaf of each such route. ``split="F2"``
+    exports separate cloud-bound and edge-only counts per edge; ``split=None``
+    is the unsplit family (one count per edge), kept only to show it crosses.
+    """
+    if split not in ("F2", None):
+        raise ValueError(f"unknown split {split!r}")
+    fam: dict[Block, set] = {}
+    for template in templates:
+        for origin in topology.edges:
+            for r in admissible_routes(RouteRequest(template, origin), topology):
+                leaves = [r] + ([_fragment_route(r, r)] if fragments else [])
+                for leaf in leaves:
+                    for b in leaf.blocks:
+                        if split is None and b[0] in topology.edges:
+                            b = (b[0], "all")
+                        fam.setdefault(b, set()).add(leaf.key)
+    return {b: frozenset(s) for b, s in fam.items()}
+
+
+def is_laminar(family: Mapping) -> bool:
+    """Every two blocks are disjoint or nested."""
+    sets = list(family.values())
+    # ponytail: O(n^2) pair scan; the family has a handful of blocks per topology.
+    return all(not (a & b) or a <= b or b <= a for i, a in enumerate(sets) for b in sets[i + 1:])

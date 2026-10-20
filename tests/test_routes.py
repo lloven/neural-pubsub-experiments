@@ -143,3 +143,47 @@ def test_fragment_menu_is_one_route_in_nested_family(topo):
     eo_parent = next(r for r in routes.admissible_routes(routes.RouteRequest("ran_entangled", "E1"), topo) if r.edge == "E2")
     (frag,) = routes.admissible_routes(routes.RouteRequest("ran_entangled", "E1"), topo, fragment=eo_parent, gov0=True, fed0=True)
     assert (frag.kind, frag.edge, frag.blocks, frag.domains) == ("frag", "E2", (("E2", "eo"),), ("E2",))
+
+
+def test_is_laminar_on_small_families():
+    assert routes.is_laminar({"a": frozenset({1, 2}), "b": frozenset({1}), "c": frozenset({3})})
+    assert not routes.is_laminar({"a": frozenset({1, 2}), "b": frozenset({2, 3})})
+
+
+def test_family_with_f2_split_is_laminar(topo):
+    fam = routes.leaf_family(topo, routes.TEMPLATES, fragments=False)
+    assert set(fam) == {("E1", "cb"), ("E1", "eo"), ("E2", "cb"), ("E2", "eo"), ("C", "all")}
+    assert fam[("C", "all")] == fam[("E1", "cb")] | fam[("E2", "cb")]
+    assert all(k[3] == "eo" and k[0] == "ran_entangled" for e in ("E1", "E2") for k in fam[(e, "eo")])
+    assert routes.is_laminar(fam)
+
+
+def test_family_without_split_crosses(topo):
+    """05b: two ingresses plus an edge-only template cross C when an edge exports one count."""
+    fam = routes.leaf_family(topo, routes.TEMPLATES, split=None, fragments=False)
+    assert set(fam) == {("E1", "all"), ("E2", "all"), ("C", "all")}
+    assert not routes.is_laminar(fam)
+    # The second ingress creates the crossing: with one ingress the family is a chain.
+    one = routes.Topology(edges={"E1": topo.edges["E1"]}, clouds=topo.clouds)
+    assert routes.is_laminar(routes.leaf_family(one, routes.TEMPLATES, split=None, fragments=False))
+    # Without the edge-only template the unsplit family nests too.
+    assert routes.is_laminar(routes.leaf_family(topo, ["cqi_chain", "anomaly_sp"], split=None, fragments=False))
+
+
+def test_family_with_fragment_leaves_is_laminar(topo):
+    """F-3: C-only fragment leaves are children of C, edge-only ones of the edge-only block."""
+    base = routes.leaf_family(topo, routes.TEMPLATES, fragments=False)
+    fam = routes.leaf_family(topo, routes.TEMPLATES)
+    assert set(fam) == set(base)
+    c_frags = fam[("C", "all")] - base[("C", "all")]
+    assert c_frags and all(k[3] == "frag" for k in c_frags)
+    assert fam[("C", "all")] == fam[("E1", "cb")] | fam[("E2", "cb")] | c_frags
+    for e in ("E1", "E2"):
+        assert fam[(e, "cb")] == base[(e, "cb")]
+        assert fam[(e, "eo")] > base[(e, "eo")]
+    assert routes.is_laminar(fam)
+
+
+def test_unknown_split_raises(topo):
+    with pytest.raises(ValueError):
+        routes.leaf_family(topo, routes.TEMPLATES, split="F1")
