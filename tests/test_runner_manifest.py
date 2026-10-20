@@ -68,7 +68,8 @@ def test_manifest_written_every_run(quiet_run, monkeypatch):
 def test_every_run_flags_json_carries_all_six_switches(quiet_run, arm):
     results, starts = quiet_run
     _run(run_id=f"r-{arm}", arm=arm)
-    flags = json.loads((results / "v2" / f"r-{arm}" / "flags.json").read_text())
+    run_id = f"r-{arm}" + ("_outside-region" if arm == "SL" else "")   # SL's id is labelled (V10s)
+    flags = json.loads((results / "v2" / run_id / "flags.json").read_text())
     want = Flags.from_env(m.ARMS[arm]).record()
     assert set(SWITCHES) <= set(flags)
     assert {k: flags[k] for k in SWITCHES} == want

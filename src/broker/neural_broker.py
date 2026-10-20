@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import csv
 import logging
 import math
 import os
@@ -665,6 +666,8 @@ class NeuralBroker:
         async with self._pipelines_lock:
             self._active_pipelines[pipeline_id] = ps
         meta = {"pipeline_type": req.pipeline_type, "origin": request.origin}
+        if self.central.mode == "sl":   # 15 M-8: posted prices, never a clearing-price field
+            meta.update(stage_type_posted_price=self.central.posted, outside_proved_region=True)
         for event in ("created", "placement_complete"):
             await self._metrics.record(TimestampRecord(
                 pipeline_id=pipeline_id, stage_id="__pipeline__", event=event,
@@ -749,13 +752,12 @@ class NeuralBroker:
         return self._compute_clearing_prices_from(self._workers)
 
     def _known_stage_types(self) -> set[str]:
-        """Return the set of stage types from registered pipeline templates.
+        """Return the set of stage types of the active pipelines (v1 read a never-assigned ``_pipelines``).
 
         Falls back to a default set if no pipelines have been submitted yet.
         """
         stage_types: set[str] = set()
-        pipelines = getattr(self, "_pipelines", {})
-        for ps in pipelines.values():
+        for ps in self._active_pipelines.values():
             if hasattr(ps, "dag") and ps.dag is not None:
                 for stage in ps.dag.stages.values():
                     stage_types.add(stage.stage_type)
@@ -1995,6 +1997,8 @@ class NeuralBroker:
             path = body.get("path", "results/local/metrics.csv")
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
             await self._metrics.export_csv(path)
+            if self.config.placement_mode == "sl":
+                _label_outside_region(path)
             logger.info("Metrics exported to %s", path)
             return {"status": "exported", "path": path}
 
@@ -2147,6 +2151,14 @@ class NeuralBroker:
 # ---------------------------------------------------------------------------
 # CLI entry point
 # ---------------------------------------------------------------------------
+
+
+def _label_outside_region(path: str) -> None:
+    """SL's CSV rows say ``outside_proved_region`` (15 section 3.3: labelled in run ids and CSVs)."""
+    with open(path, newline="", encoding="utf-8") as f:
+        header, *rows = list(csv.reader(f))
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        csv.writer(f).writerows([header + ["outside_proved_region"], *(r + ["True"] for r in rows)])
 
 
 def _parse_args() -> argparse.Namespace:

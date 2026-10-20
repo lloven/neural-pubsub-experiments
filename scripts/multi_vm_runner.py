@@ -1208,6 +1208,10 @@ def run_single(
             raise ValueError(f"arm {arm} sets {k}={v}, extra_env has {extra_env[k]!r}")
         extra_env[k] = v
     flags = Flags.from_env(extra_env)
+    # SL is outside P1's proved region: labelled in the run id (hence the CSV name) and both records.
+    outside = flags.arm == "SL"
+    if outside and "outside-region" not in run_id:
+        run_id += "_outside-region"
     # One epoch origin for every broker and server (F-1), recorded in the manifest.
     extra_env.setdefault("EPOCH_T0", str(int(time.time())))
     run_dir = RESULTS_BASE / results_subdir / run_id
@@ -1217,7 +1221,7 @@ def run_single(
                 "measurement_s": measurement_s, "commit": _git_commit(),
                 "epoch_t0": float(extra_env["EPOCH_T0"]),
                 "epoch_s": float(extra_env.get("EPOCH_S", EPOCH_S)),
-                "status": "started", "t_start": time.time()}
+                "outside_proved_region": outside, "status": "started", "t_start": time.time()}
     record_run_inference(
         manifest, tokens_per_demand=float(extra_env.get(
             "WORKER_INFERENCE_TOKENS_PER_DEMAND", TOKENS_PER_DEMAND)),
@@ -1225,7 +1229,7 @@ def run_single(
                         if (CAPACITY_DIR / f"{vm.name}.json").exists()})
     write_manifest(run_dir, manifest)
     write_flags(run_dir, {**flags.record(), "arm": arm, "config": config, "seed": seed,
-                          "wan_emulation": wan_emulation,
+                          "wan_emulation": wan_emulation, "outside_proved_region": outside,
                           "failure_injection": failure_fn is not None})
 
     def _finish(status: str) -> None:
@@ -1351,6 +1355,8 @@ CONFIG_MAP = {
     # --- Centralised arms on the v2 layout (V11): one broker on vm1, every worker ---
     "B1-v2":           {"placement": "b1_v2", "governance": "all", "oracle_mode": True},
     "rr-global":       {"placement": "rr_global", "governance": "all", "oracle_mode": True},
+    # --- SL (V10s): stage-level ablation on the same broker, outside P1's proved region ---
+    "SL":              {"placement": "sl", "governance": "all", "oracle_mode": True, "arm": "SL"},
     # --- Market/allocation strategies ---
     "oracle-global":   {"placement": "oracle",        "governance": "all"},
     "oracle-sharded":  {"placement": "sharded_oracle", "governance": "all",
@@ -1415,6 +1421,7 @@ def main() -> None:
         placement=cfg.get("static_placement"),
         oracle_mode=cfg.get("oracle_mode", False),
         oracle_sharded_mode=cfg.get("oracle_sharded_mode", False),
+        arm=cfg.get("arm"),
         warmup_s=args.warmup,
         measurement_s=args.measurement,
         wan_emulation=False,  # requires sudo; enable when available
