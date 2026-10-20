@@ -346,6 +346,7 @@ class CentralEpochLog:
         self.view = None
         self.stage_info: dict[str, dict[str, dict]] = {}   # pipeline -> stage -> req id, vm and its times (G-e)
         self.finished: dict[str, dict[str, float]] = {}    # pipeline -> stage -> its result's (or revoke's) arrival
+        self.origin_of: dict[str, str] = {}                 # req id -> its origin (the line its end is logged on)
 
     def tick(self, k: int) -> None:
         """Close the open epoch's lines and snapshot epoch ``k`` (a no-op unless ``k`` is later)."""
@@ -384,6 +385,7 @@ class CentralEpochLog:
         rid = None if plan is None else route if isinstance(route, str) else "/".join(route.key)
         d = Decision(req.req_id, rid, None, None, reason, dict(plan or {}), price_age_ms=0.0, t_admit=t_admit)
         line = self.lines[req.origin]
+        self.origin_of[req.req_id] = req.origin
         line.arrivals.append(a)
         line.decisions.append(d)
         return d
@@ -427,7 +429,18 @@ class CentralEpochLog:
         if info is not None:
             info["t_send"] = t
 
-    def drop(self, pipeline_id: str) -> None:
+    def drop(self, pipeline_id: str, success: bool = False) -> None:
+        """The pipeline ended: its end goes on its origin's line as the DomainBroker logs it (a ``complete``
+        segment event), so realised utility is measured alike for every arm."""
+        info = self.stage_info.get(pipeline_id)
+        req = next(iter(info.values()))["req"] if info else None
+        if req in self.origin_of:
+            t = self.now()
+            self.tick(self.clock.index(t))
+            line = self.lines.get(self.origin_of[req])  # None once the lines were flushed at shutdown
+            if line is not None:
+                line.segments.append({"req_id": req, "domain": line.domain, "event": "complete", "success": success,
+                                      "t": t})
         self.stage_info.pop(pipeline_id, None)
         self.finished.pop(pipeline_id, None)
 

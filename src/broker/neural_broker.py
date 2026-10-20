@@ -627,13 +627,13 @@ class NeuralBroker:
                     "Price signal push to %s failed: %s", peer_url, exc,
                 )
 
-    def _drop_pipeline(self, pipeline_id: str) -> None:
-        """Forget a finished or failed pipeline; a centralised arm's committed work leaves O_v."""
+    def _drop_pipeline(self, pipeline_id: str, success: bool = False) -> None:
+        """Forget a finished (``success``) or failed pipeline; a centralised arm's committed work leaves O_v."""
         self._active_pipelines.pop(pipeline_id, None)
         if self.central is not None:
             self.central.release(pipeline_id)
         if self.central_log is not None:
-            self.central_log.drop(pipeline_id)
+            self.central_log.drop(pipeline_id, success)
 
     async def _publish_central(self, req: PublishRequest, dag: PipelineDAG) -> PublishResponse:
         """B1-v2 / rr-global: place on tier VMs under caps, capacities and deadlines, or refuse (409).
@@ -2099,7 +2099,7 @@ class NeuralBroker:
                 )
                 await self._metrics.complete_pipeline(req.pipeline_id, success=True)
                 async with self._pipelines_lock:
-                    self._drop_pipeline(req.pipeline_id)
+                    self._drop_pipeline(req.pipeline_id, success=True)
                 logger.info(
                     "Pipeline '%s' completed successfully.", req.pipeline_id
                 )

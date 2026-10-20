@@ -87,6 +87,77 @@ def holm(pvals: Mapping[str, float]) -> dict[str, float]:
     return out
 
 
+# ------------------------------------------------------------------ agent misreport (12-PLAN section 13 item 5)
+
+
+def request_outcomes(run_dir) -> list[dict]:
+    """One row per offered request of a v2 run: arm, seed, misreport mode, whether the agent misreports, and its
+    realised utility = true value x [pipeline completed within its TRUE deadline of its offer] - payment.
+
+    Sources: the generators' ``gen-*.json`` (misreport mode) and ``gen-*.jsonl`` (true and reported values per
+    request), the run manifest (arm, seed) and the epoch log: decisions (``price_paid``, or ``vcg_payment``, or the
+    clearer line's agent-level Clarke payment) and the origins' ``complete`` segment events. A request without a
+    decision or completion earns 0 and pays nothing beyond what its decision records.
+    """
+    import json
+    from pathlib import Path
+
+    from src.measurement.epoch_log import read_manifest, read_run
+
+    run_dir = Path(run_dir)
+    man = read_manifest(run_dir)
+    modes = {json.loads(p.read_text()).get("misreport", "none") for p in run_dir.glob("gen-*.json")}
+    if len(modes) != 1:
+        raise ValueError(f"{run_dir}: generators disagree on the misreport mode: {sorted(modes)}")
+    (mode,), arm = modes, man.get("arm") or man.get("config")
+    pay, done, clarke = {}, {}, {}
+    for rec in read_run(run_dir):
+        clarke.update(rec.vcg_payments)
+        for d in rec.decisions:
+            if d.route_id is not None:
+                pay[d.req_id] = d.price_paid if d.price_paid is not None else d.vcg_payment
+        for e in rec.segments:
+            if e.get("event") == "complete":
+                done[e["req_id"]] = (bool(e["success"]), float(e["t"]))
+    out = []
+    for p in sorted(run_dir.glob("gen-*.jsonl")):
+        for line in p.read_text().splitlines():
+            g = json.loads(line)
+            if g.get("kind") != "request" or "true_value" not in g:
+                continue
+            rid = g["req_id"]
+            ok, t = done.get(rid, (False, None))
+            in_time = ok and (t - g["t_offered"]) * 1000 <= g["true_deadline_ms"]
+            charged = (clarke.get(g.get("agent_id", rid), 0.0) if pay[rid] is None else pay[rid]) if rid in pay else 0.0
+            out.append({"arm": arm, "seed": int(man["seed"]), "misreport": mode, "req_id": rid,
+                        "misreporter": bool(g["misreporter"]), "utility": g["true_value"] * in_time - charged})
+    return out
+
+
+def misreport_gain(rows: Iterable[Mapping], n_boot: int = 5000, seed: int = 0) -> dict:
+    """(arm, mode) -> the misreporting agents' gain: per seed, their mean realised utility under ``mode`` minus
+    under ``none`` (the truthful counterfactual, same agents and offered sequence), over the agents present in
+    both runs; then ``paired_contrast``'s statistics over the shared seeds. ``n_agents`` counts agent-runs."""
+    util: dict = defaultdict(dict)  # (arm, mode, seed) -> req_id -> utility of a misreporting agent
+    for r in rows:
+        if r["misreporter"]:
+            util[(str(r["arm"]), str(r["misreport"]), int(r["seed"]))][r["req_id"]] = float(r["utility"])
+    out = {}
+    for arm, mode in sorted({(a, m) for a, m, _ in util if m != "none"}):
+        summ, n_agents = {}, 0
+        for (a, m, s), u in util.items():
+            base = util.get((arm, "none", s))
+            if a != arm or m != mode or base is None:
+                continue
+            common = sorted(set(u) & set(base))
+            n_agents += len(common)
+            summ[(mode, arm, s)] = float(np.mean([u[k] for k in common]))
+            summ[("none", arm, s)] = float(np.mean([base[k] for k in common]))
+        res = paired_contrast(summ, mode, "none", arm, n_boot, seed)
+        out[(arm, mode)] = {**res, "n_agents": n_agents}
+    return out
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("csv")

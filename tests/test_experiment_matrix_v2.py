@@ -18,15 +18,16 @@ def test_right_sized_counts_and_hours_match_plan():
             per[r["experiment"]] = per.get(r["experiment"], 0) + 1
     # 08b section 6 with E-A at two deadline levels (12-PLAN ruling 2): 150 -> 300; E-C gains B1-continuous's 20
     # (12-PLAN BINDING ruling 2): 60 -> 80
-    assert per == {"E-A": 300, "E-G": 24, "E-B": 30, "E-C": 80, "E-D": 84, "E-E": 30, "E-F": 30}
+    # E-M (12-PLAN section 13 item 5): six arms x two misreport modes x five seeds = 60
+    assert per == {"E-A": 300, "E-G": 24, "E-B": 30, "E-C": 80, "E-D": 84, "E-E": 30, "E-F": 30, "E-M": 60}
     s = mx.summary(rows)
-    assert (s["testbed_runs"], s["with_reserve"]) == (578, 636)
-    assert s["run_hours"] == pytest.approx(152.6, abs=0.05)
+    assert (s["testbed_runs"], s["with_reserve"]) == (638, 702)
+    assert s["run_hours"] == pytest.approx(168.5, abs=0.05)
     assert s["fixed_hours"] == pytest.approx(9.7)
-    assert s["total_hours"] == pytest.approx(162.3, abs=0.05)
-    assert (s["without_hba"]["with_reserve"], round(s["without_hba"]["total_hours"], 1)) == (614, 157.1)
+    assert s["total_hours"] == pytest.approx(178.2, abs=0.05)
+    assert (s["without_hba"]["with_reserve"], round(s["without_hba"]["total_hours"], 1)) == (669, 170.3)
     full = mx.summary(mx.build("full"))
-    assert (full["testbed_runs"], full["with_reserve"], round(full["total_hours"], 1)) == (1092, 1202, 298.2)
+    assert (full["testbed_runs"], full["with_reserve"], round(full["total_hours"], 1)) == (1152, 1268, 314.0)
     assert len({r["run_id"] for r in rows}) == len(rows)  # run ids are unique
 
 
@@ -93,7 +94,7 @@ def test_hba_in_the_scale_out_and_no_e_h(variant):
 @pytest.mark.parametrize("variant", VARIANTS)
 def test_b1_continuous_only_in_e_c(variant):
     """B1-continuous (12-PLAN BINDING ruling 2): E-C only, at E-C's two loads, on the evaluation seeds; its rows count
-    in the budget (right-sized 558 -> 578 runs, 636 with reserve, 162.3 h)."""
+    in the budget (right-sized 558 -> 578 runs, 636 with reserve, 162.3 h; E-M then adds 60: 638, 702, 178.2 h)."""
     rows = mx.build(variant)
     b1c = [r for r in rows if r["arm"] == "B1C"]
     assert b1c and {r["experiment"] for r in b1c} == {"E-C"}
@@ -102,7 +103,7 @@ def test_b1_continuous_only_in_e_c(variant):
         assert len(b1c) == 20 and {r["rho"] for r in b1c} == {0.8, 1.3}
     if variant == "right-sized":
         s = mx.summary(rows)
-        assert (s["testbed_runs"], s["with_reserve"], round(s["total_hours"], 1)) == (578, 636, 162.3)
+        assert (s["testbed_runs"], s["with_reserve"], round(s["total_hours"], 1)) == (638, 702, 178.2)
 
 
 @pytest.mark.parametrize("variant", ("right-sized", "full"))

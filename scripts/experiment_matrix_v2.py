@@ -5,7 +5,8 @@ expected minutes, and the ledger rows or hypothesis it serves.
 Sources: planning/15 sections 3.1-3.5, 08b sections 2, 5 and 6, and the 12-PLAN section 12 rulings (deadline
 levels on E-A only; posted cap/onset and CBBA ``parallelism`` tuned on tuning seeds only; HBA warm-up excluded;
 SL2 on W0 only and outside the proved region; HBA also in the scale-out; E-S over nested shapes x Delta; right-sized 558 runs, 614 with reserve,
-157.1 h; B1-continuous in E-C adds 20: 578 runs, 636 with reserve, 162.3 h). The v1 matrix (``scripts/experiment_matrix.py``) is untouched.
+157.1 h; B1-continuous in E-C adds 20: 578 runs, 636 with reserve, 162.3 h; the E-M agent-misreport cells add 60:
+638 runs, 702 with reserve, 178.2 h). The v1 matrix (``scripts/experiment_matrix.py``) is untouched.
 
     python -m scripts.experiment_matrix_v2 --variant right-sized --out matrix.csv
     python -m scripts.experiment_matrix_v2 --tuning --out tuning.csv
@@ -43,6 +44,7 @@ LEDGER = {  # 08b section 2 (15 section 3.2)
     "E-D": "C-X2;C-W7;C-F3;C-F5",
     "E-E": "C-W8;C-S3;C-S4;C-S5;C-E5",
     "E-F": "C-S2",
+    "E-M": "",  # NPS's own deployment measurement beside P1's theory; operator misreporting stays with P2A and P2B
     "E-S": "",  # no ledger row depends on it (08b E-S); it strengthens R1-11 and R2-10
 }
 HYPOTHESIS = {
@@ -54,6 +56,8 @@ HYPOTHESIS = {
     "E-D": "COAST clauses under saturation; prices move with load",
     "E-E": "E1-C cut rejects or re-routes E1 cloud-bound requests; recovery within staleness bound plus health window",
     "E-F": "worker-failure factorial (C-S2 disclosure)",
+    "E-M": "agent misreport: per-arm gain of agents inflating value or reporting a tighter deadline, against their "
+           "truthful counterfactual on the paired seed",
     "E-S": "scale-out: DEP decision latency flat in B; per-broker messages grow with fan-out; staleness and the "
            "staleness term grow with Delta (strengthens R1-11, R2-10)",
 }
@@ -71,17 +75,23 @@ ARM_HYPOTHESIS = {
 SCALE_OUT_SHAPES = ((1, 2), (1, 3), (2, 1), (1, 7), (2, 3), (2, 7), (4, 3), (4, 7), (8, 3))
 SCALE_OUT_DELTAS = (0.5, 1.0, 2.0, 4.0)
 TESTBED_DELTA = 2.0
+#: E-M agent misreport (12-PLAN section 13 item 5): per arm, the seeded misreporting agents' gain at W0 rho 1.3
+#: (tight). Every run marks the same agents (fraction 0.2), so the truthful counterfactual of an E-M row is the
+#: E-A or E-C row with the same arm, load and seed.
+MISREPORT_ARMS = ("DEP", "EXA", "B1", "RR", "CBBA", "HBA")
+MISREPORT_MODES = ("value", "urgency")
+MISREPORT_FRACTION = 0.2
 HBA_NOTE = "consensus warm-up before the measurement window, excluded from measured epochs (V4c ruling 2)"
 
 FIELDS = ("run_id", "experiment", "arm", "workload", "rho", "deadline", "dynamic_f", "mix", "fault", "refresh",
-          "brokers", "clouds", "edges_per_cloud", "delta", "knob", "cap", "onset", "parallelism", "seed", "seed_role", "venue", "warmup_s",
+          "brokers", "clouds", "edges_per_cloud", "delta", "misreport", "misreport_fraction", "knob", "cap", "onset", "parallelism", "seed", "seed_role", "venue", "warmup_s",
           "measurement_s", "minutes", "outside_proved_region", "ledger_rows", "hypothesis", "notes")
 _INT = {"brokers", "clouds", "edges_per_cloud", "seed", "warmup_s", "measurement_s"}
-_FLOAT = {"rho", "delta", "dynamic_f", "cap", "onset", "parallelism", "minutes"}
+_FLOAT = {"rho", "delta", "misreport_fraction", "dynamic_f", "cap", "onset", "parallelism", "minutes"}
 
 
 def _row(experiment, arm, seed, *, workload="W0", rho=1.0, deadline="tight", dynamic_f=0.0, mix="uniform",
-         fault="none", refresh="default", clouds=1, edges_per_cloud=2, delta=TESTBED_DELTA, knob="", cap=None, onset=None, parallelism=None,
+         fault="none", refresh="default", clouds=1, edges_per_cloud=2, delta=TESTBED_DELTA, misreport="none", knob="", cap=None, onset=None, parallelism=None,
          seed_role="evaluation", venue="testbed", short=False, hypothesis=None, ledger=None) -> dict:
     outside = arm == "SL2"
     parts = [experiment, arm, f"{workload}-rho{rho:g}", deadline]
@@ -91,6 +101,7 @@ def _row(experiment, arm, seed, *, workload="W0", rho=1.0, deadline="tight", dyn
         parts.append(f"cap{cap:g}-onset{onset:g}")
     if parallelism is not None:
         parts.append(f"par{parallelism:g}")
+    parts += [f"lie-{misreport}"] * (misreport != "none")
     parts += [f"seed-{seed}"] + ["outside-region"] * outside
     ledger = LEDGER.get(experiment, "") if ledger is None else ledger
     if experiment == "E-A" and arm == "B1":
@@ -101,7 +112,7 @@ def _row(experiment, arm, seed, *, workload="W0", rho=1.0, deadline="tight", dyn
     return {"run_id": "_".join(parts), "experiment": experiment, "arm": arm, "workload": workload, "rho": rho,
             "deadline": deadline, "dynamic_f": dynamic_f, "mix": mix, "fault": fault, "refresh": refresh,
             "brokers": clouds * (edges_per_cloud + 1), "clouds": clouds, "edges_per_cloud": edges_per_cloud,
-            "delta": delta, "knob": knob, "cap": cap, "onset": onset, "parallelism": parallelism,
+            "delta": delta, "misreport": misreport, "misreport_fraction": MISREPORT_FRACTION, "knob": knob, "cap": cap, "onset": onset, "parallelism": parallelism,
             "seed": seed, "seed_role": seed_role, "venue": venue, "warmup_s": 120 if short else 240,
             "measurement_s": 300 if short else 600, "minutes": SHORT_MIN if short else RUN_MIN,
             "outside_proved_region": outside, "ledger_rows": ledger, "hypothesis": hyp,
@@ -154,6 +165,8 @@ def _cells(full: bool):
     if full:
         for arm, kill in product(("DEP", "B1", "RR"), ("kill_quarter_cloud", "kill_half_cloud")):
             yield "E-F", arm, {"rho": 0.72, "fault": kill}, s(5)
+    for arm, mode in product(MISREPORT_ARMS, MISREPORT_MODES):
+        yield "E-M", arm, {"rho": 1.3, "misreport": mode}, s(5)
     # E-S (off-testbed, local Docker, short runs): HBA joins DEP and EXA (12-PLAN V4c/O2 ruling 1); nested shapes
     # x the Delta sweep (12-PLAN section 13 item 4).
     for arm, w, (k, m), delta in product(("DEP", "EXA", "HBA"), ("W0@1.3", "W4"), SCALE_OUT_SHAPES, SCALE_OUT_DELTAS):

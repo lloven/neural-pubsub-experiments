@@ -33,7 +33,7 @@ from src.pipeline.dag import Stage
 
 ServiceTable = Callable[[str, Stage], float]
 
-STREAMS = ("arrival", "template", "origin", "tag", "value", "deadline", "dynamic")
+STREAMS = ("arrival", "template", "origin", "tag", "value", "deadline", "dynamic", "misreport")
 # "deadline" draws nothing: M-3 deadlines are fixed per (template, origin). The
 # stream exists so a later random deadline rule cannot shift another stream.
 
@@ -317,6 +317,34 @@ def offered_sequence(
             req = dataclasses.replace(req, event=_event(req, dag, dyn[1:], kappa, topology, service_s, deadline_slack_s))
         out.append(req)
     return out
+
+
+#: Agent misreport (12-PLAN section 13 item 5): "value" inflates the reported value by the factor, "urgency" reports
+#: the deadline times the factor (a tighter one); "none" is the truthful counterfactual with the same agents marked.
+MISREPORT_FACTORS = {"none": 1.0, "value": 1.5, "urgency": 0.75}
+
+
+def misreport(requests, *, seed: int, mode: str, fraction: float = 0.2, factor: float | None = None):
+    """(reported sequence, req_id -> true and reported value and deadline, and whether the agent misreports).
+
+    The misreporting agents are a seeded fraction drawn on their own substream (one draw per request in arrival
+    order), so every mode of a seed marks the same agents and no other stream shifts; arrivals are unchanged.
+    """
+    f = MISREPORT_FACTORS[mode] if factor is None else factor  # KeyError on an unknown mode
+    # ponytail: a W5 fragment keeps its true value and deadline; the misreport cells run W0, which has none.
+    rng = Substreams(seed).rng("misreport")
+    out, truth = [], {}
+    for r in requests:
+        liar = bool(rng.random() < fraction)
+        rep = r
+        if liar and mode == "value":
+            rep = dataclasses.replace(r, value=r.value * f)
+        elif liar and mode == "urgency":
+            rep = dataclasses.replace(r, deadline_ms=r.deadline_ms * f)
+        out.append(rep)
+        truth[r.req_id] = {"misreporter": liar, "true_value": r.value, "reported_value": rep.value,
+                           "true_deadline_ms": r.deadline_ms, "reported_deadline_ms": rep.deadline_ms}
+    return out, truth
 
 
 def offered_sequence_hash(requests: Iterable[OfferedRequest]) -> str:
