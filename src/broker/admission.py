@@ -19,12 +19,15 @@ and Commit all, or Abort every hold taken: the route is ONE item (13 B-1).
 
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 import itertools
 import time
 from dataclasses import dataclass
 from typing import Callable, Mapping
 
 from src.broker.route_dispatch import segments
+from src.market import exact
 from src.market.allocators import REJECT_REASONS, EpochView, PostedAllocator  # noqa: F401 (re-export)
 from src.market.export import (
     CommittedWork,
@@ -215,3 +218,114 @@ def epoch_view(hosts: Mapping[str, DomainHost], topology: Topology, table: Servi
     counts = {b: n for h in hosts.values() for b, n in h.counts.items()}
     prices = {b: p for h in hosts.values() for b, p in h.prices.items()}
     return EpochView.snapshot(epochs.pop(), counts, prices, topology, table, rtt_min_s, tokens_per_demand, **kw)
+
+
+# ------------------------------------------------------------ exact arm (V6)
+
+EXA_WAIT_CAP_S = 0.5
+
+
+def exa_wait_s(delta_s: float) -> float:
+    """How long the clearer waits for the tick-(k+1) exports: min(Delta / 4, 500 ms) (15 section 1)."""
+    return min(delta_s / 4, EXA_WAIT_CAP_S)
+
+
+@dataclass(frozen=True)
+class HeldArrival:
+    request: object
+    t_arrival: float
+    epoch: int
+
+
+class ExactIngress:
+    """An edge ingress under EXA: holds epoch-k arrivals, hands them to the clearer at tick k + 1."""
+
+    def __init__(self, epoch_of: Callable[[float], int]) -> None:
+        self.epoch_of = epoch_of  # EpochClock.index
+        self._held: list[HeldArrival] = []
+
+    def hold(self, request, t: float) -> None:
+        self._held.append(HeldArrival(request, t, self.epoch_of(t)))
+
+    def take(self, epoch: int) -> list[HeldArrival]:
+        out = [h for h in self._held if h.epoch == epoch]
+        self._held = [h for h in self._held if h.epoch != epoch]
+        return out
+
+
+@dataclass(frozen=True)
+class ExactClearing:
+    epoch: int  # k + 1: the tag the awards reserve under
+    ready: set  # domains whose tick-(k+1) export arrived inside the wait cap
+    t_clear: float
+    arrivals: list[Arrival]
+    decisions: list[Decision]
+    prices: dict[Block, float]  # block duals (G-3)
+    welfare: float
+    integral: bool
+    solver: str
+
+    def record(self, run_id: str, t_tick: float, epoch_s: float = 2.0) -> EpochRecord:
+        """The clearer's own line, ``epochs-exa.jsonl``: clearing prices, arrivals, decisions with VCG payments."""
+        return EpochRecord(run_id=run_id, domain="exa", epoch=self.epoch, t_tick=t_tick, epoch_s=epoch_s,
+                           prices=dict(self.prices), arrivals=list(self.arrivals), decisions=list(self.decisions))
+
+
+async def await_tick(hosts: Mapping[str, DomainHost], epoch: int, wait_s: float, poll_s: float = 0.005) -> set:
+    """Domains at ``epoch`` within ``wait_s`` (in-process stand-in for the Export messages)."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + wait_s
+    while True:
+        ready = {d for d, h in hosts.items() if h.epoch == epoch}
+        if len(ready) == len(hosts) or loop.time() >= end:
+            return ready
+        await asyncio.sleep(poll_s)
+
+
+async def exact_clear(epoch: int, held: list[HeldArrival], hosts: Mapping[str, DomainHost], topology: Topology,
+                      table: ServiceTable, rtt_min_s: Mapping[frozenset, float], *, tokens_per_demand: float,
+                      delta_s: float, now: Callable[[], float] = time.time, wait_s: float | None = None,
+                      poll_s: float = 0.005, gov0: bool = False, fed0: bool = False) -> ExactClearing:
+    """Clear epoch-k bids at tick k + 1 (N-3) on the clearing-time snapshot, then Reserve and Commit under tag k + 1.
+
+    A domain whose export misses the wait cap contributes count 0 (its routes are not offered).
+    Each menu uses the remaining deadline, batching wait included (F-12); the logged
+    arrival carries that remaining deadline, so the menu replays from the record.
+    """
+    tag = epoch + 1
+    ready = await await_tick(hosts, tag, exa_wait_s(delta_s) if wait_s is None else wait_s, poll_s)
+    counts = {b: (h.counts[b] if d in ready else 0) for d, h in hosts.items() for b in h.blocks}
+    view = EpochView.snapshot(tag, counts, {b: 0.0 for b in counts}, topology, table, rtt_min_s, tokens_per_demand)
+    t_clear = now()
+    arrivals, bids, why = [], [], {}
+    room = lambda x: all(counts.get(b, 0) > 0 for b in x.blocks)
+    for h in held:
+        r = dataclasses.replace(h.request, deadline_ms=h.request.deadline_ms - 1000 * (t_clear - h.t_arrival))
+        menu = view.menu(r, admissible_routes(r, topology, gov0=gov0, fed0=fed0))
+        arrivals.append(Arrival(r.req_id, r.agent_id, r.template, r.origin, r.value, r.deadline_ms, r.sovereign,
+                                [MenuEntry(route_id(x), x.blocks) for x in menu], getattr(r, "parent_id", None)))
+        bids.append(exact.Bid(r.req_id, r.agent_id, r.value, tuple(menu)))
+        if not menu:
+            uncapped = view.menu(r, admissible_routes(r, topology, gov0=True, fed0=fed0))
+            why[r.req_id] = "sovereignty" if any(room(x) for x in uncapped) else "deadline"
+        else:
+            why[r.req_id] = "priced_out" if any(room(x) for x in menu) else "capacity"
+    alloc = exact.solve_welfare(bids, counts)
+    pay = exact.vcg_payments(bids, counts, alloc)
+    decisions, charged = [], set()
+    for h, bid in zip(held, bids):
+        route = alloc.routes[bid.req_id]
+        if route is None:
+            decisions.append(Decision(bid.req_id, None, None, None, why[bid.req_id]))
+            continue
+        dag = TEMPLATES[h.request.template]()
+        stages = {d: [dag.get_stage(s) for s in ids] for d, ids in segments(dag, route)}
+        stage_vms, fail = reserve_route(route, bid.req_id, tag, hosts, stages)
+        if fail is not None:
+            decisions.append(Decision(bid.req_id, None, None, None, fail))
+            continue
+        p = 0.0 if bid.agent_id in charged else pay[bid.agent_id]  # an agent's payment is logged once
+        charged.add(bid.agent_id)
+        decisions.append(Decision(bid.req_id, route_id(route), p, p, None, stage_vms))
+    return ExactClearing(tag, ready, t_clear, arrivals, decisions, alloc.prices, alloc.welfare, alloc.integral,
+                         alloc.solver)
