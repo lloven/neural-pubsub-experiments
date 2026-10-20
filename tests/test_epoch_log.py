@@ -72,3 +72,23 @@ def test_read_all_domains_sorted_by_epoch(tmp_path):
             log.write(el.dataclasses.replace(r, domain=d))
     recs = el.read_run(tmp_path / "r1")
     assert [(r.epoch, r.domain) for r in recs] == [(0, "C"), (0, "E1"), (1, "C"), (1, "E1")]
+
+
+def test_exa_schema_fields_roundtrip(tmp_path):
+    """Ruling V6 (1), (3), (4): optional solver fields, agent-level VCG, both deadlines; old lines still read."""
+    rec = el.dataclasses.replace(
+        _record(), domain="exa", integral=False, solver="milp", ready=["C", "E1"], t_clear=1014.3,
+        vcg_payments={"agentA": 0.7},
+        arrivals=[el.dataclasses.replace(_record().arrivals[0], deadline_orig_ms=1200.0)])
+    log = el.EpochLog(tmp_path / "r1", "exa")
+    log.write(rec)
+    (back,) = el.read_epochs(tmp_path / "r1" / "epochs-exa.jsonl")
+    assert back == rec and back.vcg_payments == {"agentA": 0.7} and back.arrivals[0].deadline_orig_ms == 1200.0
+    old = el.to_json(_record())
+    for k in ("integral", "solver", "ready", "t_clear", "vcg_payments"):
+        old.pop(k)
+    for a in old["arrivals"]:
+        a.pop("deadline_orig_ms")
+    back = el.from_json(old)
+    assert back.integral is None and back.solver is None and back.ready is None and back.t_clear is None
+    assert back.vcg_payments == {} and back.arrivals[0].deadline_orig_ms is None

@@ -264,11 +264,14 @@ class ExactClearing:
     welfare: float
     integral: bool
     solver: str
+    payments: dict[str, float]  # agent id -> Clarke payment, agents with a committed award only
 
     def record(self, run_id: str, t_tick: float, epoch_s: float = 2.0) -> EpochRecord:
-        """The clearer's own line, ``epochs-exa.jsonl``: clearing prices, arrivals, decisions with VCG payments."""
+        """The clearer's own line, ``epochs-exa.jsonl``: clearing prices, arrivals, decisions, agent VCG payments."""
         return EpochRecord(run_id=run_id, domain="exa", epoch=self.epoch, t_tick=t_tick, epoch_s=epoch_s,
-                           prices=dict(self.prices), arrivals=list(self.arrivals), decisions=list(self.decisions))
+                           prices=dict(self.prices), arrivals=list(self.arrivals), decisions=list(self.decisions),
+                           integral=self.integral, solver=self.solver, ready=sorted(self.ready),
+                           t_clear=self.t_clear, vcg_payments=dict(self.payments))
 
 
 async def await_tick(hosts: Mapping[str, DomainHost], epoch: int, wait_s: float, poll_s: float = 0.005) -> set:
@@ -303,7 +306,8 @@ async def exact_clear(epoch: int, held: list[HeldArrival], hosts: Mapping[str, D
         r = dataclasses.replace(h.request, deadline_ms=h.request.deadline_ms - 1000 * (t_clear - h.t_arrival))
         menu = view.menu(r, admissible_routes(r, topology, gov0=gov0, fed0=fed0))
         arrivals.append(Arrival(r.req_id, r.agent_id, r.template, r.origin, r.value, r.deadline_ms, r.sovereign,
-                                [MenuEntry(route_id(x), x.blocks) for x in menu], getattr(r, "parent_id", None)))
+                                [MenuEntry(route_id(x), x.blocks) for x in menu], getattr(r, "parent_id", None),
+                                h.request.deadline_ms))
         bids.append(exact.Bid(r.req_id, r.agent_id, r.value, tuple(menu)))
         if not menu:
             uncapped = view.menu(r, admissible_routes(r, topology, gov0=True, fed0=fed0))
@@ -312,7 +316,7 @@ async def exact_clear(epoch: int, held: list[HeldArrival], hosts: Mapping[str, D
             why[r.req_id] = "priced_out" if any(room(x) for x in menu) else "capacity"
     alloc = exact.solve_welfare(bids, counts)
     pay = exact.vcg_payments(bids, counts, alloc)
-    decisions, charged = [], set()
+    decisions, charged = [], {}
     for h, bid in zip(held, bids):
         route = alloc.routes[bid.req_id]
         if route is None:
@@ -324,8 +328,7 @@ async def exact_clear(epoch: int, held: list[HeldArrival], hosts: Mapping[str, D
         if fail is not None:
             decisions.append(Decision(bid.req_id, None, None, None, fail))
             continue
-        p = 0.0 if bid.agent_id in charged else pay[bid.agent_id]  # an agent's payment is logged once
-        charged.add(bid.agent_id)
-        decisions.append(Decision(bid.req_id, route_id(route), p, p, None, stage_vms))
+        charged[bid.agent_id] = pay[bid.agent_id]  # VCG is per agent: logged once, on the record
+        decisions.append(Decision(bid.req_id, route_id(route), None, None, None, stage_vms))
     return ExactClearing(tag, ready, t_clear, arrivals, decisions, alloc.prices, alloc.welfare, alloc.integral,
-                         alloc.solver)
+                         alloc.solver, charged)

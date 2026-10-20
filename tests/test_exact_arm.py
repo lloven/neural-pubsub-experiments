@@ -203,7 +203,7 @@ def test_awards_reserve_under_next_epoch_tag():
     assert out.epoch == 5 and out.ready == {"E1", "E2", "C"}
     d = {x.req_id: x for x in out.decisions}
     assert d["r1"].route_id is not None and d["r2"].route_id is not None
-    assert d["r1"].vcg_payment == pytest.approx(0.0)  # no competition, unsold slots at reserve
+    assert d["r1"].vcg_payment is None and out.payments == pytest.approx({"r1": 0.0, "r2": 0.0})  # no competition
     # The awards consumed the epoch-(k+1) budgets: hosts stay authoritative under tag k + 1.
     after = {b: n for h in hosts.values() for b, n in h.budget.items()}
     taken = {b: budget[b] - after[b] for b in budget}
@@ -270,6 +270,38 @@ def test_exa_prices_and_record():
     won = [x for x in out.decisions if x.route_id]
     assert won and out.integral and out.solver == "linprog"
     assert set(out.prices) == {b for h in hosts.values() for b in h.counts}
-    assert all(x.price_paid == x.vcg_payment for x in won)  # EXA charges the VCG payment
+    # VCG is per agent (ruling V6 (1)): the per-request fields stay empty, the record carries agent payments.
+    assert all(x.price_paid is None and x.vcg_payment is None for x in out.decisions)
+    assert set(out.payments) == {x.req_id for x in won}  # offered() sets agent_id = req_id
     rec = out.record("t", clock.t)
     assert rec.domain == "exa" and rec.epoch == 1 and rec.prices == out.prices and len(rec.decisions) == 4
+    assert rec.vcg_payments == out.payments
+    # Schema ruling V6 (3): solver, integrality, ready domains and the clearing time on the exa line.
+    assert rec.integral is True and rec.solver == "linprog" and rec.ready == ["C", "E1", "E2"]
+    assert rec.t_clear == out.t_clear
+
+
+def test_exa_vcg_logged_once_per_multi_request_agent():
+    hosts, _, (table, rtt, clock) = federation(epoch=0)
+    reqs = [adm.dataclasses.replace(offered(f"r{i}", value=v), agent_id="A" if i < 2 else f"b{i}")
+            for i, v in enumerate((10.0, 9.0, 2.0, 1.0))]
+    held = [adm.HeldArrival(r, clock.t, 0) for r in reqs]
+    for h in hosts.values():
+        h.tick(1)
+    out = _clear(held, hosts, clock, 0, table=table, rtt=rtt)
+    won = {x.req_id for x in out.decisions if x.route_id}
+    assert won == {"r0", "r1"}  # two binding slots, both to agent A
+    assert out.payments == pytest.approx({"A": 3.0})  # Clarke at agent level: A displaces 2 + 1, paid once
+    assert all(x.vcg_payment is None for x in out.decisions)
+
+
+def test_exa_arrival_logs_original_and_remaining_deadline():
+    hosts, _, (table, rtt, clock) = federation(epoch=0)
+    req = offered("r1", deadline_ms=5000.0)
+    held = [adm.HeldArrival(req, clock.t, 0)]
+    clock.t += 0.4
+    for h in hosts.values():
+        h.tick(1)
+    out = _clear(held, hosts, clock, 0, table=table, rtt=rtt)
+    (a,) = out.arrivals
+    assert a.deadline_orig_ms == pytest.approx(5000.0) and a.deadline_ms == pytest.approx(4600.0)
