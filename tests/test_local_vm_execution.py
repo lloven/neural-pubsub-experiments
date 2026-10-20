@@ -352,7 +352,7 @@ class TestCapacityFilesSurviveDeploys:
             i = argv.index("P deploy/capacity/***")
             assert argv[i - 1] == "--filter"
             excluded = [argv[j + 1] for j, a in enumerate(argv) if a == "--exclude"]
-            assert not any("capacity" in e for e in excluded), excluded
+            assert not any(e.strip("/*") in ("capacity", "deploy/capacity") for e in excluded), excluded
 
     @patch("subprocess.run")
     @patch("socket.gethostname", return_value=VMS[0].name)

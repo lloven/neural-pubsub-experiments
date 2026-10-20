@@ -138,7 +138,8 @@ def _starts_a_broker(service: dict) -> bool:
         for i, tok in enumerate(parts):
             if tok == "-m" and i + 1 < len(parts):
                 module = parts[i + 1].rsplit(".", 1)[-1]
-                if module.endswith("broker"):
+                # the v2 DomainBroker reads the section 3.3 flags, not the v1 static broker's RR_KEY_ORDER
+                if module.endswith("broker") and module != "domain_broker":
                     return True
     return False
 
