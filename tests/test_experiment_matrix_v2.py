@@ -1,0 +1,89 @@
+"""The v2 campaign as data (V15; 15 sections 3.1-3.5, 08b sections 2, 5, 6, 12-PLAN section 12 rulings):
+one row per run, seed roles disjoint, the right-sized arithmetic reproduced."""
+
+from __future__ import annotations
+
+import pytest
+
+from scripts import experiment_matrix_v2 as mx
+
+VARIANTS = ("right-sized", "full", "minimal-smoke")
+
+
+def test_right_sized_counts_and_hours_match_plan():
+    rows = mx.build("right-sized")
+    per = {}
+    for r in rows:
+        if r["venue"] == "testbed":
+            per[r["experiment"]] = per.get(r["experiment"], 0) + 1
+    # 08b section 6 with E-A at two deadline levels (12-PLAN ruling 2): 150 -> 300
+    assert per == {"E-A": 300, "E-G": 24, "E-B": 30, "E-C": 60, "E-D": 84, "E-E": 30, "E-F": 30}
+    s = mx.summary(rows)
+    assert (s["testbed_runs"], s["with_reserve"]) == (558, 614)
+    assert s["run_hours"] == pytest.approx(147.4, abs=0.05)
+    assert s["fixed_hours"] == pytest.approx(9.7)
+    assert s["total_hours"] == pytest.approx(157.1, abs=0.05)
+    assert (s["without_hba"]["with_reserve"], round(s["without_hba"]["total_hours"], 1)) == (592, 151.8)
+    full = mx.summary(mx.build("full"))
+    assert (full["testbed_runs"], full["with_reserve"], round(full["total_hours"], 1)) == (1072, 1180, 292.9)
+    assert len({r["run_id"] for r in rows}) == len(rows)  # run ids are unique
+
+
+@pytest.mark.parametrize("variant", VARIANTS)
+def test_tuning_and_evaluation_seeds_disjoint(variant):
+    assert not set(mx.TUNING_SEEDS) & set(mx.EVALUATION_SEEDS)
+    assert not set(mx.DEVELOPMENT_SEEDS) & set(mx.EVALUATION_SEEDS)
+    rows = mx.build(variant) + mx.build_tuning()
+    by_role = {}
+    for r in rows:
+        by_role.setdefault(r["seed_role"], set()).add(r["seed"])
+        assert r["seed"] in {"tuning": mx.TUNING_SEEDS, "evaluation": mx.EVALUATION_SEEDS,
+                             "development": mx.DEVELOPMENT_SEEDS}[r["seed_role"]]
+    assert not by_role.get("tuning", set()) & by_role.get("evaluation", set())
+
+
+def test_tuning_mode_refuses_evaluation_seeds(tmp_path):
+    rows = mx.build_tuning()
+    assert {r["seed_role"] for r in rows} == {"tuning"}
+    knobs = {(r["arm"], r["knob"]) for r in rows}
+    assert knobs == {("DEP", "posted_cap_onset"), ("CBBA", "parallelism")}
+    assert mx.summary(rows)["tuning_hours"] == pytest.approx(3.0, abs=0.05)  # the fixed-cost line
+    with pytest.raises(ValueError, match="evaluation"):
+        mx.build_tuning(seeds=(11, 101))
+    with pytest.raises(SystemExit):
+        mx.main(["--tuning", "--seeds", "101", "--out", str(tmp_path / "t.csv")])
+    mx.main(["--tuning", "--out", str(tmp_path / "t.csv")])
+    back = mx.read_matrix(tmp_path / "t.csv")
+    assert back == rows  # the CSV round-trips with types
+
+
+@pytest.mark.parametrize("variant", VARIANTS)
+def test_sl2_only_w0(variant):
+    sl = [r for r in mx.build(variant) if r["arm"] == "SL2"]
+    assert sl and {r["workload"] for r in sl} == {"W0"}
+    assert all(r["outside_proved_region"] and r["run_id"].endswith("_outside-region") for r in sl)
+    assert not any(r["outside_proved_region"] for r in mx.build(variant) if r["arm"] != "SL2")
+
+
+@pytest.mark.parametrize("variant", VARIANTS)
+def test_deadline_relaxed_only_in_e_a(variant):
+    rows = mx.build(variant)
+    assert {r["experiment"] for r in rows if r["deadline"] == "relaxed"} == {"E-A"}
+    assert {r["deadline"] for r in rows} == {"tight", "relaxed"}
+
+
+@pytest.mark.parametrize("variant", VARIANTS)
+def test_every_row_maps_to_a_ledger_row_or_hypothesis(variant):
+    for r in mx.build(variant) + mx.build_tuning():
+        assert r["ledger_rows"] or r["hypothesis"], r["run_id"]
+    ea_b1 = [r for r in mx.build(variant) if r["experiment"] == "E-A" and r["arm"] == "B1"]
+    assert ea_b1 and all("C-G2" in r["ledger_rows"].split(";") for r in ea_b1)
+
+
+@pytest.mark.parametrize("variant", VARIANTS)
+def test_hba_in_the_scale_out_and_no_e_h(variant):
+    rows = mx.build(variant)
+    assert "E-H" not in {r["experiment"] for r in rows}
+    if variant != "minimal-smoke":
+        es = [r for r in rows if r["experiment"] == "E-S"]
+        assert {r["arm"] for r in es} == {"DEP", "EXA", "HBA"} and {r["venue"] for r in es} == {"local"}

@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""The v2 campaign as data (V15): one row per run of E-A..E-G and E-S, with every factor level, seed role and
+expected minutes, and the ledger rows or hypothesis it serves.
+
+Sources: planning/15 sections 3.1-3.5, 08b sections 2, 5 and 6, and the 12-PLAN section 12 rulings (deadline
+levels on E-A only; posted cap/onset and CBBA ``parallelism`` tuned on tuning seeds only; HBA warm-up excluded;
+SL2 on W0 only and outside the proved region; HBA also in the scale-out; right-sized 558 runs, 614 with reserve,
+157.1 h). The v1 matrix (``scripts/experiment_matrix.py``) is untouched.
+
+    python -m scripts.experiment_matrix_v2 --variant right-sized --out matrix.csv
+    python -m scripts.experiment_matrix_v2 --tuning --out tuning.csv
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import math
+from itertools import product
+from pathlib import Path
+
+#: Seed roles, fixed and disjoint (08b section 5): evaluation seeds are never used to tune anything.
+EVALUATION_SEEDS = tuple(range(101, 111))
+DEVELOPMENT_SEEDS = (1, 2, 3)      # knee, pilot, smoke (08b section 5)
+TUNING_SEEDS = (11, 12)            # posted cap/onset grid and CBBA parallelism only
+
+RUN_MIN = 14.4      # 240 s warm-up + 600 s measurement + 0.4 min overhead (08b:216)
+SHORT_MIN = 7.4     # 120 s + 300 s + 0.4 min: tuning, smoke and E-S runs
+RESERVE = 0.10
+#: Fixed testbed costs (15 section 3.5): knee, model selection and bench, pilot, baseline tuning, remote smoke.
+FIXED_HOURS = {"knee": 2.0, "bench": 1.5, "pilot": 2.2, "tuning": 3.0, "smoke": 1.0}
+
+#: Tuning grids (12-PLAN V5 ruling 2, V12 ruling 2): 12 shortened runs each, as 08 E-C's per-baseline budget.
+POSTED_CAPS = (5.0, 10.0, 20.0)
+POSTED_ONSETS = (0.0, 0.5)
+CBBA_PARALLELISM = (0.5, 1.0, 2.0, 4.0, 8.0, 16.0)
+
+LEDGER = {  # 08b section 2 (15 section 3.2)
+    "E-A": "R2-3;R1-9a;R2-12;R2-1a;R2-8;R2-2c;R1-8b;R1-8c;R1-8d;C-S6;C-W2;C-W3;C-W5;C-N3;C-X1;C-G7;C-E1;C-E3",
+    "E-G": "R2-4;R2-6b;R2-11",
+    "E-B": "R1-12a;R1-12b;R1-12c;R1-12d;R1-11;C-W3;C-W4;C-W9;C-E4;R2-9a",
+    "E-C": "R1-13;R1-7a;R1-7c;R1-5b;R1-9b",
+    "E-D": "C-X2;C-W7;C-F3;C-F5",
+    "E-E": "C-W8;C-S3;C-S4;C-S5;C-E5",
+    "E-F": "C-S2",
+    "E-S": "",  # no ledger row depends on it (08b E-S); it strengthens R1-11 and R2-10
+}
+HYPOTHESIS = {
+    "E-A": "loss decomposition: staleness above stationary in W1/W2/W4 transients; exposure positive in mixed "
+           "edge-binding epochs; rule term grows with load; DEP welfare above B1 at rho 1.3",
+    "E-G": "every W5 epoch passes V-1..V-6; M_K positive and larger at f 0.3; appended steps priced out more often",
+    "E-B": "component ablation against E-A's DEP cell (same seeds)",
+    "E-C": "DEP welfare above CBBA and HBA at rho 1.3; CBBA pays consensus decision latency",
+    "E-D": "COAST clauses under saturation; prices move with load",
+    "E-E": "E1-C cut rejects or re-routes E1 cloud-bound requests; recovery within staleness bound plus health window",
+    "E-F": "worker-failure factorial (C-S2 disclosure)",
+    "E-S": "scale-out: DEP decision latency flat in B; per-broker messages grow with fan-out; staleness grows "
+           "with depth (strengthens R1-11, R2-10)",
+}
+ARM_HYPOTHESIS = {
+    "MKT0": "MKT0: welfare below DEP", "FED0": "FED0: completion and welfare below DEP",
+    "LED0": "LED0: over-commitment above zero", "GOV0": "GOV0: violations above zero, welfare cost of residency",
+    "PX0": "PX0: welfare below DEP in W1's high-rate segment",
+    "SL2": "SL2: more control-plane messages per request than DEP (protocol fact only)",
+}
+HBA_NOTE = "consensus warm-up before the measurement window, excluded from measured epochs (V4c ruling 2)"
+
+FIELDS = ("run_id", "experiment", "arm", "workload", "rho", "deadline", "dynamic_f", "mix", "fault", "refresh",
+          "brokers", "depth", "knob", "cap", "onset", "parallelism", "seed", "seed_role", "venue", "warmup_s",
+          "measurement_s", "minutes", "outside_proved_region", "ledger_rows", "hypothesis", "notes")
+_INT = {"brokers", "depth", "seed", "warmup_s", "measurement_s"}
+_FLOAT = {"rho", "dynamic_f", "cap", "onset", "parallelism", "minutes"}
+
+
+def _row(experiment, arm, seed, *, workload="W0", rho=1.0, deadline="tight", dynamic_f=0.0, mix="uniform",
+         fault="none", refresh="default", brokers=3, depth=2, knob="", cap=None, onset=None, parallelism=None,
+         seed_role="evaluation", venue="testbed", short=False, hypothesis=None, ledger=None) -> dict:
+    outside = arm == "SL2"
+    parts = [experiment, arm, f"{workload}-rho{rho:g}", deadline]
+    parts += [f"f{dynamic_f:g}"] * (workload == "W5") + [mix] * (mix != "uniform") + [fault] * (fault != "none")
+    parts += ["refresh4x"] * (refresh == "4x") + [f"B{brokers}d{depth}"] * (experiment == "E-S")
+    if cap is not None:
+        parts.append(f"cap{cap:g}-onset{onset:g}")
+    if parallelism is not None:
+        parts.append(f"par{parallelism:g}")
+    parts += [f"seed-{seed}"] + ["outside-region"] * outside
+    ledger = LEDGER.get(experiment, "") if ledger is None else ledger
+    if experiment == "E-A" and arm == "B1":
+        ledger += ";C-G2"
+    hyp = hypothesis if hypothesis is not None else ARM_HYPOTHESIS.get(arm, HYPOTHESIS.get(experiment, ""))
+    if deadline == "relaxed":
+        hyp += "; time cost of batched exact clearing under tight deadlines (NPS-only, 12-PLAN ruling 2)"
+    return {"run_id": "_".join(parts), "experiment": experiment, "arm": arm, "workload": workload, "rho": rho,
+            "deadline": deadline, "dynamic_f": dynamic_f, "mix": mix, "fault": fault, "refresh": refresh,
+            "brokers": brokers, "depth": depth, "knob": knob, "cap": cap, "onset": onset, "parallelism": parallelism,
+            "seed": seed, "seed_role": seed_role, "venue": venue, "warmup_s": 120 if short else 240,
+            "measurement_s": 300 if short else 600, "minutes": SHORT_MIN if short else RUN_MIN,
+            "outside_proved_region": outside, "ledger_rows": ledger, "hypothesis": hyp,
+            "notes": HBA_NOTE if arm == "HBA" else ""}
+
+
+def _seeds(n: int) -> tuple[int, ...]:
+    return EVALUATION_SEEDS[:n]
+
+
+def _workload(w: str) -> dict:
+    """'W0@1.3' -> W0 at rho 1.3; W1, W2, W4 carry their own rate schedule (08b section 1.2: 1.1 lambda* for W2, W4)."""
+    name, _, rho = w.partition("@")
+    return {"workload": name, "rho": float(rho or {"W2": 1.1, "W4": 1.1, "W3": 1.25}.get(name, 1.0))}
+
+
+def _cells(full: bool):
+    """(experiment, arm, factor kwargs, seeds) per cell, 15 section 3.1 right-sized and 08b section 6 full."""
+    s = _seeds
+    # E-A: two deadline levels on every core cell (12-PLAN ruling 2); full adds W3 and DEP at the 4x refresh.
+    for arm, w, dl in product(("DEP", "EXA", "B1"),
+                              ("W0@0.8", "W0@1.3", "W1", "W2", "W4") + (("W3",) if full else ()),
+                              ("tight", "relaxed")):
+        yield "E-A", arm, {**_workload(w), "deadline": dl}, s(10)
+    if full:
+        for w in ("W0@1.3", "W4"):
+            yield "E-A", "DEP", {**_workload(w), "refresh": "4x"}, s(10)
+    for arm, f, rho in product(("DEP", "EXA"), (0.1, 0.3), (1.3, 0.8) if full else (1.3,)):
+        yield "E-G", arm, {"workload": "W5", "rho": rho, "dynamic_f": f}, s(10 if full else 6)
+    # E-B: DEP and B1 cells are E-A's (same seeds); PX0 on W1; SL2 on W0 only. Full adds rho 0.8 (PX0: W0 at 0.8).
+    for arm in ("MKT0", "FED0", "LED0", "GOV0", "PX0", "SL2"):
+        yield "E-B", arm, _workload("W1" if arm == "PX0" else "W0@1.3"), s(10 if full else 5)
+        if full:
+            yield "E-B", arm, _workload("W0@0.8"), s(10)
+    for arm, rho in product(("CBBA", "HBA", "RR") + (("LOC",) if full else ()), (0.8, 1.3)):
+        yield "E-C", arm, {"rho": rho}, s(10)
+    if full:
+        for arm, w in product(("CBBA", "HBA"), ("W1", "W2")):
+            yield "E-C", arm, _workload(w), s(10)
+    for arm, rho in product(("DEP", "MKT0", "RR", "B1"), ((0.5,) if full else ()) + (1.0, 1.5, 3.0)):
+        yield "E-D", arm, {"rho": rho}, s(6)
+    for arm, mix in product(("DEP", "RR"), ("cqi_chain", "anomaly_sp", "ran_entangled") if full else ("cqi_chain",)):
+        yield "E-D", arm, {"rho": 1.5, "mix": mix}, s(6)
+    for arm, fault in product(("DEP", "B1") + (("CBBA",) if full else ()),
+                              ("none", "broker_kill", "partition_e1_c") + (("partition_e1_e2",) if full else ())):
+        yield "E-E", arm, {"rho": 0.8, "fault": fault}, s(10 if full else 5)
+    for arm, rho, kill in product(("DEP", "B1", "RR"), ((0.36, 0.58) if full else ()) + (0.72,),
+                                  ("kill_quarter", "kill_half")):
+        yield "E-F", arm, {"rho": rho, "fault": kill}, s(5)
+    if full:
+        for arm, kill in product(("DEP", "B1", "RR"), ("kill_quarter_cloud", "kill_half_cloud")):
+            yield "E-F", arm, {"rho": 0.72, "fault": kill}, s(5)
+    # E-S (off-testbed, local Docker, short runs): HBA joins DEP and EXA (12-PLAN V4c/O2 ruling 1); anchor B 3 depth 2.
+    for arm, w in product(("DEP", "EXA", "HBA"), ("W0@1.3", "W4")):
+        for b, d in list(product((4, 8, 16, 32), (2, 3))) + [(3, 2)]:
+            yield "E-S", arm, {**_workload(w), "brokers": b, "depth": d, "venue": "local", "short": True}, s(5)
+
+
+def build(variant: str = "right-sized") -> list[dict]:
+    """Evaluation rows of a variant; ``minimal-smoke`` is one short development run per testbed (experiment, arm)
+    plus E-A's relaxed level, for the local smoke ladder."""
+    if variant == "minimal-smoke":
+        seen, rows = set(), []
+        for exp, arm, kw, _ in _cells(False):
+            key = (exp, arm, kw.get("deadline", "tight"), kw.get("mix", "uniform"), kw.get("fault", "none"))
+            if exp != "E-S" and key not in seen and (exp == "E-A" or kw.get("deadline", "tight") == "tight"):
+                seen.add(key)
+                rows.append(_row(exp, arm, DEVELOPMENT_SEEDS[0], seed_role="development", venue="local", short=True,
+                                 **{k: v for k, v in kw.items() if k not in ("venue", "short")}))
+        return rows
+    if variant not in ("right-sized", "full"):
+        raise ValueError(f"unknown variant {variant!r}")
+    return [_row(exp, arm, seed, **kw) for exp, arm, kw, seeds in _cells(variant == "full") for seed in seeds]
+
+
+def build_tuning(seeds=TUNING_SEEDS) -> list[dict]:
+    """The tuning cells only: DEP's posted cap/onset grid and CBBA's ``parallelism``, at W0 rho 1.3, short runs."""
+    bad = sorted(set(seeds) & set(EVALUATION_SEEDS))
+    if bad:
+        raise ValueError(f"tuning never uses evaluation seeds: {bad}")
+    common = {"rho": 1.3, "seed_role": "tuning", "short": True, "ledger": ""}
+    rows = [_row("TUNE", "DEP", s, knob="posted_cap_onset", cap=c, onset=o,
+                 hypothesis="tuning: posted cap and onset (12-PLAN V5 ruling 2), grid logged", **common)
+            for c, o, s in product(POSTED_CAPS, POSTED_ONSETS, seeds)]
+    rows += [_row("TUNE", "CBBA", s, knob="parallelism", parallelism=p,
+                  hypothesis="tuning: CBBA load-term parallelism (12-PLAN V12 ruling 2)", **common)
+             for p, s in product(CBBA_PARALLELISM, seeds)]
+    return rows
+
+
+def summary(rows: list[dict]) -> dict:
+    """Counts and hours: testbed runs with 10% reserve (rounded up) x 14.4 min plus the fixed costs; local and
+    tuning runs separately."""
+    def testbed(rs):
+        n = sum(r["venue"] == "testbed" and r["seed_role"] == "evaluation" for r in rs)
+        res = math.ceil(round(n * (1 + RESERVE), 6))
+        h = res * RUN_MIN / 60
+        return {"testbed_runs": n, "with_reserve": res, "run_hours": h, "total_hours": h + sum(FIXED_HOURS.values())}
+    out = testbed(rows)
+    out["fixed_hours"] = sum(FIXED_HOURS.values())
+    out["without_hba"] = testbed([r for r in rows if r["arm"] != "HBA"])
+    out["per_experiment"] = {}
+    for r in rows:
+        out["per_experiment"][r["experiment"]] = out["per_experiment"].get(r["experiment"], 0) + 1
+    local = [r for r in rows if r["venue"] == "local"]
+    out["local_runs"], out["local_hours"] = len(local), sum(r["minutes"] for r in local) / 60
+    tune = [r for r in rows if r["seed_role"] == "tuning"]
+    out["tuning_runs"], out["tuning_hours"] = len(tune), sum(r["minutes"] for r in tune) / 60
+    return out
+
+
+def write_csv(rows: list[dict], path) -> None:
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=FIELDS)
+        w.writeheader()
+        w.writerows({k: ("" if r[k] is None else r[k]) for k in FIELDS} for r in rows)
+
+
+def read_matrix(path) -> list[dict]:
+    """The CSV back as typed rows (what ``write_csv`` wrote)."""
+    def typed(k, v):
+        if k in _INT:
+            return int(v)
+        if k in _FLOAT:
+            return None if v == "" else float(v)
+        return v == "True" if k == "outside_proved_region" else v
+    with open(path, newline="") as f:
+        return [{k: typed(k, v) for k, v in r.items()} for r in csv.DictReader(f)]
+
+
+def main(argv=None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--variant", default="right-sized", choices=["right-sized", "full", "minimal-smoke"])
+    ap.add_argument("--tuning", action="store_true", help="emit only the tuning cells (refuses evaluation seeds)")
+    ap.add_argument("--seeds", type=int, nargs="+", default=None, help="tuning seeds (default TUNING_SEEDS)")
+    ap.add_argument("--out", type=Path, required=True)
+    a = ap.parse_args(argv)
+    if a.seeds and not a.tuning:
+        ap.error("--seeds applies to --tuning only; evaluation seeds are fixed")
+    try:
+        rows = build_tuning(tuple(a.seeds or TUNING_SEEDS)) if a.tuning else build(a.variant)
+    except ValueError as e:
+        ap.error(str(e))
+    write_csv(rows, a.out)
+    s = summary(rows)
+    print(f"{len(rows)} rows -> {a.out}")
+    print(f"per experiment: {s['per_experiment']}")
+    if a.tuning:
+        print(f"tuning: {s['tuning_runs']} runs x {SHORT_MIN} min = {s['tuning_hours']:.2f} h")
+        return
+    print(f"testbed: {s['testbed_runs']} runs, {s['with_reserve']} with reserve, {s['run_hours']:.1f} h "
+          f"+ {s['fixed_hours']:.1f} h fixed = {s['total_hours']:.1f} h")
+    wo = s["without_hba"]
+    print(f"without HBA: {wo['testbed_runs']} runs, {wo['with_reserve']} with reserve, {wo['total_hours']:.1f} h")
+    print(f"local (E-S, smoke): {s['local_runs']} runs, {s['local_hours']:.1f} h serial")
+
+
+if __name__ == "__main__":
+    main()
