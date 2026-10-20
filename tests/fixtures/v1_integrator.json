@@ -1,0 +1,4520 @@
+{
+ "generated_from": "git show 08fa83b:src/federation/integrator.py (compute_composite_capacity)",
+ "cases": [
+  {
+   "nodes": [],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [
+    [
+     1.0,
+     0.0
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 1.0
+  },
+  {
+   "nodes": [
+    [
+     1.0,
+     0.0
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 1.0
+  },
+  {
+   "nodes": [
+    [
+     1.0,
+     0.0
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 1.0
+  },
+  {
+   "nodes": [
+    [
+     1.0,
+     0.0
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.0,
+     0.0
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 1.0
+  },
+  {
+   "nodes": [
+    [
+     1.0,
+     1.5
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.0,
+     1.5
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.0,
+     1.5
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.0,
+     1.5
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.0,
+     1.5
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.0,
+     0.25
+    ],
+    [
+     2.0,
+     0.5
+    ],
+    [
+     0.5,
+     0.75
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 2.25
+  },
+  {
+   "nodes": [
+    [
+     1.0,
+     0.25
+    ],
+    [
+     2.0,
+     0.5
+    ],
+    [
+     0.5,
+     0.75
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 2.25
+  },
+  {
+   "nodes": [
+    [
+     1.0,
+     0.25
+    ],
+    [
+     2.0,
+     0.5
+    ],
+    [
+     0.5,
+     0.75
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 2.25
+  },
+  {
+   "nodes": [
+    [
+     1.0,
+     0.25
+    ],
+    [
+     2.0,
+     0.5
+    ],
+    [
+     0.5,
+     0.75
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.0,
+     0.25
+    ],
+    [
+     2.0,
+     0.5
+    ],
+    [
+     0.5,
+     0.75
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 2.25
+  },
+  {
+   "nodes": [
+    [
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.111236,
+     1.126108
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.111236,
+     1.126108
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.111236,
+     1.126108
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.111236,
+     1.126108
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.111236,
+     1.126108
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     2.114451,
+     0.255556
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 1.858895
+  },
+  {
+   "nodes": [
+    [
+     2.114451,
+     0.255556
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 1.858895
+  },
+  {
+   "nodes": [
+    [
+     2.114451,
+     0.255556
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 1.858895
+  },
+  {
+   "nodes": [
+    [
+     2.114451,
+     0.255556
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     2.114451,
+     0.255556
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 1.858895
+  },
+  {
+   "nodes": [
+    [
+     2.433792,
+     1.519081
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 0.914711
+  },
+  {
+   "nodes": [
+    [
+     2.433792,
+     1.519081
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 0.914711
+  },
+  {
+   "nodes": [
+    [
+     2.433792,
+     1.519081
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 0.914711
+  },
+  {
+   "nodes": [
+    [
+     2.433792,
+     1.519081
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     2.433792,
+     1.519081
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 0.914711
+  },
+  {
+   "nodes": [
+    [
+     1.925605,
+     1.377401
+    ],
+    [
+     1.359397,
+     1.484948
+    ],
+    [
+     0.576693,
+     2.491564
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 0.5482039999999999
+  },
+  {
+   "nodes": [
+    [
+     1.925605,
+     1.377401
+    ],
+    [
+     1.359397,
+     1.484948
+    ],
+    [
+     0.576693,
+     2.491564
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 0.5482039999999999
+  },
+  {
+   "nodes": [
+    [
+     1.925605,
+     1.377401
+    ],
+    [
+     1.359397,
+     1.484948
+    ],
+    [
+     0.576693,
+     2.491564
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 0.5482039999999999
+  },
+  {
+   "nodes": [
+    [
+     1.925605,
+     1.377401
+    ],
+    [
+     1.359397,
+     1.484948
+    ],
+    [
+     0.576693,
+     2.491564
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.925605,
+     1.377401
+    ],
+    [
+     1.359397,
+     1.484948
+    ],
+    [
+     0.576693,
+     2.491564
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 0.5482039999999999
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [
+    [
+     0.702549,
+     0.059974
+    ],
+    [
+     0.800302,
+     1.222992
+    ],
+    [
+     2.706193,
+     1.137226
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 2.2115419999999997
+  },
+  {
+   "nodes": [
+    [
+     0.702549,
+     0.059974
+    ],
+    [
+     0.800302,
+     1.222992
+    ],
+    [
+     2.706193,
+     1.137226
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 2.2115419999999997
+  },
+  {
+   "nodes": [
+    [
+     0.702549,
+     0.059974
+    ],
+    [
+     0.800302,
+     1.222992
+    ],
+    [
+     2.706193,
+     1.137226
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 2.2115419999999997
+  },
+  {
+   "nodes": [
+    [
+     0.702549,
+     0.059974
+    ],
+    [
+     0.800302,
+     1.222992
+    ],
+    [
+     2.706193,
+     1.137226
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.702549,
+     0.059974
+    ],
+    [
+     0.800302,
+     1.222992
+    ],
+    [
+     2.706193,
+     1.137226
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 2.2115419999999997
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [
+    [
+     0.77507,
+     2.974807
+    ],
+    [
+     0.189266,
+     1.860504
+    ],
+    [
+     1.131615,
+     1.98253
+    ],
+    [
+     1.015316,
+     2.073902
+    ],
+    [
+     1.492742,
+     1.949164
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.77507,
+     2.974807
+    ],
+    [
+     0.189266,
+     1.860504
+    ],
+    [
+     1.131615,
+     1.98253
+    ],
+    [
+     1.015316,
+     2.073902
+    ],
+    [
+     1.492742,
+     1.949164
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.77507,
+     2.974807
+    ],
+    [
+     0.189266,
+     1.860504
+    ],
+    [
+     1.131615,
+     1.98253
+    ],
+    [
+     1.015316,
+     2.073902
+    ],
+    [
+     1.492742,
+     1.949164
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.77507,
+     2.974807
+    ],
+    [
+     0.189266,
+     1.860504
+    ],
+    [
+     1.131615,
+     1.98253
+    ],
+    [
+     1.015316,
+     2.073902
+    ],
+    [
+     1.492742,
+     1.949164
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.77507,
+     2.974807
+    ],
+    [
+     0.189266,
+     1.860504
+    ],
+    [
+     1.131615,
+     1.98253
+    ],
+    [
+     1.015316,
+     2.073902
+    ],
+    [
+     1.492742,
+     1.949164
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.74461,
+     0.426414
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 1.318196
+  },
+  {
+   "nodes": [
+    [
+     1.74461,
+     0.426414
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 1.318196
+  },
+  {
+   "nodes": [
+    [
+     1.74461,
+     0.426414
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 1.318196
+  },
+  {
+   "nodes": [
+    [
+     1.74461,
+     0.426414
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.74461,
+     0.426414
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 1.318196
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [
+    [
+     2.838154,
+     1.466
+    ],
+    [
+     0.581562,
+     2.838133
+    ],
+    [
+     1.736885,
+     2.186824
+    ],
+    [
+     2.642879,
+     0.85696
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 3.158073
+  },
+  {
+   "nodes": [
+    [
+     2.838154,
+     1.466
+    ],
+    [
+     0.581562,
+     2.838133
+    ],
+    [
+     1.736885,
+     2.186824
+    ],
+    [
+     2.642879,
+     0.85696
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 3.158073
+  },
+  {
+   "nodes": [
+    [
+     2.838154,
+     1.466
+    ],
+    [
+     0.581562,
+     2.838133
+    ],
+    [
+     1.736885,
+     2.186824
+    ],
+    [
+     2.642879,
+     0.85696
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 3.158073
+  },
+  {
+   "nodes": [
+    [
+     2.838154,
+     1.466
+    ],
+    [
+     0.581562,
+     2.838133
+    ],
+    [
+     1.736885,
+     2.186824
+    ],
+    [
+     2.642879,
+     0.85696
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     2.838154,
+     1.466
+    ],
+    [
+     0.581562,
+     2.838133
+    ],
+    [
+     1.736885,
+     2.186824
+    ],
+    [
+     2.642879,
+     0.85696
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 3.158073
+  },
+  {
+   "nodes": [
+    [
+     2.565119,
+     1.27836
+    ],
+    [
+     0.474899,
+     1.803936
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 1.2867590000000002
+  },
+  {
+   "nodes": [
+    [
+     2.565119,
+     1.27836
+    ],
+    [
+     0.474899,
+     1.803936
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 1.2867590000000002
+  },
+  {
+   "nodes": [
+    [
+     2.565119,
+     1.27836
+    ],
+    [
+     0.474899,
+     1.803936
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 1.2867590000000002
+  },
+  {
+   "nodes": [
+    [
+     2.565119,
+     1.27836
+    ],
+    [
+     0.474899,
+     1.803936
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     2.565119,
+     1.27836
+    ],
+    [
+     0.474899,
+     1.803936
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 1.2867590000000002
+  },
+  {
+   "nodes": [
+    [
+     2.070544,
+     2.106436
+    ],
+    [
+     2.849999,
+     2.530479
+    ],
+    [
+     1.510864,
+     0.592944
+    ],
+    [
+     0.45048,
+     1.586161
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 1.2374399999999999
+  },
+  {
+   "nodes": [
+    [
+     2.070544,
+     2.106436
+    ],
+    [
+     2.849999,
+     2.530479
+    ],
+    [
+     1.510864,
+     0.592944
+    ],
+    [
+     0.45048,
+     1.586161
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 1.2374399999999999
+  },
+  {
+   "nodes": [
+    [
+     2.070544,
+     2.106436
+    ],
+    [
+     2.849999,
+     2.530479
+    ],
+    [
+     1.510864,
+     0.592944
+    ],
+    [
+     0.45048,
+     1.586161
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 1.2374399999999999
+  },
+  {
+   "nodes": [
+    [
+     2.070544,
+     2.106436
+    ],
+    [
+     2.849999,
+     2.530479
+    ],
+    [
+     1.510864,
+     0.592944
+    ],
+    [
+     0.45048,
+     1.586161
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     2.070544,
+     2.106436
+    ],
+    [
+     2.849999,
+     2.530479
+    ],
+    [
+     1.510864,
+     0.592944
+    ],
+    [
+     0.45048,
+     1.586161
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 1.2374399999999999
+  },
+  {
+   "nodes": [
+    [
+     1.971169,
+     2.424366
+    ],
+    [
+     2.570166,
+     2.739195
+    ],
+    [
+     1.634808,
+     1.032607
+    ],
+    [
+     2.723713,
+     0.88712
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 2.438794
+  },
+  {
+   "nodes": [
+    [
+     1.971169,
+     2.424366
+    ],
+    [
+     2.570166,
+     2.739195
+    ],
+    [
+     1.634808,
+     1.032607
+    ],
+    [
+     2.723713,
+     0.88712
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 2.438794
+  },
+  {
+   "nodes": [
+    [
+     1.971169,
+     2.424366
+    ],
+    [
+     2.570166,
+     2.739195
+    ],
+    [
+     1.634808,
+     1.032607
+    ],
+    [
+     2.723713,
+     0.88712
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 2.438794
+  },
+  {
+   "nodes": [
+    [
+     1.971169,
+     2.424366
+    ],
+    [
+     2.570166,
+     2.739195
+    ],
+    [
+     1.634808,
+     1.032607
+    ],
+    [
+     2.723713,
+     0.88712
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.971169,
+     2.424366
+    ],
+    [
+     2.570166,
+     2.739195
+    ],
+    [
+     1.634808,
+     1.032607
+    ],
+    [
+     2.723713,
+     0.88712
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 2.438794
+  },
+  {
+   "nodes": [
+    [
+     0.800527,
+     1.270206
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.800527,
+     1.270206
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.800527,
+     1.270206
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.800527,
+     1.270206
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.800527,
+     1.270206
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.895059,
+     2.116188
+    ],
+    [
+     1.250759,
+     1.972322
+    ],
+    [
+     0.348787,
+     2.797632
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.895059,
+     2.116188
+    ],
+    [
+     1.250759,
+     1.972322
+    ],
+    [
+     0.348787,
+     2.797632
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.895059,
+     2.116188
+    ],
+    [
+     1.250759,
+     1.972322
+    ],
+    [
+     0.348787,
+     2.797632
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.895059,
+     2.116188
+    ],
+    [
+     1.250759,
+     1.972322
+    ],
+    [
+     0.348787,
+     2.797632
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.895059,
+     2.116188
+    ],
+    [
+     1.250759,
+     1.972322
+    ],
+    [
+     0.348787,
+     2.797632
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     2.924537,
+     0.605425
+    ],
+    [
+     2.299424,
+     0.900134
+    ],
+    [
+     0.039653,
+     2.292894
+    ],
+    [
+     1.025448,
+     0.510471
+    ],
+    [
+     1.306822,
+     0.695158
+    ],
+    [
+     1.230303,
+     1.33816
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 4.845043
+  },
+  {
+   "nodes": [
+    [
+     2.924537,
+     0.605425
+    ],
+    [
+     2.299424,
+     0.900134
+    ],
+    [
+     0.039653,
+     2.292894
+    ],
+    [
+     1.025448,
+     0.510471
+    ],
+    [
+     1.306822,
+     0.695158
+    ],
+    [
+     1.230303,
+     1.33816
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 4.845043
+  },
+  {
+   "nodes": [
+    [
+     2.924537,
+     0.605425
+    ],
+    [
+     2.299424,
+     0.900134
+    ],
+    [
+     0.039653,
+     2.292894
+    ],
+    [
+     1.025448,
+     0.510471
+    ],
+    [
+     1.306822,
+     0.695158
+    ],
+    [
+     1.230303,
+     1.33816
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 4.845043
+  },
+  {
+   "nodes": [
+    [
+     2.924537,
+     0.605425
+    ],
+    [
+     2.299424,
+     0.900134
+    ],
+    [
+     0.039653,
+     2.292894
+    ],
+    [
+     1.025448,
+     0.510471
+    ],
+    [
+     1.306822,
+     0.695158
+    ],
+    [
+     1.230303,
+     1.33816
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     2.924537,
+     0.605425
+    ],
+    [
+     2.299424,
+     0.900134
+    ],
+    [
+     0.039653,
+     2.292894
+    ],
+    [
+     1.025448,
+     0.510471
+    ],
+    [
+     1.306822,
+     0.695158
+    ],
+    [
+     1.230303,
+     1.33816
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 4.845043
+  },
+  {
+   "nodes": [
+    [
+     0.240419,
+     0.209926
+    ],
+    [
+     2.150532,
+     0.102099
+    ],
+    [
+     1.989639,
+     2.29284
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 2.078926
+  },
+  {
+   "nodes": [
+    [
+     0.240419,
+     0.209926
+    ],
+    [
+     2.150532,
+     0.102099
+    ],
+    [
+     1.989639,
+     2.29284
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 2.078926
+  },
+  {
+   "nodes": [
+    [
+     0.240419,
+     0.209926
+    ],
+    [
+     2.150532,
+     0.102099
+    ],
+    [
+     1.989639,
+     2.29284
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 2.078926
+  },
+  {
+   "nodes": [
+    [
+     0.240419,
+     0.209926
+    ],
+    [
+     2.150532,
+     0.102099
+    ],
+    [
+     1.989639,
+     2.29284
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.240419,
+     0.209926
+    ],
+    [
+     2.150532,
+     0.102099
+    ],
+    [
+     1.989639,
+     2.29284
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 2.078926
+  },
+  {
+   "nodes": [
+    [
+     1.080492,
+     2.423099
+    ],
+    [
+     1.51477,
+     2.124532
+    ],
+    [
+     2.940215,
+     0.188922
+    ],
+    [
+     0.050827,
+     0.421172
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 2.751293
+  },
+  {
+   "nodes": [
+    [
+     1.080492,
+     2.423099
+    ],
+    [
+     1.51477,
+     2.124532
+    ],
+    [
+     2.940215,
+     0.188922
+    ],
+    [
+     0.050827,
+     0.421172
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 2.751293
+  },
+  {
+   "nodes": [
+    [
+     1.080492,
+     2.423099
+    ],
+    [
+     1.51477,
+     2.124532
+    ],
+    [
+     2.940215,
+     0.188922
+    ],
+    [
+     0.050827,
+     0.421172
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 2.751293
+  },
+  {
+   "nodes": [
+    [
+     1.080492,
+     2.423099
+    ],
+    [
+     1.51477,
+     2.124532
+    ],
+    [
+     2.940215,
+     0.188922
+    ],
+    [
+     0.050827,
+     0.421172
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.080492,
+     2.423099
+    ],
+    [
+     1.51477,
+     2.124532
+    ],
+    [
+     2.940215,
+     0.188922
+    ],
+    [
+     0.050827,
+     0.421172
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 2.751293
+  },
+  {
+   "nodes": [
+    [
+     1.974622,
+     0.362247
+    ],
+    [
+     0.898233,
+     0.976303
+    ],
+    [
+     1.098132,
+     1.937539
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 1.6123750000000001
+  },
+  {
+   "nodes": [
+    [
+     1.974622,
+     0.362247
+    ],
+    [
+     0.898233,
+     0.976303
+    ],
+    [
+     1.098132,
+     1.937539
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 1.6123750000000001
+  },
+  {
+   "nodes": [
+    [
+     1.974622,
+     0.362247
+    ],
+    [
+     0.898233,
+     0.976303
+    ],
+    [
+     1.098132,
+     1.937539
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 1.6123750000000001
+  },
+  {
+   "nodes": [
+    [
+     1.974622,
+     0.362247
+    ],
+    [
+     0.898233,
+     0.976303
+    ],
+    [
+     1.098132,
+     1.937539
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.974622,
+     0.362247
+    ],
+    [
+     0.898233,
+     0.976303
+    ],
+    [
+     1.098132,
+     1.937539
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 1.6123750000000001
+  },
+  {
+   "nodes": [
+    [
+     0.630246,
+     2.625538
+    ],
+    [
+     0.099364,
+     2.895488
+    ],
+    [
+     2.278134,
+     2.97138
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.630246,
+     2.625538
+    ],
+    [
+     0.099364,
+     2.895488
+    ],
+    [
+     2.278134,
+     2.97138
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.630246,
+     2.625538
+    ],
+    [
+     0.099364,
+     2.895488
+    ],
+    [
+     2.278134,
+     2.97138
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.630246,
+     2.625538
+    ],
+    [
+     0.099364,
+     2.895488
+    ],
+    [
+     2.278134,
+     2.97138
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.630246,
+     2.625538
+    ],
+    [
+     0.099364,
+     2.895488
+    ],
+    [
+     2.278134,
+     2.97138
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.515918,
+     1.012567
+    ],
+    [
+     1.293095,
+     0.362854
+    ],
+    [
+     0.601378,
+     0.67195
+    ],
+    [
+     2.434135,
+     2.370631
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 0.9937450000000001
+  },
+  {
+   "nodes": [
+    [
+     0.515918,
+     1.012567
+    ],
+    [
+     1.293095,
+     0.362854
+    ],
+    [
+     0.601378,
+     0.67195
+    ],
+    [
+     2.434135,
+     2.370631
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 0.9937450000000001
+  },
+  {
+   "nodes": [
+    [
+     0.515918,
+     1.012567
+    ],
+    [
+     1.293095,
+     0.362854
+    ],
+    [
+     0.601378,
+     0.67195
+    ],
+    [
+     2.434135,
+     2.370631
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 0.9937450000000001
+  },
+  {
+   "nodes": [
+    [
+     0.515918,
+     1.012567
+    ],
+    [
+     1.293095,
+     0.362854
+    ],
+    [
+     0.601378,
+     0.67195
+    ],
+    [
+     2.434135,
+     2.370631
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.515918,
+     1.012567
+    ],
+    [
+     1.293095,
+     0.362854
+    ],
+    [
+     0.601378,
+     0.67195
+    ],
+    [
+     2.434135,
+     2.370631
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 0.9937450000000001
+  },
+  {
+   "nodes": [
+    [
+     0.366066,
+     1.742209
+    ],
+    [
+     1.358068,
+     0.379356
+    ],
+    [
+     1.318451,
+     2.176573
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 0.978712
+  },
+  {
+   "nodes": [
+    [
+     0.366066,
+     1.742209
+    ],
+    [
+     1.358068,
+     0.379356
+    ],
+    [
+     1.318451,
+     2.176573
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 0.978712
+  },
+  {
+   "nodes": [
+    [
+     0.366066,
+     1.742209
+    ],
+    [
+     1.358068,
+     0.379356
+    ],
+    [
+     1.318451,
+     2.176573
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 0.978712
+  },
+  {
+   "nodes": [
+    [
+     0.366066,
+     1.742209
+    ],
+    [
+     1.358068,
+     0.379356
+    ],
+    [
+     1.318451,
+     2.176573
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.366066,
+     1.742209
+    ],
+    [
+     1.358068,
+     0.379356
+    ],
+    [
+     1.318451,
+     2.176573
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 0.978712
+  },
+  {
+   "nodes": [
+    [
+     2.785582,
+     1.69158
+    ],
+    [
+     2.449384,
+     1.366009
+    ],
+    [
+     0.152779,
+     0.14678
+    ],
+    [
+     0.334186,
+     0.633647
+    ],
+    [
+     0.013805,
+     1.801939
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 2.1833759999999995
+  },
+  {
+   "nodes": [
+    [
+     2.785582,
+     1.69158
+    ],
+    [
+     2.449384,
+     1.366009
+    ],
+    [
+     0.152779,
+     0.14678
+    ],
+    [
+     0.334186,
+     0.633647
+    ],
+    [
+     0.013805,
+     1.801939
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 2.1833759999999995
+  },
+  {
+   "nodes": [
+    [
+     2.785582,
+     1.69158
+    ],
+    [
+     2.449384,
+     1.366009
+    ],
+    [
+     0.152779,
+     0.14678
+    ],
+    [
+     0.334186,
+     0.633647
+    ],
+    [
+     0.013805,
+     1.801939
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 2.1833759999999995
+  },
+  {
+   "nodes": [
+    [
+     2.785582,
+     1.69158
+    ],
+    [
+     2.449384,
+     1.366009
+    ],
+    [
+     0.152779,
+     0.14678
+    ],
+    [
+     0.334186,
+     0.633647
+    ],
+    [
+     0.013805,
+     1.801939
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     2.785582,
+     1.69158
+    ],
+    [
+     2.449384,
+     1.366009
+    ],
+    [
+     0.152779,
+     0.14678
+    ],
+    [
+     0.334186,
+     0.633647
+    ],
+    [
+     0.013805,
+     1.801939
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 2.1833759999999995
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [
+    [
+     1.092294,
+     1.29726
+    ],
+    [
+     0.280007,
+     2.903357
+    ],
+    [
+     2.266894,
+     1.507748
+    ],
+    [
+     2.115512,
+     0.602029
+    ],
+    [
+     0.688303,
+     1.577223
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 2.2726290000000002
+  },
+  {
+   "nodes": [
+    [
+     1.092294,
+     1.29726
+    ],
+    [
+     0.280007,
+     2.903357
+    ],
+    [
+     2.266894,
+     1.507748
+    ],
+    [
+     2.115512,
+     0.602029
+    ],
+    [
+     0.688303,
+     1.577223
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 2.2726290000000002
+  },
+  {
+   "nodes": [
+    [
+     1.092294,
+     1.29726
+    ],
+    [
+     0.280007,
+     2.903357
+    ],
+    [
+     2.266894,
+     1.507748
+    ],
+    [
+     2.115512,
+     0.602029
+    ],
+    [
+     0.688303,
+     1.577223
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 2.2726290000000002
+  },
+  {
+   "nodes": [
+    [
+     1.092294,
+     1.29726
+    ],
+    [
+     0.280007,
+     2.903357
+    ],
+    [
+     2.266894,
+     1.507748
+    ],
+    [
+     2.115512,
+     0.602029
+    ],
+    [
+     0.688303,
+     1.577223
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.092294,
+     1.29726
+    ],
+    [
+     0.280007,
+     2.903357
+    ],
+    [
+     2.266894,
+     1.507748
+    ],
+    [
+     2.115512,
+     0.602029
+    ],
+    [
+     0.688303,
+     1.577223
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 2.2726290000000002
+  },
+  {
+   "nodes": [
+    [
+     1.559383,
+     0.588526
+    ],
+    [
+     0.868674,
+     0.889448
+    ],
+    [
+     0.239623,
+     0.96309
+    ],
+    [
+     2.721037,
+     1.208647
+    ],
+    [
+     1.897022,
+     0.238864
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 4.141405
+  },
+  {
+   "nodes": [
+    [
+     1.559383,
+     0.588526
+    ],
+    [
+     0.868674,
+     0.889448
+    ],
+    [
+     0.239623,
+     0.96309
+    ],
+    [
+     2.721037,
+     1.208647
+    ],
+    [
+     1.897022,
+     0.238864
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 4.141405
+  },
+  {
+   "nodes": [
+    [
+     1.559383,
+     0.588526
+    ],
+    [
+     0.868674,
+     0.889448
+    ],
+    [
+     0.239623,
+     0.96309
+    ],
+    [
+     2.721037,
+     1.208647
+    ],
+    [
+     1.897022,
+     0.238864
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 4.141405
+  },
+  {
+   "nodes": [
+    [
+     1.559383,
+     0.588526
+    ],
+    [
+     0.868674,
+     0.889448
+    ],
+    [
+     0.239623,
+     0.96309
+    ],
+    [
+     2.721037,
+     1.208647
+    ],
+    [
+     1.897022,
+     0.238864
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.559383,
+     0.588526
+    ],
+    [
+     0.868674,
+     0.889448
+    ],
+    [
+     0.239623,
+     0.96309
+    ],
+    [
+     2.721037,
+     1.208647
+    ],
+    [
+     1.897022,
+     0.238864
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 4.141405
+  },
+  {
+   "nodes": [
+    [
+     2.93041,
+     1.107761
+    ],
+    [
+     2.824269,
+     2.551448
+    ],
+    [
+     1.548822,
+     1.875336
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 2.09547
+  },
+  {
+   "nodes": [
+    [
+     2.93041,
+     1.107761
+    ],
+    [
+     2.824269,
+     2.551448
+    ],
+    [
+     1.548822,
+     1.875336
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 2.09547
+  },
+  {
+   "nodes": [
+    [
+     2.93041,
+     1.107761
+    ],
+    [
+     2.824269,
+     2.551448
+    ],
+    [
+     1.548822,
+     1.875336
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 2.09547
+  },
+  {
+   "nodes": [
+    [
+     2.93041,
+     1.107761
+    ],
+    [
+     2.824269,
+     2.551448
+    ],
+    [
+     1.548822,
+     1.875336
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     2.93041,
+     1.107761
+    ],
+    [
+     2.824269,
+     2.551448
+    ],
+    [
+     1.548822,
+     1.875336
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 2.09547
+  },
+  {
+   "nodes": [
+    [
+     2.34982,
+     0.887481
+    ],
+    [
+     2.53715,
+     0.587223
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 3.412266
+  },
+  {
+   "nodes": [
+    [
+     2.34982,
+     0.887481
+    ],
+    [
+     2.53715,
+     0.587223
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 3.412266
+  },
+  {
+   "nodes": [
+    [
+     2.34982,
+     0.887481
+    ],
+    [
+     2.53715,
+     0.587223
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 3.412266
+  },
+  {
+   "nodes": [
+    [
+     2.34982,
+     0.887481
+    ],
+    [
+     2.53715,
+     0.587223
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     2.34982,
+     0.887481
+    ],
+    [
+     2.53715,
+     0.587223
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 3.412266
+  },
+  {
+   "nodes": [
+    [
+     1.135789,
+     1.754908
+    ],
+    [
+     2.755966,
+     0.615749
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 2.140217
+  },
+  {
+   "nodes": [
+    [
+     1.135789,
+     1.754908
+    ],
+    [
+     2.755966,
+     0.615749
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 2.140217
+  },
+  {
+   "nodes": [
+    [
+     1.135789,
+     1.754908
+    ],
+    [
+     2.755966,
+     0.615749
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 2.140217
+  },
+  {
+   "nodes": [
+    [
+     1.135789,
+     1.754908
+    ],
+    [
+     2.755966,
+     0.615749
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.135789,
+     1.754908
+    ],
+    [
+     2.755966,
+     0.615749
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 2.140217
+  },
+  {
+   "nodes": [
+    [
+     1.8391,
+     2.527913
+    ],
+    [
+     2.053017,
+     2.808147
+    ],
+    [
+     2.184099,
+     2.462766
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.8391,
+     2.527913
+    ],
+    [
+     2.053017,
+     2.808147
+    ],
+    [
+     2.184099,
+     2.462766
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.8391,
+     2.527913
+    ],
+    [
+     2.053017,
+     2.808147
+    ],
+    [
+     2.184099,
+     2.462766
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.8391,
+     2.527913
+    ],
+    [
+     2.053017,
+     2.808147
+    ],
+    [
+     2.184099,
+     2.462766
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.8391,
+     2.527913
+    ],
+    [
+     2.053017,
+     2.808147
+    ],
+    [
+     2.184099,
+     2.462766
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.755398,
+     2.019277
+    ],
+    [
+     0.587639,
+     2.46807
+    ],
+    [
+     1.521959,
+     0.245938
+    ],
+    [
+     0.490342,
+     1.494726
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 1.276021
+  },
+  {
+   "nodes": [
+    [
+     1.755398,
+     2.019277
+    ],
+    [
+     0.587639,
+     2.46807
+    ],
+    [
+     1.521959,
+     0.245938
+    ],
+    [
+     0.490342,
+     1.494726
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 1.276021
+  },
+  {
+   "nodes": [
+    [
+     1.755398,
+     2.019277
+    ],
+    [
+     0.587639,
+     2.46807
+    ],
+    [
+     1.521959,
+     0.245938
+    ],
+    [
+     0.490342,
+     1.494726
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 1.276021
+  },
+  {
+   "nodes": [
+    [
+     1.755398,
+     2.019277
+    ],
+    [
+     0.587639,
+     2.46807
+    ],
+    [
+     1.521959,
+     0.245938
+    ],
+    [
+     0.490342,
+     1.494726
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     1.755398,
+     2.019277
+    ],
+    [
+     0.587639,
+     2.46807
+    ],
+    [
+     1.521959,
+     0.245938
+    ],
+    [
+     0.490342,
+     1.494726
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 1.276021
+  },
+  {
+   "nodes": [
+    [
+     0.81265,
+     1.259206
+    ],
+    [
+     0.351127,
+     2.488
+    ],
+    [
+     0.821831,
+     0.874939
+    ],
+    [
+     2.412673,
+     1.51271
+    ],
+    [
+     0.831987,
+     2.665193
+    ],
+    [
+     1.235409,
+     1.084081
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 1.0512909999999998
+  },
+  {
+   "nodes": [
+    [
+     0.81265,
+     1.259206
+    ],
+    [
+     0.351127,
+     2.488
+    ],
+    [
+     0.821831,
+     0.874939
+    ],
+    [
+     2.412673,
+     1.51271
+    ],
+    [
+     0.831987,
+     2.665193
+    ],
+    [
+     1.235409,
+     1.084081
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 1.0512909999999998
+  },
+  {
+   "nodes": [
+    [
+     0.81265,
+     1.259206
+    ],
+    [
+     0.351127,
+     2.488
+    ],
+    [
+     0.821831,
+     0.874939
+    ],
+    [
+     2.412673,
+     1.51271
+    ],
+    [
+     0.831987,
+     2.665193
+    ],
+    [
+     1.235409,
+     1.084081
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 1.0512909999999998
+  },
+  {
+   "nodes": [
+    [
+     0.81265,
+     1.259206
+    ],
+    [
+     0.351127,
+     2.488
+    ],
+    [
+     0.821831,
+     0.874939
+    ],
+    [
+     2.412673,
+     1.51271
+    ],
+    [
+     0.831987,
+     2.665193
+    ],
+    [
+     1.235409,
+     1.084081
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.81265,
+     1.259206
+    ],
+    [
+     0.351127,
+     2.488
+    ],
+    [
+     0.821831,
+     0.874939
+    ],
+    [
+     2.412673,
+     1.51271
+    ],
+    [
+     0.831987,
+     2.665193
+    ],
+    [
+     1.235409,
+     1.084081
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 1.0512909999999998
+  },
+  {
+   "nodes": [
+    [
+     2.370488,
+     2.24216
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 0.12832799999999978
+  },
+  {
+   "nodes": [
+    [
+     2.370488,
+     2.24216
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 0.12832799999999978
+  },
+  {
+   "nodes": [
+    [
+     2.370488,
+     2.24216
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 0.12832799999999978
+  },
+  {
+   "nodes": [
+    [
+     2.370488,
+     2.24216
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     2.370488,
+     2.24216
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 0.12832799999999978
+  },
+  {
+   "nodes": [
+    [
+     0.702692,
+     2.432791
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.702692,
+     2.432791
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.702692,
+     2.432791
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.702692,
+     2.432791
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     0.702692,
+     2.432791
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     2.489175,
+     1.103821
+    ],
+    [
+     2.342299,
+     2.380313
+    ],
+    [
+     1.163822,
+     1.964075
+    ],
+    [
+     2.34072,
+     2.979249
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 1.385354
+  },
+  {
+   "nodes": [
+    [
+     2.489175,
+     1.103821
+    ],
+    [
+     2.342299,
+     2.380313
+    ],
+    [
+     1.163822,
+     1.964075
+    ],
+    [
+     2.34072,
+     2.979249
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 1.385354
+  },
+  {
+   "nodes": [
+    [
+     2.489175,
+     1.103821
+    ],
+    [
+     2.342299,
+     2.380313
+    ],
+    [
+     1.163822,
+     1.964075
+    ],
+    [
+     2.34072,
+     2.979249
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 1.385354
+  },
+  {
+   "nodes": [
+    [
+     2.489175,
+     1.103821
+    ],
+    [
+     2.342299,
+     2.380313
+    ],
+    [
+     1.163822,
+     1.964075
+    ],
+    [
+     2.34072,
+     2.979249
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     2.489175,
+     1.103821
+    ],
+    [
+     2.342299,
+     2.380313
+    ],
+    [
+     1.163822,
+     1.964075
+    ],
+    [
+     2.34072,
+     2.979249
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 1.385354
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [
+    [
+     2.730343,
+     0.066267
+    ],
+    [
+     0.57373,
+     0.793902
+    ],
+    [
+     0.286307,
+     1.379208
+    ],
+    [
+     2.007648,
+     0.846707
+    ],
+    [
+     1.698346,
+     0.379019
+    ],
+    [
+     1.072712,
+     2.942154
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 5.144344
+  },
+  {
+   "nodes": [
+    [
+     2.730343,
+     0.066267
+    ],
+    [
+     0.57373,
+     0.793902
+    ],
+    [
+     0.286307,
+     1.379208
+    ],
+    [
+     2.007648,
+     0.846707
+    ],
+    [
+     1.698346,
+     0.379019
+    ],
+    [
+     1.072712,
+     2.942154
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 5.144344
+  },
+  {
+   "nodes": [
+    [
+     2.730343,
+     0.066267
+    ],
+    [
+     0.57373,
+     0.793902
+    ],
+    [
+     0.286307,
+     1.379208
+    ],
+    [
+     2.007648,
+     0.846707
+    ],
+    [
+     1.698346,
+     0.379019
+    ],
+    [
+     1.072712,
+     2.942154
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 5.144344
+  },
+  {
+   "nodes": [
+    [
+     2.730343,
+     0.066267
+    ],
+    [
+     0.57373,
+     0.793902
+    ],
+    [
+     0.286307,
+     1.379208
+    ],
+    [
+     2.007648,
+     0.846707
+    ],
+    [
+     1.698346,
+     0.379019
+    ],
+    [
+     1.072712,
+     2.942154
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     2.730343,
+     0.066267
+    ],
+    [
+     0.57373,
+     0.793902
+    ],
+    [
+     0.286307,
+     1.379208
+    ],
+    [
+     2.007648,
+     0.846707
+    ],
+    [
+     1.698346,
+     0.379019
+    ],
+    [
+     1.072712,
+     2.942154
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 5.144344
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 0
+  },
+  {
+   "nodes": [
+    [
+     2.371826,
+     2.506812
+    ],
+    [
+     0.251864,
+     0.41192
+    ]
+   ],
+   "pipeline_type": "cqi_prediction",
+   "stages": [
+    "collect",
+    "feature_extract",
+    "predict"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     2.371826,
+     2.506812
+    ],
+    [
+     0.251864,
+     0.41192
+    ]
+   ],
+   "pipeline_type": "anomaly_detection",
+   "stages": [
+    "ingest",
+    "preprocess",
+    "detect",
+    "alert"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     2.371826,
+     2.506812
+    ],
+    [
+     0.251864,
+     0.41192
+    ]
+   ],
+   "pipeline_type": "sensor_fusion",
+   "stages": [
+    "sensor",
+    "fuse",
+    "decide"
+   ],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     2.371826,
+     2.506812
+    ],
+    [
+     0.251864,
+     0.41192
+    ]
+   ],
+   "pipeline_type": "empty",
+   "stages": [],
+   "out": 0.0
+  },
+  {
+   "nodes": [
+    [
+     2.371826,
+     2.506812
+    ],
+    [
+     0.251864,
+     0.41192
+    ]
+   ],
+   "pipeline_type": "single",
+   "stages": [
+    "predict"
+   ],
+   "out": 0.0
+  }
+ ]
+}

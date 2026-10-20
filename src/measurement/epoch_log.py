@@ -6,7 +6,11 @@ capacities, committed work O_v, residuals and per-VM mean service times at the
 tick; block recipes, exported counts, full counts and posted prices; RTT
 minima and EWMA; peer-export ages; arrivals with their snapshot menus; the
 decisions (admissions with each stage's VM, prices paid, VCG payments, reject
-reasons); segment schedules, re-placements and releases (F-4, V9).
+reasons); segment schedules, re-placements and releases (F-4, V9). The
+clearer's ``exa`` line adds solver, integrality, ready domains, the clearing
+time and VCG payments per agent (Decision.vcg_payment stays None there, so a
+multi-request agent is never misattributed); its arrivals carry both the
+original and the remaining deadline.
 
 JSON encoding: a block ("E1", "cb") is "E1/cb"; a stage key ("aggregate", 52)
 is "aggregate:52"; ``read_epochs`` decodes both back.
@@ -68,6 +72,8 @@ class Arrival:
     sovereign: bool
     menu: list[MenuEntry]  # admissible routes at the tick-k snapshot
     parent_id: Optional[str] = None
+    deadline_orig_ms: Optional[float] = None  # EXA: the offered deadline; deadline_ms is then the remaining one
+    t_arrival: Optional[float] = None  # host clock at arrival: the replay's arrival order across ingresses
 
 
 @dataclass(frozen=True)
@@ -107,6 +113,12 @@ class EpochRecord:
     releases: list[dict] = field(default_factory=list)
     loadavg: tuple[float, ...] = ()
     weights: tuple[float, ...] = ()                                   # F2 split weights (logged tie rule)
+    # EXA clearer line only (V6 rulings): None on host lines and on older logs.
+    integral: Optional[bool] = None                                   # False = fractional LP vertex, milp decided
+    solver: Optional[str] = None                                      # "linprog" or "milp"
+    ready: Optional[list[str]] = None                                 # domains whose export arrived in the wait cap
+    t_clear: Optional[float] = None
+    vcg_payments: dict[str, float] = field(default_factory=dict)      # agent id -> Clarke payment (agent level)
 
 
 REPLAY_FIELDS = ("epoch", "domain", "capacity_s", "outstanding_s", "residuals_s", "service_s", "recipes",
