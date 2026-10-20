@@ -300,3 +300,14 @@ def test_v1_publish_path_ticks_the_snapshot_too():
     assert c.post("/publish", json={"pipeline_type": "cqi_chain", "config": {}}).status_code == 409
     b.central_log.clock = EpochClock(-3600.0, 3600.0)       # the next epoch
     assert c.post("/publish", json={"pipeline_type": "cqi_chain", "config": {}}).status_code == 200
+
+
+@pytest.mark.parametrize("mode", ["b1_v2", "rr_global"])
+@pytest.mark.parametrize("ptype", ["cqi_prediction", "anomaly_detection", "sensor_fusion", "map", "funnel"])
+def test_templates_outside_the_route_menu_are_a_422_not_a_500(mode, ptype):
+    """The centralised arms place the 8-stage O-RAN templates only (routes.TEMPLATES); the v1 generator's default
+    3-stage mix (cqi_prediction/anomaly_detection/sensor_fusion) used to KeyError in admissible_routes: HTTP 500."""
+    b, c = _broker(placer(mode))
+    r = c.post("/publish", json={"pipeline_type": ptype, "config": {}})
+    assert r.status_code == 422 and "cqi_chain" in r.text, r.text
+    assert not b._active_pipelines
