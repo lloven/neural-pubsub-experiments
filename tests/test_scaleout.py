@@ -111,6 +111,8 @@ def test_compose_layout(tmp_path):
     for n in kinds["inference"]:
         assert "scripts.scaleout.sampler" in " ".join(svcs[n]["entrypoint"])
     assert all("emulated" in json.loads(p.read_text()) for p in (out / "capacity").glob("*.json"))
+    # compose interpolates every service, profiles included: the generators' required knobs must not fail `up`
+    assert "${" in (out / "docker-compose.yaml").read_text() and ":?}" not in (out / "docker-compose.yaml").read_text()
 
 
 def test_service_sampler_reproduces_measured_quantiles():
