@@ -32,8 +32,10 @@ deadline rule as above. Prices are ``posted`` (logged as
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import os
+import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,7 +44,8 @@ from typing import Mapping
 import yaml
 
 from src.market.export import CommittedWork, ServiceTable, capacities, stage_key
-from src.market.routes import TEMPLATES, Topology, load_topology, stage_class, tier_segments
+from src.market.routes import (TEMPLATES, Route, Topology, admissible_routes, is_cloud_bound, load_topology,
+                               stage_class, tier_segments)
 
 MODES = ("b1_v2", "rr_global", "sl")
 DEFAULT_LIGHT_S_PER_DEMAND = 0.1  # WORKER_LIGHT_MS_PER_DEMAND default, 100 ms
@@ -199,16 +202,107 @@ class CentralisedPlacer:
         self.active[pipeline_id] = dag
         return plan, None
 
+    def append(self, pipeline_id: str, dag, request) -> tuple[dict[str, str] | None, str | None]:
+        """A W5 append's stages (``dag``) placed for running pipeline ``pipeline_id``; committed beside it, released
+        with it."""
+        return self.place(append_key(pipeline_id), dag, request)
+
     def done(self, pipeline_id: str, stage_id: str) -> None:
-        """A stage completed: its work leaves O_v (non-model stages were never committed)."""
-        try:
-            self.ledger.remove(pipeline_id, stage_id)
-        except KeyError:
-            pass
+        """A stage completed (or was revoked): its work leaves O_v (non-model stages were never committed)."""
+        for key in (pipeline_id, append_key(pipeline_id)):
+            try:
+                self.ledger.remove(key, stage_id)
+                return
+            except KeyError:
+                pass
 
     def release(self, pipeline_id: str) -> None:
-        self.ledger.release(pipeline_id)
-        self.active.pop(pipeline_id, None)
+        for key in (pipeline_id, append_key(pipeline_id)):
+            self.ledger.release(key)
+            self.active.pop(key, None)
+
+
+def append_key(pipeline_id: str) -> str:
+    return f"{pipeline_id}+append"
+
+
+def plan_route(plan: Mapping[str, str], dag, request, topology: Topology) -> Route | str:
+    """The menu route a centralised plan took (its edge = the edge VM of its edge stages; none: the origin's), or
+    the id ``template/origin/split/kind`` when its edge stages span both edges (no single route)."""
+    by_vm = {e.vm: n for n, e in topology.edges.items()}
+    edges = {by_vm[plan[s]] for s in tier_segments(dag)["edge"]} or {request.origin}
+    if len(edges) > 1:
+        return f"{request.template}/{request.origin}/split/{'cb' if is_cloud_bound(dag) else 'eo'}"
+    (edge,) = edges
+    return next(r for r in admissible_routes(request, topology, gov0=True) if r.edge == edge)
+
+
+class CentralEpochLog:
+    """A centralised arm's decisions in the v2 epoch-log schema (12-PLAN BINDING ruling 1; gate V-9).
+
+    One line per topology domain (E1, E2, C) per epoch, so the replay's W*(F) sees the VMs, residuals and service
+    times the market arms are measured on: at tick k, C_v, O_v (the placer's ledger) and C_v - O_v per VM of the
+    domain, the measured service table and the RTT minima. Each arrival (``t_arrival``, value, deadline, tag, its
+    tick-k snapshot menu; a fragment's stages and parent) and its decision (route id, stage VMs, reject reason,
+    ``t_admit``; ``price_age_ms`` = 0, the placer reads its own ledger, no snapshot prices) go on the origin's line.
+    ``control["arm"]`` names the arm. ``run_dir`` None: decisions are built, nothing is written.
+    """
+
+    def __init__(self, placer: CentralisedPlacer, run_dir, run_id: str, clock, flags: Mapping[str, str],
+                 now=time.time) -> None:
+        from src.measurement.epoch_log import EpochLog
+
+        self.placer, self.run_id, self.clock, self.flags, self.now = placer, run_id, clock, dict(flags), now
+        topo = placer.topology
+        self.vms = {n: (e.vm,) for n, e in topo.edges.items()} | {n: tuple(c.vms) for n, c in topo.clouds.items()}
+        self.logs = {d: EpochLog(run_dir, d) for d in self.vms} if run_dir else {}
+        self.k: int | None = None
+        self.lines: dict = {}
+        self.view = None
+
+    def tick(self, k: int) -> None:
+        """Close the open epoch's lines and snapshot epoch ``k`` (a no-op unless ``k`` is later)."""
+        from src.market.allocators import EpochView
+        from src.measurement.epoch_log import EpochRecord
+
+        if self.k is not None and k <= self.k:
+            return
+        self.flush()
+        p, t = self.placer, self.now()
+        rtt = {d: {next(iter(pair - {d})): 1000 * s for pair, s in p.rtt.items() if d in pair} for d in self.vms}
+        self.lines = {d: EpochRecord(
+            run_id=self.run_id, domain=d, epoch=k, t_tick=t, epoch_s=self.clock.delta_s,
+            capacity_s={v: p.capacity[v] for v in vms}, outstanding_s={v: p.outstanding(v) for v in vms},
+            residuals_s={v: max(0.0, p.capacity[v] - p.outstanding(v)) for v in vms},
+            service_s={v: dict(p.table[v]) for v in vms}, rtt_min_ms=rtt[d], flags=self.flags,
+            control={"arm": p.mode}) for d, vms in self.vms.items()}
+        self.view = EpochView.snapshot(k, {}, {}, p.topology, p.table, p.rtt, p.tpd, light_s_per_demand=p.light_s,
+                                       device_s_per_demand=p.device_s)
+        self.k = k
+
+    def record(self, req, t_arrival: float, plan, reason, t_admit, route, *, stages=None, parent_route=None):
+        """Log one arrival and its decision on its origin's line; returns the ``Decision``."""
+        from src.measurement.epoch_log import Arrival, Decision, MenuEntry
+
+        self.tick(self.clock.index(t_arrival))
+        a = Arrival(req.req_id, req.agent_id, req.template, req.origin, req.value, req.deadline_ms, req.sovereign,
+                    [], req.parent_id, None, t_arrival, None if stages is None else tuple(stages))
+        routes = (admissible_routes(a, self.placer.topology, fragment=parent_route) if parent_route is not None
+                  else [] if stages is not None
+                  else admissible_routes(a, self.placer.topology, gov0=self.placer.gov0))
+        a = dataclasses.replace(a, menu=[MenuEntry("/".join(r.key), r.blocks) for r in self.view.menu(a, routes)])
+        rid = None if plan is None else route if isinstance(route, str) else "/".join(route.key)
+        d = Decision(req.req_id, rid, None, None, reason, dict(plan or {}), price_age_ms=0.0, t_admit=t_admit)
+        line = self.lines[req.origin]
+        line.arrivals.append(a)
+        line.decisions.append(d)
+        return d
+
+    def flush(self) -> None:
+        for d, rec in self.lines.items():
+            if d in self.logs:
+                self.logs[d].write(rec)
+        self.lines = {}
 
 
 # ---------------------------------------------------------------------------

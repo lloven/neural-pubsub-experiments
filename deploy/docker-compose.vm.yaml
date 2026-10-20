@@ -74,6 +74,8 @@ services:
         hard: 65536
     volumes:
       - ../results:/results
+      # deploy/topology.yaml, capacity/<vm>.json, models.yaml, wan.yaml: the centralised arms' placer (b1_v2).
+      - ./:/app/deploy:ro
     entrypoint:
       - python3
       - -m
@@ -99,6 +101,9 @@ services:
       # (behaviour in V10).
       - EPOCH_S=${EPOCH_S:-2.0}
       - EPOCH_T0=${EPOCH_T0:-0.0}
+      # Centralised arms: the run directory their v2 epoch log goes to, and the run id (V-9).
+      - EPOCH_LOG_DIR=${EPOCH_LOG_DIR:-}
+      - RUN_ID=${RUN_ID:-}
       - ALLOCATOR=${ALLOCATOR:-}
       - FEDERATION=${FEDERATION:-}
       - RESERVATION_LEDGER=${RESERVATION_LEDGER:-}
