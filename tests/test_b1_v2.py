@@ -17,7 +17,8 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi.testclient import TestClient
 
-from tests.b1_fixture import EPOCH_S, P_STAR, TOPO, placer, request
+from tests.b1_fixture import EPOCH_S, P_STAR, TOPO, TPD, placer, request
+from src.broker.b1_v2 import plan_route
 from src.market.routes import TEMPLATES, tier_segments
 
 VM_OF_DOMAIN = {"d1": "vm1", "d2": "vm2", "d3": "vm3", "d4": "vm4"}
@@ -311,3 +312,111 @@ def test_templates_outside_the_route_menu_are_a_422_not_a_500(mode, ptype):
     r = c.post("/publish", json={"pipeline_type": ptype, "config": {}})
     assert r.status_code == 422 and "cqi_chain" in r.text, r.text
     assert not b._active_pipelines
+
+
+# -- the v2 measurement records on the centralised arms (R-1 gates V-7, G-b, G-c on every arm) -----------------
+
+
+@pytest.mark.parametrize("mode", ["b1_v2", "rr_global", "b1_continuous"])
+def test_stage_rows_follow_v2_schema(tmp_path, mode):
+    """Every stage result is a ``stages-<domain>.csv`` row in the DomainBroker's columns, the domain that of the
+    stage's VM, the pipeline the arrival's req_id; V-7 and G-b then read the arm as they read a v2 arm."""
+    import csv
+
+    from scripts.replay import gates
+    from src.broker.domain_broker import STAGE_COLUMNS
+    from src.inference.server import load_models_yaml
+    from src.market.routes import stage_class
+    from tests.test_centralised_offered_sequence import _central, _offered, _submit
+
+    models = "deploy/local/models.yaml"
+    sha = load_models_yaml(models).sha256_for
+    b, c = _central(tmp_path, mode)
+    got = _submit(c, _offered(1, origin="E2"))
+    vms = got["decision"]["stage_vms"]
+    pid, _ = b._v2_runs["r000001"]
+    dag = b._active_pipelines[pid].dag
+    backend = {"device": "device", "light": "light", "model": "endpoint"}
+    for sid in dag.topological_sort():
+        s = dag.get_stage(sid)
+        cls = stage_class(s)
+        r = c.post("/result", json={
+            "pipeline_id": pid, "stage_id": sid, "node_id": b._active_pipelines[pid].placement[sid],
+            "start_time": 0.0, "end_time": 0.1, "processing_time_ms": 60.0, "compute_backend": backend[cls],
+            "model_sha256": sha(s.stage_type) if cls == "model" else "",
+            "server_ms": 50.0 if cls == "model" else None})
+        assert r.status_code == 200, r.text
+    b.central_log.flush()
+    dom = {"vm1": "E1", "vm2": "E2", "vm3": "C", "vm4": "C"}
+    rows = []
+    for path in sorted(tmp_path.glob("stages-*.csv")):
+        with path.open() as f:
+            rd = csv.DictReader(f)
+            assert tuple(rd.fieldnames) == STAGE_COLUMNS
+            got_rows = list(rd)
+        assert {r["domain"] for r in got_rows} == {path.stem.split("-", 1)[1]}
+        rows += got_rows
+    assert sorted(r["stage"] for r in rows) == sorted(dag.stages)
+    for r in rows:
+        assert r["pipeline"] == "r000001" and r["vm"] == vms[r["stage"]] and r["domain"] == dom[r["vm"]]
+        assert r["epoch"] == str(b.central_log.k) and r["success"] == "True"
+        if r["backend"] == "endpoint":   # service = the server's own time, queue = the rest of the call
+            assert (float(r["service_ms"]), float(r["queue_ms"])) == (50.0, 10.0)
+    assert gates.v7(tmp_path, models)["failures"] == []
+    gb = gates.g_b(tmp_path, TPD)
+    assert gb["failures"] == [] and sum(gb["rows"].values()) == sum(r["backend"] == "endpoint" for r in rows) > 0
+
+
+@pytest.mark.parametrize("mode", ["b1_v2", "rr_global", "b1_continuous"])
+def test_ledger_changes_logged_on_tick_line(tmp_path, mode, monkeypatch):
+    """Every O_v change (commit, complete, revoke, release) goes on the next tick line of the domain whose VM it
+    touches, in the DomainBroker's event schema, under the arrival's req_id; G-c recomputes O_v from them."""
+    from scripts.replay import gates
+    from src.broker.b1_v2 import CentralEpochLog
+    from src.market.ablation import Flags
+    from src.market.routes import stage_class
+    from src.measurement.epoch_clock import EpochClock
+    from src.measurement.epoch_log import read_run
+    from tests.test_centralised_offered_sequence import _offered
+
+    p = placer(mode)
+    log = CentralEpochLog(p, tmp_path, "r", EpochClock(0.0, EPOCH_S), Flags().record(), now=lambda: 0.0)
+    dag = TEMPLATES["cqi_chain"]()
+    log.tick(0)
+    plans = {}
+    for i, rid in enumerate(("r1", "r2")):
+        plan, why = p.place(f"pid{i}", dag, request(origin="E1"), name=rid)
+        assert why is None
+        plans[rid] = plan
+        log.record(_offered(i, origin="E1"), 0.1, plan, None, 0.1, plan_route(plan, dag, request(), TOPO))
+    model = [s for s in dag.topological_sort() if stage_class(dag.get_stage(s)) == "model"]
+    plan = plans["r1"]
+    log.tick(1)
+    done = model[0]
+    p.done("pid0", done)
+    log.stage_result("pid0", done, {"vm": plan[done], "backend": "endpoint", "ms": 50.0, "server_ms": 50.0,
+                                    "success": True, "t_dispatch": 2.5}, req_id="r1")
+    p.done("pid1", model[1], op="revoke")
+    p.release("pid0")
+    log.tick(2)
+    log.flush()
+
+    lines = {(r.domain, r.epoch): r for r in read_run(tmp_path)}
+    assert all(not r.ledger for (d, k), r in lines.items() if k == 0)
+    dom = {"vm1": "E1", "vm2": "E2", "vm3": "C", "vm4": "C"}
+    committed = {}   # the two commits, split by the domain of each stage's VM
+    for d in ("E1", "E2", "C"):
+        ev = lines[(d, 1)].ledger
+        assert {e["op"] for e in ev} <= {"commit"} and all("t" in e for e in ev)
+        assert all(dom[vm] == d for e in ev for vm, _ in e["stages"].values())
+        for e in ev:
+            committed.setdefault(e["req_id"], {}).update({sid: vm for sid, (vm, _) in e["stages"].items()})
+    assert committed == {rid: {s: pl[s] for s in model} for rid, pl in plans.items()}
+    ops = {d: [(e["op"], e["req_id"]) for e in lines[(d, 2)].ledger] for d in ("E1", "E2", "C")}
+    first, second = dom[plan[model[0]]], dom[plans["r2"][model[1]]]
+    assert ("complete", "r1") in ops[first] and ("revoke", "r2") in ops[second]
+    assert {d for d, o in ops.items() if ("release", "r1") in o} == {dom[plan[s]] for s in model}
+    assert not any(rid == "r2" and op != "revoke" for o in ops.values() for op, rid in o)
+    monkeypatch.setattr(gates, "CENTRAL_ARMS", ())   # stream A's G-c still skips the centralised arms
+    gc = gates.g_c(tmp_path, TPD)
+    assert gc["failures"] == [] and gc["checks"] == 3 * 4

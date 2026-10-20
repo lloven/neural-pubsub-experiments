@@ -632,6 +632,8 @@ class NeuralBroker:
         self._active_pipelines.pop(pipeline_id, None)
         if self.central is not None:
             self.central.release(pipeline_id)
+        if self.central_log is not None:
+            self.central_log.drop(pipeline_id)
 
     async def _publish_central(self, req: PublishRequest, dag: PipelineDAG) -> PublishResponse:
         """B1-v2 / rr-global: place on tier VMs under caps, capacities and deadlines, or refuse (409).
@@ -665,11 +667,12 @@ class NeuralBroker:
             placement[sid] = w.node_id
         return placement
 
-    async def _admit_central(self, pipeline_type: str, dag: PipelineDAG, request, decide=None):
+    async def _admit_central(self, pipeline_type: str, dag: PipelineDAG, request, decide=None, name=None):
         """(pipeline state, VM plan, None) once placed and its source stages dispatched, or (None, None, reason).
 
         Placement draws on the current epoch's snapshot (F-1); ``decide(plan, reason)`` (the v2 path) logs the
-        decision in the same synchronous step, on that epoch: no tick can fall between them."""
+        decision in the same synchronous step, on that epoch: no tick can fall between them. ``name``: the req id
+        its ledger events and stage rows carry (the v2 arrival's; else the pipeline id)."""
         if pipeline_type not in b1_v2.TEMPLATES:   # the route menu is defined over these templates only
             raise HTTPException(status_code=422, detail=f"centralised arm {self.central.mode} places "
                                 f"{sorted(b1_v2.TEMPLATES)}, not {pipeline_type!r}")
@@ -678,11 +681,13 @@ class NeuralBroker:
         async with self._workers_lock:
             self._central_log.tick(self._central_log.clock.now_index())
             pipeline_id = str(uuid.uuid4())
-            vm_plan, why = self.central.place(pipeline_id, dag, request)
+            vm_plan, why = self.central.place(pipeline_id, dag, request, name=name)
             placement = self._pick_workers(vm_plan) if vm_plan is not None else None
             if vm_plan is not None and placement is None:
                 self.central.release(pipeline_id)
                 why = "no_worker"
+            if placement is not None:
+                self._central_log.plan(pipeline_id, vm_plan, name or pipeline_id)
             if decide is not None:
                 decide(vm_plan if placement is not None else None, why)
             if placement is None:
@@ -744,7 +749,7 @@ class NeuralBroker:
             route = b1_v2.plan_route(plan, dag, request, self.central.topology) if plan is not None else None
             got.update(route=route, d=self._central_log.record(
                 req, t, plan, why, time.time() if plan is not None else None, route))
-        ps, _, _ = await self._admit_central(req.template, dag, request, decide)
+        ps, _, _ = await self._admit_central(req.template, dag, request, decide, name=req.req_id)
         if ps is not None:
             self._v2_runs[req.req_id] = (ps.pipeline_id, got["route"])
         d = got["d"]
@@ -769,7 +774,7 @@ class NeuralBroker:
                 ps.dag = skip_stage(ps.dag, sid)
                 ps.all_stages.discard(sid)
                 ps.placement.pop(sid, None)
-                self.central.done(pid, sid)
+                self.central.done(pid, sid, op="revoke")
             await self._dispatch_ready_stages(ps)
             return {"status": "applied", "revoked": True}
         frag, t = ev.fragment, time.time()
@@ -782,11 +787,14 @@ class NeuralBroker:
                       else f"{frag.template}/{frag.origin}/split/frag")
         async with self._workers_lock:   # placement and record in one step, on the epoch it drew on (F-1)
             self._central_log.tick(self._central_log.clock.now_index())
-            plan, why = self.central.append(pid, sub, request, edge=parent.edge if parent else None)
+            plan, why = self.central.append(pid, sub, request, edge=parent.edge if parent else None,
+                                            name=frag.req_id)
             placement = self._pick_workers(plan) if plan is not None else None
             if plan is not None and placement is None:
                 self.central.release(b1_v2.append_key(pid))
                 plan, why = None, "no_worker"
+            if placement is not None:
+                self._central_log.plan(pid, plan, frag.req_id)
             t_admit = time.time() if placement is not None else None
             d = self._central_log.record(frag, t, plan, why, t_admit, frag_route, stages=ev.stages,
                                          parent_route=parent)
@@ -1593,6 +1601,9 @@ class NeuralBroker:
         # if a result callback arrives while dispatch is in-flight).
         async with self._pipelines_lock:
             pipeline_state.dispatched_stages.update(ready)
+        if self.central_log is not None:   # the stage row's epoch is its dispatch epoch (as the DomainBroker's)
+            for sid in ready:
+                self.central_log.dispatched(pipeline_state.pipeline_id, sid, time.time())
 
         tasks = [
             self._dispatch_stage(pipeline_state, sid, self._http_client)
@@ -2013,8 +2024,12 @@ class NeuralBroker:
                     )
                     return {"status": "unknown_pipeline", "pipeline_id": req.pipeline_id}
 
-                if self.central is not None:
-                    self.central.done(req.pipeline_id, req.stage_id)
+                if self.central is not None:   # a failed stage leaves O_v with its pipeline's release
+                    if req.success:
+                        self.central.done(req.pipeline_id, req.stage_id)
+                    self._central_log.stage_result(req.pipeline_id, req.stage_id, {
+                        "backend": req.compute_backend, "model_sha256": req.model_sha256,
+                        "ms": req.processing_time_ms, "server_ms": req.server_ms, "success": req.success})
                 if req.success:
                     ps.completed_stages.add(req.stage_id)
                 else:
