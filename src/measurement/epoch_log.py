@@ -130,13 +130,17 @@ class EpochRecord:
     ready: Optional[list[str]] = None                                 # domains whose export arrived in the wait cap
     t_clear: Optional[float] = None
     vcg_payments: dict[str, float] = field(default_factory=dict)      # agent id -> Clarke payment (agent level)
+    # V10: the run's ablation switches (env name -> value) and each block's reserve price (g = 1 at u = 0),
+    # which FED0 ingresses price C at and PX0 holds for the whole run. Empty on older logs.
+    flags: dict[str, str] = field(default_factory=dict)
+    reserve_prices: dict[Block, float] = field(default_factory=dict)
 
 
 REPLAY_FIELDS = ("epoch", "domain", "capacity_s", "outstanding_s", "residuals_s", "service_s", "recipes",
                  "export", "full", "prices", "used", "export_exact", "rtt_min_ms", "arrivals", "decisions", "releases")
 
 
-_BLOCK_FIELDS = ("export", "full", "prices", "used", "export_exact")
+_BLOCK_FIELDS = ("export", "full", "prices", "used", "export_exact", "reserve_prices")
 
 
 def to_json(r: EpochRecord) -> dict:
@@ -216,6 +220,17 @@ def record_run_inference(manifest: dict, *, tokens_per_demand: float, service_cu
 def write_manifest(run_dir, manifest: dict) -> None:
     Path(run_dir).mkdir(parents=True, exist_ok=True)
     (Path(run_dir) / MANIFEST).write_text(json.dumps(manifest, indent=1, sort_keys=True))
+
+
+FLAGS = "flags.json"
+
+
+def write_flags(run_dir, record: Mapping[str, object]) -> None:
+    """Merge ``record`` into the run's flags record (C-S7), keeping keys other packages wrote."""
+    p = Path(run_dir) / FLAGS
+    p.parent.mkdir(parents=True, exist_ok=True)
+    old = json.loads(p.read_text()) if p.exists() else {}
+    p.write_text(json.dumps({**old, **record}, indent=1, sort_keys=True))
 
 
 def read_manifest(run_dir) -> dict:

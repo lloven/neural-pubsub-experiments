@@ -86,8 +86,17 @@ class Allocator(Protocol):
     def allocate(self, view: EpochView) -> dict[str, Route | None]: ...
 
 
+def _no_room(menu: list[Route], uncapped, room) -> str:
+    """Reject reason when no menu route has room: the cap removed the only feasible route, or none fits."""
+    if any(room(r) for r in uncapped if r not in menu):
+        return "sovereignty"
+    return "capacity" if menu else "deadline"
+
+
 class PostedAllocator:
     """Cheapest route with room on the snapshot menu (ties to lower RTT), if the value covers its price."""
+
+    priced = True
 
     def choose(self, request, menu: list[Route], view: EpochView,
                uncapped: list[Route] = ()) -> tuple[Route | None, str | None]:
@@ -95,10 +104,21 @@ class PostedAllocator:
         room = lambda r: all(view.counts.get(b, 0) > 0 for b in r.blocks)
         feasible = [r for r in menu if room(r)]
         if not feasible:
-            if any(room(r) for r in uncapped if r not in menu):
-                return None, "sovereignty"
-            return None, "capacity" if menu else "deadline"
+            return None, _no_room(menu, uncapped, room)
         best = min(feasible, key=lambda r: (route_price(r, view.prices), view.latency_ms(r, request)))
         if route_price(best, view.prices) > request.value:
             return None, "priced_out"
         return best, None
+
+
+class CapacityFirstFitAllocator:
+    """MKT0 (15 section 3.3): prices and value test off; the origin edge's route if every block on it
+    has budget at the snapshot, else the other edge's (menu order). The host reserve stays atomic."""
+
+    priced = False
+
+    def choose(self, request, menu: list[Route], view: EpochView,
+               uncapped: list[Route] = ()) -> tuple[Route | None, str | None]:
+        room = lambda r: all(view.counts.get(b, 0) > 0 for b in r.blocks)
+        feasible = sorted((r for r in menu if room(r)), key=lambda r: r.edge != request.origin)
+        return (feasible[0], None) if feasible else (None, _no_room(menu, uncapped, room))

@@ -1,0 +1,59 @@
+"""Ablation switches of 15 section 3.3, one per arm, read from the section 3.3 flag names (V10).
+
+| Arm  | Flag                       | Behaviour (where)                                                  |
+|------|----------------------------|--------------------------------------------------------------------|
+| MKT0 | ``ALLOCATOR=capacity_first_fit`` | ``CapacityFirstFitAllocator`` (allocators)                   |
+| FED0 | ``FEDERATION=off``         | origin-route menus; C at its logged reserve price (admission)      |
+| LED0 | ``RESERVATION_LEDGER=off`` | no hold, no within-epoch decrement (``DomainHost.reserve``)        |
+| GOV0 | ``GOVERNANCE=off``         | caps off the menus; would-be violations counted (admission)        |
+| PX0  | ``PRICES=fixed``           | block prices at reserve for the whole run (``DomainHost.tick``)    |
+| SL   | ``ARM=SL``                 | stream B's v1 path (V10s); recorded here only                      |
+
+F2-off is not built (12:103; 15 F-8). ``ALLOCATOR=exact`` selects the batched arm,
+``cbba`` and ``hormone`` are later packages. Every switch is written to the run's
+``flags.json`` (C-S7, ``epoch_log.write_flags``) and to every tick line of the epoch log.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, fields
+from typing import Mapping
+
+_VALUES = {
+    "allocator": ("posted", "exact", "capacity_first_fit", "cbba", "hormone"),
+    "federation": ("on", "off"),
+    "reservation_ledger": ("on", "off"),
+    "governance": ("on", "off"),
+    "prices": ("posted", "fixed"),
+}
+
+
+@dataclass(frozen=True)
+class Flags:
+    allocator: str = "posted"
+    federation: str = "on"
+    reservation_ledger: str = "on"
+    governance: str = "on"
+    prices: str = "posted"
+    arm: str = ""  # labels an outside-region arm (SL); its behaviour lives on stream B's v1 path
+
+    def __post_init__(self) -> None:
+        for name, allowed in _VALUES.items():
+            if getattr(self, name) not in allowed:
+                raise ValueError(f"{name.upper()}={getattr(self, name)!r}; expected one of {allowed}")
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] = os.environ) -> "Flags":
+        """An unset or empty variable (the composes' ``${X:-}``) takes the default."""
+        return cls(**{f.name: env.get(f.name.upper()) or f.default for f in fields(cls)})
+
+    def record(self) -> dict[str, str]:
+        """The env-name -> value record written to ``flags.json`` and the epoch log."""
+        return {f.name.upper(): getattr(self, f.name) for f in fields(self)}
+
+    mkt0 = property(lambda self: self.allocator == "capacity_first_fit")
+    fed0 = property(lambda self: self.federation == "off")
+    led0 = property(lambda self: self.reservation_ledger == "off")
+    gov0 = property(lambda self: self.governance == "off")
+    px0 = property(lambda self: self.prices == "fixed")
