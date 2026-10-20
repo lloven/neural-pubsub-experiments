@@ -170,3 +170,9 @@ def test_parameters_default_to_paper_values():
     # with gamma in (0, 1), and (34) D >= sqrt(Qe) d*.
     assert 0 < p.kappa * 2 < 1 and p.D >= math.sqrt(2) * p.d_star
     assert hba.HbaAllocator(TOPO, CAP).params == p
+
+
+def test_move_exponents_default_to_precursor_values():
+    # Wu, Varzonova, Schranz, ICAART 2026 (doi 10.5220/0014318900004052), eq. (15): lambda = 2, gamma = 7.
+    p = hba.HbaParams()
+    assert (p.alpha_c, p.alpha_h) == (2.0, 7.0)
