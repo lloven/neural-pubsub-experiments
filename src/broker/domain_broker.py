@@ -518,26 +518,47 @@ class DomainBroker:
                 await self._decide(f)
 
     async def run(self) -> None:
-        """Production loop: tick at every epoch start of the shared clock, probe RTTs once per epoch."""
+        """Production loop: tick at every epoch start of the shared clock; probe RTTs once per epoch, beside the tick.
+
+        The tick label is always the shared clock's index at the tick (F-13): a tick that overruns its epoch skips
+        the epochs it missed (logged) instead of ticking them late. A probe still running at the next epoch start
+        is not restarted, so a hanging peer blocks neither the ticks nor the probes of the other peers.
+        """
         self._bind()
         clock = self.config.clock
         k = clock.index(self.now())
-        while not self._stopped:
-            await asyncio.sleep(max(0.0, clock.start(k + 1) - self.now()))
-            k += 1
-            await asyncio.gather(self.epoch_tick(k), self.probe_rtt())
+        probe: Optional[asyncio.Task] = None
+        try:
+            while not self._stopped:
+                while (wait := clock.start(k + 1) - self.now()) > 0:  # the loop's timer may wake a hair early
+                    await asyncio.sleep(wait)
+                nxt = max(k + 1, clock.index(self.now()))
+                if nxt > k + 1:
+                    log.warning("%s: epochs %d..%d skipped (tick %d overran)", self.domain, k + 1, nxt - 1, k)
+                k = nxt
+                if probe is None or probe.done():
+                    probe = asyncio.get_running_loop().create_task(self.probe_rtt())
+                await self.epoch_tick(k)
+        finally:
+            if probe is not None:
+                probe.cancel()
 
     async def probe_rtt(self) -> None:
-        """k probes of each peer's ``/health``; the table keeps min_k (what admission reads) and the EWMA."""
+        """k rounds probing every peer's ``/health`` concurrently (each probe bounded by min(timeout, Delta));
+        the table keeps min_k (what admission reads) and the EWMA."""
+        cap = min(self.config.http_timeout_s, self.config.clock.delta_s)
+
+        async def one(d: str, url: str) -> None:
+            t = time.perf_counter()
+            try:
+                r = await asyncio.wait_for(self.client.get(f"{url}/health", timeout=cap), cap)
+                r.raise_for_status()
+            except (httpx.HTTPError, asyncio.TimeoutError):
+                return
+            self.rtt.observe(d, 1000 * (time.perf_counter() - t))
+
         for _ in range(self.config.rtt_probes):
-            for d, url in self.config.peers.items():
-                t = time.perf_counter()
-                try:
-                    r = await self.client.get(f"{url}/health", timeout=self.config.http_timeout_s)
-                    r.raise_for_status()
-                except httpx.HTTPError:
-                    continue
-                self.rtt.observe(d, 1000 * (time.perf_counter() - t))
+            await asyncio.gather(*(one(d, u) for d, u in self.config.peers.items()))
 
     def rtt_pairs_s(self) -> dict[frozenset, float]:
         """RTT minima per hop in seconds at the tick snapshot (15 section 1: menus use the tick-k minima):

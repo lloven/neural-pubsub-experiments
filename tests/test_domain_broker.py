@@ -323,3 +323,54 @@ def test_stage_row_splits_server_service_from_queue():
     got = stage_row("r1", "nrt_aggregate", "C", row, epoch=0)
     assert got == {"pipeline": "r1", "stage": "nrt_aggregate", "domain": "C", "vm": "vm3", "backend": "endpoint",
                    "model_sha256": "a", "service_ms": 15.0, "queue_ms": 25.0, "epoch": 0, "success": True}
+
+
+# ------------------------------------------------------------------ V4c item 5: the real-time run() loop
+
+
+def test_run_loop_ticks_on_the_shared_epoch_clock(tmp_path):
+    """Three served loops on one EPOCH_T0 (real time, Delta = 0.2 s, ~1.4 s wall): every tick line's epoch is the
+    shared clock's index at its tick time. A tick that overruns skips the epochs it missed instead of ticking
+    them late, and an RTT probe that hangs (E2's /health) blocks neither the ticks nor the probes of other peers."""
+    import time
+
+    from src.measurement.epoch_clock import EpochClock
+
+    delta = 0.2
+    clock = EpochClock(time.time() + 0.05, delta)
+    fed = Fed(tmp_path, workers=(), now=time.time, epoch_clock=clock, http_timeout_s=5.0)
+    fed.router.hang_health.add("e2")
+    e1 = fed.brokers["E1"]
+    plain, slow = e1.epoch_tick, {}
+
+    async def overrun(k):
+        rec = await plain(k)
+        if not slow:  # E1's first tick overruns by 2.5 epochs
+            slow[k] = True
+            await asyncio.sleep(2.5 * delta)
+        return rec
+
+    e1.epoch_tick = overrun
+
+    async def go():
+        tasks = [asyncio.create_task(b.run()) for b in fed.brokers.values()]
+        await asyncio.sleep(7 * delta)
+        for b in fed.brokers.values():
+            b._stopped = True
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await fed.close()
+
+    asyncio.run(asyncio.wait_for(go(), 10))
+    for d in URL:
+        recs = read_epochs(tmp_path / f"epochs-{d}.jsonl")
+        ks = [r.epoch for r in recs]
+        assert len(ks) >= 3 and ks == sorted(set(ks)), (d, ks)
+        assert all(clock.index(r.t_tick) == r.epoch for r in recs), (d, [(r.epoch, clock.index(r.t_tick)) for r in recs])
+        if d != "E1":
+            assert ks == list(range(ks[0], ks[-1] + 1)), (d, ks)  # no gap where nothing overran
+    (k1,) = slow
+    ks = [r.epoch for r in read_epochs(tmp_path / "epochs-E1.jsonl")]
+    assert ks[ks.index(k1) + 1] == k1 + 2  # it ends inside epoch k1 + 2: epoch k1 + 1 is skipped, not ticked late
+    assert e1.rtt.probes("C") >= 3 and e1.rtt.probes("E2") == 0
