@@ -305,3 +305,13 @@ def test_exa_arrival_logs_original_and_remaining_deadline():
     out = _clear(held, hosts, clock, 0, table=table, rtt=rtt)
     (a,) = out.arrivals
     assert a.deadline_orig_ms == pytest.approx(5000.0) and a.deadline_ms == pytest.approx(4600.0)
+
+
+def test_exa_decisions_log_price_age():
+    hosts, _, (table, rtt, clock) = federation(epoch=0)
+    held = [adm.HeldArrival(offered("r1"), clock.t, 0), adm.HeldArrival(offered("r2", deadline_ms=1.0), clock.t, 0)]
+    for h in hosts.values():
+        h.tick(1)
+    clock.t += 0.25  # the clearer solves 250 ms after the tick-(k+1) snapshot
+    out = _clear(held, hosts, clock, 0, table=table, rtt=rtt)
+    assert [d.price_age_ms for d in out.decisions] == pytest.approx([250.0, 250.0])

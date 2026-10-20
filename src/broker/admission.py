@@ -79,6 +79,7 @@ class DomainHost:
         self._holds: dict[str, _Hold] = {}
         self._ids = itertools.count()
         self.epoch: int | None = None
+        self.t_tick: float | None = None
         self.counts: dict[Block, int] = {}
         self.budget: dict[Block, int] = {}
         self.prices: dict[Block, float] = {}
@@ -96,8 +97,9 @@ class DomainHost:
         prices = {b: block_price(unit_cost(self.recipes.get(b, []), self._s, self.vms), used[b], full[b],
                                  self.onset, self.max_factor) for b in self.blocks}
         self.epoch, self.counts, self.budget, self.prices = epoch, counts, dict(counts), prices
+        self.t_tick = self.now()
         return EpochRecord(
-            run_id=self.run_id, domain=self.domain, epoch=epoch, t_tick=self.now(), epoch_s=self.epoch_s,
+            run_id=self.run_id, domain=self.domain, epoch=epoch, t_tick=self.t_tick, epoch_s=self.epoch_s,
             capacity_s=dict(self.capacity), outstanding_s={v: self.work.outstanding(v) for v in self.vms},
             residuals_s=residuals(self.capacity, self.work), service_s=self._s, recipes=self.recipes,
             export=counts, full=full, prices=prices, used=used, export_exact=exact, weights=tuple(weights))
@@ -178,14 +180,15 @@ class DomainHost:
                           request.deadline_ms, request.sovereign, [MenuEntry(route_id(r), r.blocks) for r in menu],
                           getattr(request, "parent_id", None), t_arrival=self.now())
         route, why = (allocator or PostedAllocator()).choose(request, menu, view, uncapped)
+        age = view.price_age_ms(route.domains if route else {b[0] for r in menu for b in r.blocks}, self.now())
         if route is not None:
             dag = TEMPLATES[request.template]()
             stages = {d: [dag.get_stage(s) for s in ids] for d, ids in segments(dag, route)}
             stage_vms, why = reserve_route(route, request.req_id, view.epoch, hosts, stages)
             if why is None:
                 return arrival, Decision(request.req_id, route_id(route), route_price(route, view.prices), None, None,
-                                         stage_vms)
-        return arrival, Decision(request.req_id, None, None, None, why)
+                                         stage_vms, age)
+        return arrival, Decision(request.req_id, None, None, None, why, price_age_ms=age)
 
 
 def reserve_route(route: Route, req_id: str, epoch: int, hosts: Mapping[str, DomainHost],
@@ -217,6 +220,7 @@ def epoch_view(hosts: Mapping[str, DomainHost], topology: Topology, table: Servi
         raise ValueError(f"hosts are in different epochs: {sorted(epochs)}")
     counts = {b: n for h in hosts.values() for b, n in h.counts.items()}
     prices = {b: p for h in hosts.values() for b, p in h.prices.items()}
+    kw.setdefault("price_t", {d: h.t_tick for d, h in hosts.items()})
     return EpochView.snapshot(epochs.pop(), counts, prices, topology, table, rtt_min_s, tokens_per_demand, **kw)
 
 
@@ -298,7 +302,8 @@ async def exact_clear(epoch: int, held: list[HeldArrival], hosts: Mapping[str, D
     tag = epoch + 1
     ready = await await_tick(hosts, tag, exa_wait_s(delta_s) if wait_s is None else wait_s, poll_s)
     counts = {b: (h.counts[b] if d in ready else 0) for d, h in hosts.items() for b in h.blocks}
-    view = EpochView.snapshot(tag, counts, {b: 0.0 for b in counts}, topology, table, rtt_min_s, tokens_per_demand)
+    view = EpochView.snapshot(tag, counts, {b: 0.0 for b in counts}, topology, table, rtt_min_s, tokens_per_demand,
+                              price_t={d: hosts[d].t_tick for d in ready})
     t_clear = now()
     arrivals, bids, why = [], [], {}
     room = lambda x: all(counts.get(b, 0) > 0 for b in x.blocks)
@@ -319,16 +324,17 @@ async def exact_clear(epoch: int, held: list[HeldArrival], hosts: Mapping[str, D
     decisions, charged = [], {}
     for h, bid in zip(held, bids):
         route = alloc.routes[bid.req_id]
+        age = view.price_age_ms(route.domains if route else {b[0] for r in bid.routes for b in r.blocks}, now())
         if route is None:
-            decisions.append(Decision(bid.req_id, None, None, None, why[bid.req_id]))
+            decisions.append(Decision(bid.req_id, None, None, None, why[bid.req_id], price_age_ms=age))
             continue
         dag = TEMPLATES[h.request.template]()
         stages = {d: [dag.get_stage(s) for s in ids] for d, ids in segments(dag, route)}
         stage_vms, fail = reserve_route(route, bid.req_id, tag, hosts, stages)
         if fail is not None:
-            decisions.append(Decision(bid.req_id, None, None, None, fail))
+            decisions.append(Decision(bid.req_id, None, None, None, fail, price_age_ms=age))
             continue
         charged[bid.agent_id] = pay[bid.agent_id]  # VCG is per agent: logged once, on the record
-        decisions.append(Decision(bid.req_id, route_id(route), None, None, None, stage_vms))
+        decisions.append(Decision(bid.req_id, route_id(route), None, None, None, stage_vms, age))
     return ExactClearing(tag, ready, t_clear, arrivals, decisions, alloc.prices, alloc.welfare, alloc.integral,
                          alloc.solver, charged)

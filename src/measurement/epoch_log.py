@@ -12,6 +12,12 @@ time and VCG payments per agent (Decision.vcg_payment stays None there, so a
 multi-request agent is never misattributed); its arrivals carry both the
 original and the remaining deadline.
 
+Rulings after V8: every decision logs ``price_age_ms`` (the age of the
+snapshot prices it used); an arrival that buys a fragment logs its explicit
+stage list, so the replay rebuilds the fragment recipe. The run manifest
+(``<run_dir>/manifest.json``) records ``tokens_per_demand`` and each service
+curve's sha256; the replay reads them there (a CLI flag only overrides).
+
 JSON encoding: a block ("E1", "cb") is "E1/cb"; a stage key ("aggregate", 52)
 is "aggregate:52"; ``read_epochs`` decodes both back.
 """
@@ -19,11 +25,14 @@ is "aggregate:52"; ``read_epochs`` decodes both back.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping, Optional
+
+from src.pipeline.dag import Stage
 
 Block = tuple[str, str]
 StageKey = tuple[str, int]
@@ -74,6 +83,7 @@ class Arrival:
     parent_id: Optional[str] = None
     deadline_orig_ms: Optional[float] = None  # EXA: the offered deadline; deadline_ms is then the remaining one
     t_arrival: Optional[float] = None  # host clock at arrival: the replay's arrival order across ingresses
+    stages: Optional[tuple[Stage, ...]] = None  # a fragment's explicit appended stage list (W5); None otherwise
 
 
 @dataclass(frozen=True)
@@ -84,6 +94,7 @@ class Decision:
     vcg_payment: Optional[float]
     reject_reason: Optional[str]
     stage_vms: dict[str, str] = field(default_factory=dict)  # stage_id -> VM committed to O_v
+    price_age_ms: Optional[float] = None  # decision time minus the tick of the oldest snapshot price it used
 
 
 @dataclass(frozen=True)
@@ -148,7 +159,9 @@ def from_json(d: dict) -> EpochRecord:
     for f in _BLOCK_FIELDS:
         d[f] = _dec_blocks(d.get(f, {}))
     d["arrivals"] = [Arrival(**{**a, "menu": [MenuEntry(m["route_id"], tuple(parse_block(b) for b in m["blocks"]))
-                                              for m in a["menu"]]}) for a in d["arrivals"]]
+                                              for m in a["menu"]],
+                                "stages": None if a.get("stages") is None else tuple(Stage(**x) for x in a["stages"])})
+                     for a in d["arrivals"]]
     d["decisions"] = [Decision(**x) for x in d["decisions"]]
     d["loadavg"], d["weights"] = tuple(d["loadavg"]), tuple(d["weights"])
     return EpochRecord(**d)
@@ -185,3 +198,26 @@ def export_message(domain: str, epoch: int, t_sent: float, counts: Mapping[Block
     return {"domain_id": domain, "epoch": epoch, "t_sent": t_sent,
             "blocks": {block_id(b): {"count": n, "full": full.get(b), "price": prices.get(b)} for b, n in counts.items()},
             "rtt_min_ms": dict(rtt_min_ms), "rtt_ewma_ms": dict(rtt_ewma_ms)}
+
+
+# ------------------------------------------------------------------ run manifest
+
+MANIFEST = "manifest.json"
+
+
+def record_run_inference(manifest: dict, *, tokens_per_demand: float, service_curves: Mapping[str, object]) -> dict:
+    """Write the service-time knob and each VM's service-curve file sha256 into the manifest."""
+    manifest["tokens_per_demand"] = tokens_per_demand
+    manifest["service_curve_sha256"] = {vm: hashlib.sha256(Path(p).read_bytes()).hexdigest()
+                                        for vm, p in service_curves.items()}
+    return manifest
+
+
+def write_manifest(run_dir, manifest: dict) -> None:
+    Path(run_dir).mkdir(parents=True, exist_ok=True)
+    (Path(run_dir) / MANIFEST).write_text(json.dumps(manifest, indent=1, sort_keys=True))
+
+
+def read_manifest(run_dir) -> dict:
+    p = Path(run_dir) / MANIFEST
+    return json.loads(p.read_text()) if p.exists() else {}
