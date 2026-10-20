@@ -135,7 +135,12 @@ class TestHealthCheckSyncsCurrentLoad:
         broker._http_client.get = mock_get
 
         task = asyncio.create_task(broker._health_check_loop())
-        await asyncio.sleep(0.3)
+        # Wait for event-count, not wall-clock: a 4th probe starting means the
+        # 3rd (0.9) was already synced. A fixed sleep starves under CPU load.
+        async def _four_probes():
+            while call_count < 4:
+                await asyncio.sleep(0.01)
+        await asyncio.wait_for(_four_probes(), timeout=30)
         task.cancel()
         try:
             await task
