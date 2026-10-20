@@ -1,0 +1,353 @@
+# Local v2 compose (V14; 07b:207): the testbed layout of deploy/topology.yaml on
+# one host, for smoke-ladder rungs 1 to 5. Brokers E1, E2 and C; four worker
+# groups named after the VMs they stand for, vm1 -> E1, vm2 -> E2, vm3 and vm4
+# -> C (C over two worker groups, as on the testbed); one inference server with
+# a tiny ONNX model that is in the repo (deploy/local/models.yaml, no download).
+# No tc agent: WAN shaping and partitions are testbed-only (V13), so nothing
+# here needs NET_ADMIN, tc or sudo; the runner's wan_emulation stays off.
+#
+# Workers run the endpoint backend and need a service curve measured against
+# this server (rung 1):
+#   docker compose -f deploy/docker-compose.local-v2.yaml up -d --build inference
+#   python -m scripts.calibrate_inference --vm local --cpuset 0-1 \
+#       --models deploy/local/models.yaml --lengths 16,32,64 --reference-n-tokens 32 \
+#       --out deploy/capacity/local.json      # server published on 127.0.0.1:18080
+#   EPOCH_T0=$(date +%s) docker compose -f deploy/docker-compose.local-v2.yaml up -d
+# Arm switches (ALLOCATOR, FEDERATION, ...) pass through from the shell as on
+# the VMs; empty = the arm's default. Workers get no epoch clock (V14).
+
+x-platform: &platform
+  image: neural-pubsub:latest
+  build:
+    context: ..
+    dockerfile: Dockerfile
+  volumes:
+    - ./:/app/deploy:ro
+    - ../results:/results
+
+services:
+  broker-e1:
+    <<: *platform
+    entrypoint:
+      - python3
+      - -m
+      - ${BROKER_MODULE:-src.broker.neural_broker}
+      - --domain=E1
+      - --port=8080
+      - --peers
+      - http://broker-e2:8080
+      - http://broker-c:8080
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PLACEMENT_MODE=${PLACEMENT_MODE:-market}
+      - GOVERNANCE_ENABLED=${GOVERNANCE_ENABLED:-true}
+      - EPOCH_S=${EPOCH_S:-2.0}
+      - EPOCH_T0=${EPOCH_T0:-0.0}
+      - ALLOCATOR=${ALLOCATOR:-}
+      - FEDERATION=${FEDERATION:-}
+      - RESERVATION_LEDGER=${RESERVATION_LEDGER:-}
+      - GOVERNANCE=${GOVERNANCE:-}
+      - PRICES=${PRICES:-}
+      - ARM=${ARM:-}
+      - CLEARER=false
+  broker-e2:
+    <<: *platform
+    entrypoint:
+      - python3
+      - -m
+      - ${BROKER_MODULE:-src.broker.neural_broker}
+      - --domain=E2
+      - --port=8080
+      - --peers
+      - http://broker-e1:8080
+      - http://broker-c:8080
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PLACEMENT_MODE=${PLACEMENT_MODE:-market}
+      - GOVERNANCE_ENABLED=${GOVERNANCE_ENABLED:-true}
+      - EPOCH_S=${EPOCH_S:-2.0}
+      - EPOCH_T0=${EPOCH_T0:-0.0}
+      - ALLOCATOR=${ALLOCATOR:-}
+      - FEDERATION=${FEDERATION:-}
+      - RESERVATION_LEDGER=${RESERVATION_LEDGER:-}
+      - GOVERNANCE=${GOVERNANCE:-}
+      - PRICES=${PRICES:-}
+      - ARM=${ARM:-}
+      - CLEARER=false
+  broker-c:
+    <<: *platform
+    entrypoint:
+      - python3
+      - -m
+      - ${BROKER_MODULE:-src.broker.neural_broker}
+      - --domain=C
+      - --port=8080
+      - --peers
+      - http://broker-e1:8080
+      - http://broker-e2:8080
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PLACEMENT_MODE=${PLACEMENT_MODE:-market}
+      - GOVERNANCE_ENABLED=${GOVERNANCE_ENABLED:-true}
+      - EPOCH_S=${EPOCH_S:-2.0}
+      - EPOCH_T0=${EPOCH_T0:-0.0}
+      - ALLOCATOR=${ALLOCATOR:-}
+      - FEDERATION=${FEDERATION:-}
+      - RESERVATION_LEDGER=${RESERVATION_LEDGER:-}
+      - GOVERNANCE=${GOVERNANCE:-}
+      - PRICES=${PRICES:-}
+      - ARM=${ARM:-}
+      - CLEARER=true
+  inference:
+    image: nps-inference:latest
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.inference
+    volumes:
+      - ./:/app/deploy:ro
+    ports:
+      - "127.0.0.1:18080:18080"    # for the rung-1 bench only
+    entrypoint:
+      - python3
+      - -m
+      - src.inference.server
+      - --host=0.0.0.0
+      - --port=18080
+    environment:
+      - PYTHONUNBUFFERED=1
+      - INFERENCE_P=${INFERENCE_P:-2}
+      - INFERENCE_MODELS=deploy/local/models.yaml
+      - EPOCH_S=${EPOCH_S:-2.0}
+      - EPOCH_T0=${EPOCH_T0:-0.0}
+  vm1-worker-0:
+    <<: *platform
+    depends_on: [broker-e1, inference]
+    entrypoint:
+      - python3
+      - -m
+      - src.worker
+      - --node-id=vm1-worker-0
+      - --domain=d1
+      - --slice=${WORKER_SLICE:-URLLC}
+      - --broker-url=http://broker-e1:8080
+      - --port=8081
+      - --callback-url=http://vm1-worker-0:8081
+      - --bid-cost=${WORKER_BID_COST_MS:-100}
+    environment:
+      - WORKER_COMPUTE_BACKEND=endpoint
+      - WORKER_PROCESSING_SPEED=${WORKER_PROCESSING_SPEED:-1.0}
+      - WORKER_INFERENCE_API=decide
+      - WORKER_INFERENCE_ENDPOINT=http://inference:18080
+      - WORKER_INFERENCE_MODEL_MAP=deploy/local/models.yaml
+      - WORKER_INFERENCE_SERVICE_CURVE=${LOCAL_SERVICE_CURVE:-deploy/capacity/local.json}
+      - WORKER_INFERENCE_TOKENS_PER_DEMAND=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}
+      - WORKER_LIGHT_MS_PER_DEMAND=${WORKER_LIGHT_MS_PER_DEMAND:-100.0}
+      - ALLOCATOR=${ALLOCATOR:-}
+      - FEDERATION=${FEDERATION:-}
+      - RESERVATION_LEDGER=${RESERVATION_LEDGER:-}
+      - GOVERNANCE=${GOVERNANCE:-}
+      - PRICES=${PRICES:-}
+      - ARM=${ARM:-}
+  vm1-worker-1:
+    <<: *platform
+    depends_on: [broker-e1, inference]
+    entrypoint:
+      - python3
+      - -m
+      - src.worker
+      - --node-id=vm1-worker-1
+      - --domain=d1
+      - --slice=${WORKER_SLICE:-URLLC}
+      - --broker-url=http://broker-e1:8080
+      - --port=8081
+      - --callback-url=http://vm1-worker-1:8081
+      - --bid-cost=${WORKER_BID_COST_MS:-100}
+    environment:
+      - WORKER_COMPUTE_BACKEND=endpoint
+      - WORKER_PROCESSING_SPEED=${WORKER_PROCESSING_SPEED:-1.0}
+      - WORKER_INFERENCE_API=decide
+      - WORKER_INFERENCE_ENDPOINT=http://inference:18080
+      - WORKER_INFERENCE_MODEL_MAP=deploy/local/models.yaml
+      - WORKER_INFERENCE_SERVICE_CURVE=${LOCAL_SERVICE_CURVE:-deploy/capacity/local.json}
+      - WORKER_INFERENCE_TOKENS_PER_DEMAND=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}
+      - WORKER_LIGHT_MS_PER_DEMAND=${WORKER_LIGHT_MS_PER_DEMAND:-100.0}
+      - ALLOCATOR=${ALLOCATOR:-}
+      - FEDERATION=${FEDERATION:-}
+      - RESERVATION_LEDGER=${RESERVATION_LEDGER:-}
+      - GOVERNANCE=${GOVERNANCE:-}
+      - PRICES=${PRICES:-}
+      - ARM=${ARM:-}
+  vm2-worker-0:
+    <<: *platform
+    depends_on: [broker-e2, inference]
+    entrypoint:
+      - python3
+      - -m
+      - src.worker
+      - --node-id=vm2-worker-0
+      - --domain=d2
+      - --slice=${WORKER_SLICE:-URLLC}
+      - --broker-url=http://broker-e2:8080
+      - --port=8081
+      - --callback-url=http://vm2-worker-0:8081
+      - --bid-cost=${WORKER_BID_COST_MS:-100}
+    environment:
+      - WORKER_COMPUTE_BACKEND=endpoint
+      - WORKER_PROCESSING_SPEED=${WORKER_PROCESSING_SPEED:-1.0}
+      - WORKER_INFERENCE_API=decide
+      - WORKER_INFERENCE_ENDPOINT=http://inference:18080
+      - WORKER_INFERENCE_MODEL_MAP=deploy/local/models.yaml
+      - WORKER_INFERENCE_SERVICE_CURVE=${LOCAL_SERVICE_CURVE:-deploy/capacity/local.json}
+      - WORKER_INFERENCE_TOKENS_PER_DEMAND=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}
+      - WORKER_LIGHT_MS_PER_DEMAND=${WORKER_LIGHT_MS_PER_DEMAND:-100.0}
+      - ALLOCATOR=${ALLOCATOR:-}
+      - FEDERATION=${FEDERATION:-}
+      - RESERVATION_LEDGER=${RESERVATION_LEDGER:-}
+      - GOVERNANCE=${GOVERNANCE:-}
+      - PRICES=${PRICES:-}
+      - ARM=${ARM:-}
+  vm2-worker-1:
+    <<: *platform
+    depends_on: [broker-e2, inference]
+    entrypoint:
+      - python3
+      - -m
+      - src.worker
+      - --node-id=vm2-worker-1
+      - --domain=d2
+      - --slice=${WORKER_SLICE:-URLLC}
+      - --broker-url=http://broker-e2:8080
+      - --port=8081
+      - --callback-url=http://vm2-worker-1:8081
+      - --bid-cost=${WORKER_BID_COST_MS:-100}
+    environment:
+      - WORKER_COMPUTE_BACKEND=endpoint
+      - WORKER_PROCESSING_SPEED=${WORKER_PROCESSING_SPEED:-1.0}
+      - WORKER_INFERENCE_API=decide
+      - WORKER_INFERENCE_ENDPOINT=http://inference:18080
+      - WORKER_INFERENCE_MODEL_MAP=deploy/local/models.yaml
+      - WORKER_INFERENCE_SERVICE_CURVE=${LOCAL_SERVICE_CURVE:-deploy/capacity/local.json}
+      - WORKER_INFERENCE_TOKENS_PER_DEMAND=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}
+      - WORKER_LIGHT_MS_PER_DEMAND=${WORKER_LIGHT_MS_PER_DEMAND:-100.0}
+      - ALLOCATOR=${ALLOCATOR:-}
+      - FEDERATION=${FEDERATION:-}
+      - RESERVATION_LEDGER=${RESERVATION_LEDGER:-}
+      - GOVERNANCE=${GOVERNANCE:-}
+      - PRICES=${PRICES:-}
+      - ARM=${ARM:-}
+  vm3-worker-0:
+    <<: *platform
+    depends_on: [broker-c, inference]
+    entrypoint:
+      - python3
+      - -m
+      - src.worker
+      - --node-id=vm3-worker-0
+      - --domain=d3
+      - --slice=${WORKER_SLICE:-URLLC}
+      - --broker-url=http://broker-c:8080
+      - --port=8081
+      - --callback-url=http://vm3-worker-0:8081
+      - --bid-cost=${WORKER_BID_COST_MS:-100}
+    environment:
+      - WORKER_COMPUTE_BACKEND=endpoint
+      - WORKER_PROCESSING_SPEED=${WORKER_PROCESSING_SPEED:-1.0}
+      - WORKER_INFERENCE_API=decide
+      - WORKER_INFERENCE_ENDPOINT=http://inference:18080
+      - WORKER_INFERENCE_MODEL_MAP=deploy/local/models.yaml
+      - WORKER_INFERENCE_SERVICE_CURVE=${LOCAL_SERVICE_CURVE:-deploy/capacity/local.json}
+      - WORKER_INFERENCE_TOKENS_PER_DEMAND=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}
+      - WORKER_LIGHT_MS_PER_DEMAND=${WORKER_LIGHT_MS_PER_DEMAND:-100.0}
+      - ALLOCATOR=${ALLOCATOR:-}
+      - FEDERATION=${FEDERATION:-}
+      - RESERVATION_LEDGER=${RESERVATION_LEDGER:-}
+      - GOVERNANCE=${GOVERNANCE:-}
+      - PRICES=${PRICES:-}
+      - ARM=${ARM:-}
+  vm3-worker-1:
+    <<: *platform
+    depends_on: [broker-c, inference]
+    entrypoint:
+      - python3
+      - -m
+      - src.worker
+      - --node-id=vm3-worker-1
+      - --domain=d3
+      - --slice=${WORKER_SLICE:-URLLC}
+      - --broker-url=http://broker-c:8080
+      - --port=8081
+      - --callback-url=http://vm3-worker-1:8081
+      - --bid-cost=${WORKER_BID_COST_MS:-100}
+    environment:
+      - WORKER_COMPUTE_BACKEND=endpoint
+      - WORKER_PROCESSING_SPEED=${WORKER_PROCESSING_SPEED:-1.0}
+      - WORKER_INFERENCE_API=decide
+      - WORKER_INFERENCE_ENDPOINT=http://inference:18080
+      - WORKER_INFERENCE_MODEL_MAP=deploy/local/models.yaml
+      - WORKER_INFERENCE_SERVICE_CURVE=${LOCAL_SERVICE_CURVE:-deploy/capacity/local.json}
+      - WORKER_INFERENCE_TOKENS_PER_DEMAND=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}
+      - WORKER_LIGHT_MS_PER_DEMAND=${WORKER_LIGHT_MS_PER_DEMAND:-100.0}
+      - ALLOCATOR=${ALLOCATOR:-}
+      - FEDERATION=${FEDERATION:-}
+      - RESERVATION_LEDGER=${RESERVATION_LEDGER:-}
+      - GOVERNANCE=${GOVERNANCE:-}
+      - PRICES=${PRICES:-}
+      - ARM=${ARM:-}
+  vm4-worker-0:
+    <<: *platform
+    depends_on: [broker-c, inference]
+    entrypoint:
+      - python3
+      - -m
+      - src.worker
+      - --node-id=vm4-worker-0
+      - --domain=d4
+      - --slice=${WORKER_SLICE:-URLLC}
+      - --broker-url=http://broker-c:8080
+      - --port=8081
+      - --callback-url=http://vm4-worker-0:8081
+      - --bid-cost=${WORKER_BID_COST_MS:-100}
+    environment:
+      - WORKER_COMPUTE_BACKEND=endpoint
+      - WORKER_PROCESSING_SPEED=${WORKER_PROCESSING_SPEED:-1.0}
+      - WORKER_INFERENCE_API=decide
+      - WORKER_INFERENCE_ENDPOINT=http://inference:18080
+      - WORKER_INFERENCE_MODEL_MAP=deploy/local/models.yaml
+      - WORKER_INFERENCE_SERVICE_CURVE=${LOCAL_SERVICE_CURVE:-deploy/capacity/local.json}
+      - WORKER_INFERENCE_TOKENS_PER_DEMAND=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}
+      - WORKER_LIGHT_MS_PER_DEMAND=${WORKER_LIGHT_MS_PER_DEMAND:-100.0}
+      - ALLOCATOR=${ALLOCATOR:-}
+      - FEDERATION=${FEDERATION:-}
+      - RESERVATION_LEDGER=${RESERVATION_LEDGER:-}
+      - GOVERNANCE=${GOVERNANCE:-}
+      - PRICES=${PRICES:-}
+      - ARM=${ARM:-}
+  vm4-worker-1:
+    <<: *platform
+    depends_on: [broker-c, inference]
+    entrypoint:
+      - python3
+      - -m
+      - src.worker
+      - --node-id=vm4-worker-1
+      - --domain=d4
+      - --slice=${WORKER_SLICE:-URLLC}
+      - --broker-url=http://broker-c:8080
+      - --port=8081
+      - --callback-url=http://vm4-worker-1:8081
+      - --bid-cost=${WORKER_BID_COST_MS:-100}
+    environment:
+      - WORKER_COMPUTE_BACKEND=endpoint
+      - WORKER_PROCESSING_SPEED=${WORKER_PROCESSING_SPEED:-1.0}
+      - WORKER_INFERENCE_API=decide
+      - WORKER_INFERENCE_ENDPOINT=http://inference:18080
+      - WORKER_INFERENCE_MODEL_MAP=deploy/local/models.yaml
+      - WORKER_INFERENCE_SERVICE_CURVE=${LOCAL_SERVICE_CURVE:-deploy/capacity/local.json}
+      - WORKER_INFERENCE_TOKENS_PER_DEMAND=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}
+      - WORKER_LIGHT_MS_PER_DEMAND=${WORKER_LIGHT_MS_PER_DEMAND:-100.0}
+      - ALLOCATOR=${ALLOCATOR:-}
+      - FEDERATION=${FEDERATION:-}
+      - RESERVATION_LEDGER=${RESERVATION_LEDGER:-}
+      - GOVERNANCE=${GOVERNANCE:-}
+      - PRICES=${PRICES:-}
+      - ARM=${ARM:-}

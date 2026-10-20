@@ -153,6 +153,7 @@ def test_run_single_shapes_heartbeats_records_and_heals(vms, agent_calls, shell,
     for f in ("start_cluster", "stop_cluster", "collect_results"):
         monkeypatch.setattr(m, f, lambda *a, **k: None)
     monkeypatch.setattr(m, "wait_for_federation", lambda **k: True)
+    monkeypatch.setattr(m, "verify_host_flags", lambda *a, **k: None)  # tested in test_runner_manifest
     m.run_single(config="t", seed=1, placement_mode="market", governance_config="all",
                  warmup_s=0, measurement_s=0, workload_env={"ARRIVAL_RATE": "1"},
                  results_subdir="federation", run_id="r1", wan_emulation=True,

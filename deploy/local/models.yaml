@@ -1,0 +1,21 @@
+# Local v2 compose only (deploy/docker-compose.local-v2.yaml): one tiny random
+# encoder serves every decision stage type, so rungs 1 to 5 exercise the real
+# endpoint path (ONNX Runtime, sha256 pinning, decide calls) without any
+# download. Built by tests/test_inference_server.py::build_tiny_encoder with
+# HIDDEN = 16, seed 0 (34 kB). Never used on the testbed (deploy/models.yaml).
+schema: nps.models/1
+models:
+  tiny:
+    path: tiny-encoder.onnx
+    sha256: c9303add561e2c50609a996b6c16b9d823209f489433f74c5bd145b80d7f235d
+    max_length: 64
+    vocab_size: 512
+    source: synthetic (random weights, no licence constraint)
+stage_types:
+  aggregate: tiny
+  detect: tiny
+  feature_extract: tiny
+  fuse: tiny
+  predict: tiny
+  preprocess: tiny
+  report: tiny

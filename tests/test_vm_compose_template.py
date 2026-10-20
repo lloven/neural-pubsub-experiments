@@ -182,3 +182,29 @@ def test_no_service_has_restart_policy():
     for f in files:
         for svc, spec in yaml.safe_load(f.read_text())["services"].items():
             assert spec.get("restart", "no") == "no", (f.name, svc)
+
+
+def test_local_v2_compose_matches_topology():
+    """V14: deploy/topology.yaml decides the local layout too: one broker per
+    topology domain, each VM's worker group registers with the broker its VM
+    belongs to (vm4's group with C's), and node ids stay unique."""
+    from src.market.routes import load_topology
+    root = Path(__file__).resolve().parents[1]
+    topo = load_topology(root / "deploy" / "topology.yaml")
+    owner = {e.vm: name for name, e in topo.edges.items()}
+    for name, c in topo.clouds.items():
+        owner.update({v: name for v in c.vms})
+    s = yaml.safe_load((root / "deploy" / "docker-compose.local-v2.yaml").read_text())["services"]
+    brokers = {k: next(a.split("=", 1)[1] for a in v["entrypoint"] if a.startswith("--domain="))
+               for k, v in s.items() if k.startswith("broker-")}
+    assert sorted(brokers.values()) == sorted([*topo.edges, *topo.clouds])
+    url_of = {d: f"http://{k}:8080" for k, d in brokers.items()}
+    ids = []
+    for k, v in s.items():
+        if "-worker-" not in k:
+            continue
+        vm = k.split("-worker-")[0]
+        args = dict(a.split("=", 1) for a in v["entrypoint"] if a.startswith("--") and "=" in a)
+        assert args["--broker-url"] == url_of[owner[vm]], k
+        ids.append(args["--node-id"])
+    assert len(ids) == len(set(ids)) >= 4
