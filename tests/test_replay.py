@@ -307,3 +307,21 @@ def test_sl2_run_replays_wstar_f_and_marks_p_not_applicable(tmp_path):
     assert totals["w_f_minus_w_dep"] == pytest.approx(totals["w_f"] - totals["w_dep"])
     for k in ("w_p", "w_p_exact", "w_post", "exposure", "inner", "certification", "rule", "staleness"):
         assert totals[k] == "n/a", k
+
+
+def test_sl2_epoch_with_a_skipped_domain_line_replays_on_the_domains_that_ticked(tmp_path):
+    """A broker that skipped tick k writes no epoch-k line (V15 compose smoke, SL2): that epoch's W*(F) is
+    computed on routes whose domains all ticked; the missing domain contributes no capacity."""
+    import json
+
+    from src.market.ablation import Flags
+    from tests.federation_http import Fed, drive
+
+    asyncio.run(drive(Fed(tmp_path, flags=Flags(arm="SL2")), epochs=6, per_epoch=6, seed=11))
+    p = tmp_path / "epochs-E1.jsonl"
+    lines = [json.loads(x) for x in p.read_text().splitlines()]
+    k = next(r["epoch"] for r in lines if r["epoch"] > 0 and r["arrivals"])
+    p.write_text("".join(json.dumps(r) + "\n" for r in lines if r["epoch"] != k))  # E1 skipped tick k
+    results, _ = replay.replay_run(tmp_path, tokens_per_demand=TPD)
+    r = next(r for r in results if r.epoch == k)
+    assert r.w_f is not None and r.w_f >= r.w_dep >= 0
