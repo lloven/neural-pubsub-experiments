@@ -391,6 +391,10 @@ _RSYNC_EXCLUDES = [
     # deploy replaced the remote log with an April snapshot and silently
     # destroyed entries that had been verified present hours earlier.
     "OPERATIONS_LOG.md",
+    # The S-2 bench writes deploy/capacity/<vm>.json ON the VM; --delete from a
+    # tree without it would erase the result. fetch_capacity copies it back
+    # for commit (V1p ruling 3); the VM keeps its own file.
+    "deploy/capacity/",
 ]
 
 
@@ -420,6 +424,32 @@ def _write_deploy_marker(dry_run: bool = False) -> str:
     return sha
 
 
+_RSYNC_SSH = "ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10"
+
+
+def _rsync_target(vm: VMConfig) -> str:
+    return vm.ssh_host if "@" in vm.ssh_host else f"lloven@{vm.ssh_host}"
+
+
+def fetch_capacity(vm: VMConfig, dry_run: bool = False) -> list[str] | None:
+    """Copy ``deploy/capacity/<vm>.json`` back from *vm* after the S-2 bench.
+
+    Returns the rsync argv (None for the local VM, whose file is already in
+    place). The fetched file is committed (scrubbed) before any campaign.
+    """
+    if is_local_vm(vm):
+        return None
+    argv = ["rsync", "-az", "-e", _RSYNC_SSH,
+            f"{_rsync_target(vm)}:{REMOTE_PROJECT_DIR}/deploy/capacity/{vm.name}.json",
+            str(CAPACITY_DIR / f"{vm.name}.json")]
+    if dry_run:
+        logger.info("[DRY RUN] %s", " ".join(argv))
+        return argv
+    CAPACITY_DIR.mkdir(parents=True, exist_ok=True)
+    subprocess.run(argv, check=True, capture_output=True, text=True)
+    return argv
+
+
 def deploy_code(dry_run: bool = False) -> None:
     """Rsync the codebase from the local VM to all remote VMs.
 
@@ -441,16 +471,12 @@ def deploy_code(dry_run: bool = False) -> None:
         # Use vm.ssh_host for rsync — it respects SSH config aliases
         # (e.g. a proxied alias when run from a workstation) and direct
         # user@host when run from inside the testbed.
-        ssh_target = vm.ssh_host
-        if "@" not in ssh_target:
-            ssh_target = f"lloven@{ssh_target}"
-        dst = f"{ssh_target}:{REMOTE_PROJECT_DIR}/"
+        dst = f"{_rsync_target(vm)}:{REMOTE_PROJECT_DIR}/"
         exclude_flags = []
         for pattern in _RSYNC_EXCLUDES:
             exclude_flags.extend(["--exclude", pattern])
         full_cmd = [
-            "rsync", "-az", "--delete",
-            "-e", "ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10",
+            "rsync", "-az", "--delete", "-e", _RSYNC_SSH,
         ] + exclude_flags + [src, dst]
         if dry_run:
             logger.info("[DRY RUN] rsync code to %s", vm.name)
@@ -918,6 +944,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Multi-VM experiment runner")
     parser.add_argument("--stop", action="store_true",
                         help="Stop all containers on all VMs and exit")
+    parser.add_argument("--fetch-capacity", action="store_true",
+                        help="copy deploy/capacity/<vm>.json back from every VM and exit")
     parser.add_argument("--config", default=None, choices=list(CONFIG_MAP.keys()))
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--dry-run", action="store_true")
@@ -934,6 +962,11 @@ def main() -> None:
     if args.stop:
         logger.info("Stopping all containers on all VMs...")
         stop_cluster(dry_run=args.dry_run)
+        return
+
+    if args.fetch_capacity:
+        for vm in VMS:
+            fetch_capacity(vm, dry_run=args.dry_run)
         return
 
     if not args.config or args.seed is None:

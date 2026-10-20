@@ -328,3 +328,49 @@ class TestDeployPreservesHostLocalRecords:
     def test_operations_log_is_excluded_from_deploys(self):
         from scripts.multi_vm_runner import _RSYNC_EXCLUDES
         assert "OPERATIONS_LOG.md" in _RSYNC_EXCLUDES
+
+
+class TestCapacityFilesSurviveDeploys:
+    """deploy/capacity/<vm>.json is written ON a VM by the S-2 bench (V1p ruling
+    3): ``rsync --delete`` from a tree without it would erase the bench result,
+    so the directory is excluded, and ``fetch_capacity`` copies it back."""
+
+    @patch("subprocess.run")
+    @patch("socket.gethostname", return_value=VMS[0].name)
+    def test_deploy_excludes_capacity_dir_from_delete(self, _hostname, mock_run):
+        from scripts.multi_vm_runner import deploy_code
+        mock_run.return_value = subprocess.CompletedProcess("rsync", 0)
+        deploy_code(dry_run=False)
+        for c in [c for c in mock_run.call_args_list if "rsync" in str(c)]:
+            argv = c.args[0]
+            assert "--delete" in argv
+            i = argv.index("deploy/capacity/")
+            assert argv[i - 1] == "--exclude"
+
+    @patch("subprocess.run")
+    @patch("socket.gethostname", return_value=VMS[0].name)
+    def test_fetch_capacity_copies_the_vm_file_back(self, _hostname, mock_run):
+        from scripts import multi_vm_runner as m
+        mock_run.return_value = subprocess.CompletedProcess("rsync", 0)
+        vm = VMS[2]
+        argv = m.fetch_capacity(vm, dry_run=False)
+        assert mock_run.call_args.args[0] == argv
+        assert argv[0] == "rsync"
+        assert argv[-2].endswith(
+            f":{REMOTE_PROJECT_DIR}/deploy/capacity/{vm.name}.json")
+        assert vm.ssh_host in argv[-2]
+        assert argv[-1] == str(m.CAPACITY_DIR / f"{vm.name}.json")
+
+    @patch("subprocess.run")
+    def test_fetch_capacity_dry_run_builds_without_executing(self, mock_run):
+        from scripts import multi_vm_runner as m
+        argv = m.fetch_capacity(VMS[1], dry_run=True)
+        assert argv[0] == "rsync" and VMS[1].name + ".json" in argv[-1]
+        mock_run.assert_not_called()
+
+    @patch("subprocess.run")
+    @patch("socket.gethostname", return_value=VMS[0].name)
+    def test_fetch_capacity_skips_the_local_vm(self, _hostname, mock_run):
+        from scripts import multi_vm_runner as m
+        assert m.fetch_capacity(VMS[0], dry_run=False) is None
+        mock_run.assert_not_called()
