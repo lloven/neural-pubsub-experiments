@@ -422,6 +422,10 @@ class WorkloadGenerator:
             "created_at": request.created_at,
             "metadata": request.metadata,
         }
+        # One generator per edge: the ingress edge travels with the request, so a
+        # centralised arm's single broker keeps it (11 G-5).
+        if self.config.metadata.get("origin_domain"):
+            payload["config"] = {"__origin_domain": self.config.metadata["origin_domain"]}
 
         try:
             response = await client.post(
@@ -715,6 +719,12 @@ def _parse_args():
         help="Path for metrics CSV export at end of run. If empty, no export.",
     )
     parser.add_argument(
+        "--origin-domain",
+        default="",
+        dest="origin_domain",
+        help="Ingress edge (E1, E2) sent as __origin_domain with every request.",
+    )
+    parser.add_argument(
         "--warmup",
         type=int,
         default=0,
@@ -739,6 +749,8 @@ def main() -> None:
         metadata = {}
         if args.result_file:
             metadata["result_file"] = args.result_file
+        if args.origin_domain:
+            metadata["origin_domain"] = args.origin_domain
         cfg = WorkloadConfig(
             arrival_rate=args.arrival_rate,
             duration_s=args.duration_s,

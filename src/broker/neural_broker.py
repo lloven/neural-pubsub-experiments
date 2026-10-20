@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import math
 import os
 import time
 import uuid
@@ -31,7 +32,7 @@ import uvicorn
 import yaml
 from fastapi import FastAPI, HTTPException, Request, Response
 
-from src.broker import health_safety
+from src.broker import b1_v2, health_safety
 from src.broker.base import _build_dag
 from src.broker.models import (
     HealthResponse,
@@ -293,6 +294,9 @@ class NeuralBroker:
 
         # Active pipelines: pipeline_id -> PipelineState
         self._active_pipelines: dict[str, PipelineState] = {}
+        # Centralised arms (B1-v2, rr-global; src.broker.b1_v2): the placer and
+        # its committed-work ledger, loaded from deploy/ at the first publish.
+        self.central = None
         self._pipelines_lock = asyncio.Lock()
 
         # Measurement harness
@@ -617,6 +621,57 @@ class NeuralBroker:
                 logger.debug(
                     "Price signal push to %s failed: %s", peer_url, exc,
                 )
+
+    def _drop_pipeline(self, pipeline_id: str) -> None:
+        """Forget a finished or failed pipeline; a centralised arm's committed work leaves O_v."""
+        self._active_pipelines.pop(pipeline_id, None)
+        if self.central is not None:
+            self.central.release(pipeline_id)
+
+    async def _publish_central(self, req: PublishRequest, dag: PipelineDAG) -> PublishResponse:
+        """B1-v2 / rr-global: place on tier VMs under caps, capacities and deadlines, or refuse (409).
+
+        The request's origin is ``__origin_domain`` (an edge's generator posting
+        to vm1's broker, 11 G-5), else this broker's own domain; ``__sovereign``
+        and ``__deadline_ms`` carry the residency tag and the deadline.
+        """
+        cfg = req.config
+        request = b1_v2.CentralRequest(
+            req.pipeline_type, cfg.get("__origin_domain") or self.config.domain_id,
+            bool(cfg.get("__sovereign", False)), float(cfg.get("__deadline_ms", math.inf)))
+        if request.origin not in self.central.topology.edges:
+            raise HTTPException(status_code=422, detail=f"unknown origin {request.origin!r}")
+        async with self._workers_lock:
+            by_vm: dict[str, list[WorkerInfo]] = {}
+            for w in self._workers.values():
+                # Worker labels d1..d4 stand for vm1..vm4 (V1p ruling 1).
+                by_vm.setdefault(f"vm{w.domain_id[1:]}", []).append(w)
+            pipeline_id = str(uuid.uuid4())
+            vm_plan, why = self.central.place(pipeline_id, dag, request)
+            if vm_plan is not None and not all(by_vm.get(v) for v in vm_plan.values()):
+                self.central.release(pipeline_id)
+                vm_plan, why = None, "no_worker"
+            if vm_plan is None:
+                raise HTTPException(status_code=409, detail=f"refused: {why}")
+            taken: dict[str, int] = {}
+            placement = {}
+            for sid, vm in vm_plan.items():
+                w = min(by_vm[vm], key=lambda w: (w.current_load + taken.get(w.node_id, 0), w.node_id))
+                taken[w.node_id] = taken.get(w.node_id, 0) + 1
+                placement[sid] = w.node_id
+
+        ps = PipelineState(pipeline_id=pipeline_id, pipeline_type=req.pipeline_type, dag=dag,
+                           placement=placement, origin=request.origin)
+        async with self._pipelines_lock:
+            self._active_pipelines[pipeline_id] = ps
+        meta = {"pipeline_type": req.pipeline_type, "origin": request.origin}
+        for event in ("created", "placement_complete"):
+            await self._metrics.record(TimestampRecord(
+                pipeline_id=pipeline_id, stage_id="__pipeline__", event=event,
+                timestamp=time.time(), node_id=self.config.broker_id, metadata=meta))
+        self._metrics.record_routing_accuracy(pipeline_id, 1.0)
+        await self._dispatch_ready_stages(ps)
+        return PublishResponse(pipeline_id=pipeline_id, placement=placement, status="dispatched")
 
     def _update_worker_load(self, node_id: str, delta: float) -> None:
         """Adjust the current_load of a worker and resync the topology node.
@@ -1088,7 +1143,7 @@ class NeuralBroker:
                         f"Worker '{dead_node_id}' died; re-placement failed "
                         f"for stages {dead_stages}."
                     )
-                    self._active_pipelines.pop(ps.pipeline_id, None)
+                    self._drop_pipeline(ps.pipeline_id)
                 await self._metrics.complete_pipeline(
                     ps.pipeline_id, success=False, error=ps.error
                 )
@@ -1213,7 +1268,7 @@ class NeuralBroker:
             async with self._pipelines_lock:
                 pipeline_state.failed = True
                 pipeline_state.error = f"Worker '{node_id}' not registered."
-                self._active_pipelines.pop(pipeline_state.pipeline_id, None)
+                self._drop_pipeline(pipeline_state.pipeline_id)
             return
 
         stage = pipeline_state.dag.get_stage(stage_id)
@@ -1239,6 +1294,8 @@ class NeuralBroker:
             "metadata": {
                 "broker_id": self.config.broker_id,
                 "pipeline_type": pipeline_state.pipeline_type,
+                # The worker's endpoint backend picks device/light/endpoint by tier.
+                "tier": (stage.metadata or {}).get("domain", ""),
             },
         }
         # Sharded-oracle peer dispatch: tell the worker to deliver its
@@ -1303,7 +1360,7 @@ class NeuralBroker:
             # extracted from the new solution.
             re_placed = False
             async with self._workers_lock:
-                if self._topology.nodes:
+                if self._topology.nodes and self.central is None:
                     try:
                         new_placement = find_placement(
                             dag=pipeline_state.dag,
@@ -1357,7 +1414,7 @@ class NeuralBroker:
                     f"Dispatch of stage '{stage_id}' to '{node_id}' failed "
                     f"and re-placement was unsuccessful: {exc}"
                 )
-                self._active_pipelines.pop(pipeline_state.pipeline_id, None)
+                self._drop_pipeline(pipeline_state.pipeline_id)
 
     async def _dispatch_ready_stages(
         self,
@@ -1396,7 +1453,7 @@ class NeuralBroker:
             async with self._pipelines_lock:
                 pipeline_state.failed = True
                 pipeline_state.error = error_msg
-                self._active_pipelines.pop(pipeline_state.pipeline_id, None)
+                self._drop_pipeline(pipeline_state.pipeline_id)
             await self._metrics.complete_pipeline(
                 pipeline_state.pipeline_id, success=False, error=error_msg,
             )
@@ -1444,6 +1501,8 @@ class NeuralBroker:
 
         @app.on_event("startup")
         async def _startup() -> None:
+            if self.config.placement_mode in b1_v2.MODES and self.central is None:
+                self.central = b1_v2.placer_from_env(self.config.placement_mode)
             # Connection pool sized for large worker pools (e.g., 48 workers
             # in oracle mode).  Default limits (20 keepalive) cause connection
             # pool exhaustion when concurrent stage dispatches and health
@@ -1516,6 +1575,9 @@ class NeuralBroker:
                 dag = _build_dag(req.pipeline_type, req.config)
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+            if self.config.placement_mode in b1_v2.MODES:
+                return await self._publish_central(req, dag)
 
             # Resolve __local__ sovereignty domain to this broker's domain_id
             for stage in dag.stages.values():
@@ -1810,6 +1872,8 @@ class NeuralBroker:
                     )
                     return {"status": "unknown_pipeline", "pipeline_id": req.pipeline_id}
 
+                if self.central is not None:
+                    self.central.done(req.pipeline_id, req.stage_id)
                 if req.success:
                     ps.completed_stages.add(req.stage_id)
                 else:
@@ -1855,7 +1919,7 @@ class NeuralBroker:
                     req.pipeline_id, success=False, error=ps.error
                 )
                 async with self._pipelines_lock:
-                    self._active_pipelines.pop(req.pipeline_id, None)
+                    self._drop_pipeline(req.pipeline_id)
                 return {"status": "pipeline_failed", "pipeline_id": req.pipeline_id}
 
             if ps.completed_stages == ps.all_stages:
@@ -1872,7 +1936,7 @@ class NeuralBroker:
                 )
                 await self._metrics.complete_pipeline(req.pipeline_id, success=True)
                 async with self._pipelines_lock:
-                    self._active_pipelines.pop(req.pipeline_id, None)
+                    self._drop_pipeline(req.pipeline_id)
                 logger.info(
                     "Pipeline '%s' completed successfully.", req.pipeline_id
                 )
@@ -2173,7 +2237,7 @@ def _parse_args() -> argparse.Namespace:
         default=os.environ.get("PLACEMENT_MODE", "neural"),
         choices=[
             "neural", "market", "locality", "latency", "spillover",
-            "sharded_oracle", "capacity_aware",
+            "sharded_oracle", "capacity_aware", *b1_v2.MODES,
         ],
         help="Placement strategy: neural (S3), market (price-based), "
         "locality (local-only), latency (greedy), spillover (local+overflow), "

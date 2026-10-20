@@ -182,3 +182,47 @@ class TestModeIsDeployable:
             "capacity_aware must not branch in placement dispatch; its whole "
             "effect belongs in topology construction"
         )
+
+
+# ---------------------------------------------------------------------------
+# B1-v2 (07b V11; 11b row 16): measured service times, tier VMs
+# ---------------------------------------------------------------------------
+
+
+def _fill(p, template="cqi_chain", n=2000):
+    """Admit until refusal; per VM, the number of committed cloud stages."""
+    from tests.b1_fixture import request
+    from src.market.routes import TEMPLATES, tier_segments
+    dag = TEMPLATES[template]()
+    cloud = tier_segments(dag)["cloud"]
+    count = {}
+    for i in range(n):
+        plan, why = p.place(f"p{i}", dag, request(origin=("E1", "E2")[i % 2]))
+        if plan:
+            for s in cloud:
+                count[plan[s]] = count.get(plan[s], 0) + 1
+    return count
+
+
+def test_measured_speed_overrides_declared():
+    """Equal declarations, vm4 measured twice as slow: its effective capacity (stages it takes) halves."""
+    from tests.b1_fixture import placer
+    count = _fill(placer(scale={"vm4": 2.0}, p_star={"vm1": 50, "vm2": 50, "vm3": 2, "vm4": 2}))
+    assert count["vm3"] == pytest.approx(2 * count["vm4"], rel=0.1)
+
+
+@pytest.mark.parametrize("mode", ["b1_v2", "rr_global"])
+def test_b1_v2_respects_tiers(mode):
+    """DU stages on the origin's device, edge stages on edge VMs, cloud stages on the cloud's VMs."""
+    from tests.b1_fixture import placer, request
+    from src.market.routes import TEMPLATES, tier_segments
+    p = placer(mode)
+    for template in TEMPLATES:
+        dag = TEMPLATES[template]()
+        seg = tier_segments(dag)
+        for i, origin in enumerate(("E1", "E2") * 4):
+            plan, why = p.place(f"{template}-{i}", dag, request(template, origin))
+            assert why is None
+            assert {plan[s] for s in seg["local"]} == {"vm1" if origin == "E1" else "vm2"}
+            assert {plan[s] for s in seg["edge"]} <= {"vm1", "vm2"}
+            assert {plan[s] for s in seg["cloud"]} <= {"vm3", "vm4"}
