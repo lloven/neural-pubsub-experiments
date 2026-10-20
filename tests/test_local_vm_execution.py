@@ -18,6 +18,13 @@ import pytest
 from scripts.multi_vm_runner import VMS, REMOTE_PROJECT_DIR, is_local_vm
 
 
+@pytest.fixture(autouse=True)
+def _capacity_files(tmp_path, monkeypatch):
+    """deploy/capacity/<vm>.json for every VM: start_cluster reads N_w there."""
+    from tests.capacity_fixture import write_capacity_files
+    write_capacity_files(tmp_path, monkeypatch)
+
+
 # ---------------------------------------------------------------------------
 # Task 1.1: Local VM detection
 # ---------------------------------------------------------------------------

@@ -11,6 +11,15 @@ from unittest.mock import patch
 
 import pytest
 
+from tests.capacity_fixture import N_W
+
+
+@pytest.fixture(autouse=True)
+def _capacity_files(tmp_path, monkeypatch):
+    """deploy/capacity/<vm>.json for every VM: start_cluster reads N_w there."""
+    from tests.capacity_fixture import write_capacity_files
+    write_capacity_files(tmp_path, monkeypatch)
+
 
 # ---------------------------------------------------------------------------
 # Config-level: oracle_mode flag in MARKET_CONFIGS
@@ -65,8 +74,9 @@ class TestOracleStartCluster:
         cmd = vm1_calls[0][0][1]
         assert "up -d" in cmd
         assert "PLACEMENT_MODE=neural" in cmd
-        # VM1 starts all services (no worker-0 worker-1 ... suffix)
-        assert "worker-0 worker-1" not in cmd
+        # VM1 starts its broker and its N_w workers, each named
+        n = N_W["vm1"]
+        assert cmd.endswith("up -d broker " + " ".join(f"worker-{i}" for i in range(n)))
 
     @patch("scripts.multi_vm_runner._exec")
     def test_oracle_mode_vm234_workers_only(self, mock_exec):
@@ -77,9 +87,9 @@ class TestOracleStartCluster:
                         if c[0][0] == VMS[i]]
             assert len(vm_calls) == 1, f"VM{i+1} should get exactly 1 exec call"
             cmd = vm_calls[0][0][1]
-            # Should list individual worker services (not bare "up -d")
-            assert "worker-0" in cmd, f"VM{i+1} should start worker-0"
-            assert "worker-11" in cmd, f"VM{i+1} should start worker-11"
+            # Its N_w workers and nothing else (no broker)
+            n = N_W[VMS[i].name]
+            assert cmd.endswith("up -d " + " ".join(f"worker-{j}" for j in range(n))), cmd
 
     @patch("scripts.multi_vm_runner._exec")
     def test_oracle_mode_workers_point_at_vm1(self, mock_exec):
@@ -110,8 +120,9 @@ class TestOracleStartCluster:
             vm_calls = [c for c in mock_exec.call_args_list
                         if c[0][0] == VMS[i]]
             cmd = vm_calls[0][0][1]
-            # Non-oracle: all VMs start full compose (no worker-0 ... suffix)
-            assert "worker-0 worker-1" not in cmd
+            # Non-oracle: a broker on every VM but the cloud's second (vm4)
+            services = cmd.split(" up -d ", 1)[1].split()
+            assert ("broker" in services) == (VMS[i].name != "vm4"), cmd
 
 
 # ---------------------------------------------------------------------------
@@ -193,12 +204,13 @@ class TestComposeWorkerBrokerUrl:
             "docker-compose.vm.yaml should reference WORKER_BROKER_URL"
         )
 
-    def test_all_12_workers_use_worker_broker_url(self):
+    def test_every_worker_uses_worker_broker_url(self):
         from pathlib import Path
+        from scripts.multi_vm_runner import N_W_MAX
         compose_path = Path("deploy/docker-compose.vm.yaml")
         content = compose_path.read_text()
         count = content.count("WORKER_BROKER_URL")
-        assert count >= 12, (
-            f"Expected >=12 WORKER_BROKER_URL references (one per worker), "
+        assert count >= N_W_MAX, (
+            f"Expected >={N_W_MAX} WORKER_BROKER_URL references (one per worker), "
             f"got {count}"
         )

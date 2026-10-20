@@ -77,3 +77,98 @@ def test_shared_flags_in_entrypoint(compose_config):
         assert flag in entrypoint_str, (
             f"Shared flag '{flag}' must be in entrypoint (used by both brokers)"
         )
+
+
+# ---------------------------------------------------------------------------
+# Ports (15 section 1, F-14): the inter-VM firewall passes 8080-8092 only.
+# Broker 8080, workers 8081..8080 + N_w (N_w <= 11), tc agent 8092, the
+# inference server on loopback.
+# ---------------------------------------------------------------------------
+
+import re
+from unittest.mock import patch
+
+REPO = VM_COMPOSE.parent.parent
+CAMPAIGN_COMPOSES = [VM_COMPOSE, REPO / "deploy" / "docker-compose.vm-ablation.yaml"]
+BAND = range(8080, 8093)
+AGENT_PORT = 8092
+
+
+def _spec(path):
+    return yaml.safe_load(path.read_text())
+
+
+def _port_of(svc: dict) -> int | None:
+    """The port a service listens on, from its entrypoint (host networking)."""
+    text = " ".join(str(e) for e in svc.get("entrypoint", []))
+    m = re.search(r"--port[= ](?:\$\{\w+:-)?(\d+)", text)
+    return int(m.group(1)) if m else None
+
+
+@pytest.mark.parametrize("path", CAMPAIGN_COMPOSES, ids=lambda p: p.name)
+def test_port_plan_inside_open_band(path):
+    services = _spec(path)["services"]
+    workers = sorted((s for s in services if s.startswith("worker-")),
+                     key=lambda s: int(s.split("-")[1]))
+    assert _port_of(services["broker"]) == 8080
+    assert [_port_of(services[w]) for w in workers] == \
+        list(range(8081, 8081 + len(workers)))
+    assert len(workers) == 11, "the band holds 11 workers; 8092 is the agent's"
+
+
+@pytest.mark.parametrize("label,kwargs", [
+    ("DEP", {"placement_mode": "market"}),
+    ("B1-v2", {"placement_mode": "neural", "oracle_mode": True}),
+    ("rr-global", {"placement_mode": "neural", "oracle_mode": True,
+                   "broker_module": "src.broker.static_broker"}),
+])
+@pytest.mark.parametrize("path", CAMPAIGN_COMPOSES, ids=lambda p: p.name)
+def test_port_plan_inside_open_band_for_started_services(path, label, kwargs,
+                                                         tmp_path, monkeypatch):
+    """Every service a dry-run start_cluster names listens inside the band."""
+    from scripts.multi_vm_runner import start_cluster
+    from tests.capacity_fixture import write_capacity_files
+
+    write_capacity_files(tmp_path, monkeypatch)
+    services = _spec(path)["services"]
+    rel = str(path.relative_to(REPO))
+    with patch("scripts.multi_vm_runner._exec") as ex:
+        start_cluster(compose_file=rel, dry_run=True,
+                      extra_env={"WORKER_COMPUTE_BACKEND": "endpoint"}, **kwargs)
+    assert ex.call_count == 4
+    for call in ex.call_args_list:
+        for svc in call[0][1].split(" up -d ", 1)[1].split():
+            assert svc in services, f"{label}: {svc} not declared in {rel}"
+            if svc == "inference":
+                continue                       # loopback, see the test below
+            port = _port_of(services[svc])
+            assert port in BAND and port != AGENT_PORT, (label, svc, port)
+
+
+def test_only_agent_on_8092():
+    """No service but the tc agent binds 8092, in any compose file of the repo."""
+    composes = list(REPO.glob("docker-compose*.yaml")) + \
+        list((REPO / "deploy").glob("docker-compose*.yaml"))
+    assert len(composes) > 2
+    for path in composes:
+        # text, not YAML: some files use compose-only tags; comments dropped
+        text = re.sub(r"#.*", "", path.read_text())
+        for m in re.finditer(r"8092", text):
+            owners = re.findall(r"^  ([\w-]+):", text[:m.start()], re.M)
+            owner = owners[-1] if owners else "?"
+            assert owner.startswith("tc-agent"), f"{path.name}: {owner} binds 8092"
+
+
+@pytest.mark.parametrize("path", CAMPAIGN_COMPOSES, ids=lambda p: p.name)
+def test_inference_server_binds_loopback_only(path):
+    svc = _spec(path)["services"]["inference"]
+    entry = [str(e) for e in svc["entrypoint"]]
+    assert svc["network_mode"] == "host"
+    assert entry[:3] == ["python3", "-m", "src.inference.server"]
+    assert "--host=127.0.0.1" in entry and "--port=18080" in entry
+    assert not any("0.0.0.0" in e for e in entry)
+    assert "ports" not in svc, "host networking: a ports: mapping would be a lie"
+    assert "INFERENCE_CPUSET" in str(svc["cpuset"])
+    env = " ".join(svc["environment"])
+    for var in ("INFERENCE_P", "INFERENCE_MODELS", "EPOCH_S", "EPOCH_T0"):
+        assert f"{var}=${{{var}" in env, var

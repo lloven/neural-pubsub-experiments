@@ -21,6 +21,13 @@ from __future__ import annotations
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _capacity_files(tmp_path, monkeypatch):
+    """deploy/capacity/<vm>.json for every VM: start_cluster reads N_w there."""
+    from tests.capacity_fixture import write_capacity_files
+    write_capacity_files(tmp_path, monkeypatch)
+
+
 class TestAblationWorkerModule:
     """The ablation worker module is a thin re-export of the main worker."""
 
@@ -168,16 +175,13 @@ class TestRunAblationPhase:
         from scripts.run_ablation import SCENARIOS
         for name, scen in SCENARIOS.items():
             if name.startswith("failure"):
-                assert (scen.get("failure_target") is not None
-                        or scen.get("failure_targets") is not None), (
-                    f"{name} must have failure_target or failure_targets"
-                )
+                assert scen.get("failure_vms"), f"{name} must name the VMs it kills"
 
     def test_failure_scenarios_3x2_factorial(self):
         """6 failure scenarios: 3 loads × 2 kill ratios.
 
         load: 5, 8, 10 pps (calibrated against 2026-04-18 saturation sweep)
-        kill: 12 workers (VM2 only, 25% capacity) or 24 workers (VM1+VM2, 50%)
+        kill: every worker on VM2 ("-12") or on VM1 and VM2 ("-24"), N_w each
         """
         from scripts.run_ablation import SCENARIOS
         expected = {
@@ -193,22 +197,23 @@ class TestRunAblationPhase:
         from scripts.run_ablation import SCENARIOS
         s = SCENARIOS["failure-5-12"]
         assert s["arrival_rate"] == 5.0
-        # 12-worker kill is single-VM (failure_target list of containers)
-        assert isinstance(s["failure_target"], list)
-        assert len(s["failure_target"]) == 12
+        # "-12" kills every worker on VM2: N_w of them, from its capacity file
+        from scripts.run_ablation import kill_targets
+        from tests.capacity_fixture import N_W
+        assert s["failure_vms"] == [1]
+        [(vm_idx, names)] = kill_targets(s)
+        assert vm_idx == 1 and len(names) == N_W["vm2"]
 
     def test_failure_10_24_config(self):
         from scripts.run_ablation import SCENARIOS
         s = SCENARIOS["failure-10-24"]
         assert s["arrival_rate"] == 10.0
-        # 24-worker kill spans two VMs — represented as list of (vm_idx, containers)
-        assert "failure_targets" in s, (
-            "24-kill must use multi-VM failure_targets list"
-        )
-        targets = s["failure_targets"]
-        assert isinstance(targets, list)
-        total = sum(len(t["containers"]) for t in targets)
-        assert total == 24
+        # "-24" kills every worker on VM1 and VM2
+        from scripts.run_ablation import kill_targets
+        from tests.capacity_fixture import N_W
+        assert s["failure_vms"] == [0, 1]
+        total = sum(len(names) for _, names in kill_targets(s))
+        assert total == N_W["vm1"] + N_W["vm2"]
 
     def test_saturation_sweep_spans_calibrated_knee(self):
         """Three saturation rates spanning the calibrated knee at 10-15 pps.

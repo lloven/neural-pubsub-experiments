@@ -60,7 +60,7 @@ def test_curve_file_schema(tmp_path):
             return await cal.calibrate(
                 c, vm="vm1", candidates={"tiny": 100, "other": 200},
                 reference_n_tokens=64, lengths=[32, 64, 128],
-                concurrency=[1, 2, 4], calls=3)
+                concurrency=[1, 2, 4], calls=3, cpuset="0")
 
     doc = asyncio.run(main())
     cal.validate_curve(doc)
