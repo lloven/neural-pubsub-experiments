@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Awaitable, Callable, Optional
 
 from src.broker.domain_broker import enc_request
+from src.market.routes import TEMPLATES
 from src.workload import schedules as ws
 
 log = logging.getLogger(__name__)
@@ -120,6 +121,8 @@ def offered_from_deploy(args) -> list:
                                  light_s_per_demand=args.light_ms_per_demand / 1000,
                                  device_s_per_demand=DEFAULT_LIGHT_S_PER_DEMAND).stage_s
     w = ws.workload(args.workload, args.lam_star, rho=args.rho, f=args.dynamic_f, warmup_s=args.warmup)
+    if args.template is not None:  # one template (V-5 is non-vacuous only on single-template epochs)
+        w["mix"] = ws.Piecewise(((0, {args.template: 1.0}),))
     return ws.offered_sequence(duration_s=args.warmup + args.duration, topology=topo, service_s=service,
                                rtt_min_s=rtt, kappa=args.kappa, substreams=ws.Substreams(args.seed),
                                deadline_slack_s=ws.deadline_slack_s(args.deadline, args.epoch_s), **w)
@@ -137,6 +140,8 @@ def _parse_args(argv=None):
     p.add_argument("--kappa", type=float, required=True, help="value scale (G-4)")
     p.add_argument("--deadline", default="tight", choices=list(ws.DEADLINE_SLACK_EPOCHS),
                    help="tight = 2 x critical path (M-3); relaxed adds 2 epochs (E-A)")
+    p.add_argument("--template", default=None, choices=list(TEMPLATES),
+                   help="offer this template only (default: the workload's mix)")
     p.add_argument("--warmup", type=float, default=0.0)
     p.add_argument("--duration", type=float, required=True, help="measurement seconds after the warm-up")
     p.add_argument("--t0", type=float, required=True, help="absolute start of the offered clock (both edges)")

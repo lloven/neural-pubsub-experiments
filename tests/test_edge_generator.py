@@ -8,6 +8,7 @@ import asyncio
 import dataclasses
 import heapq
 import itertools
+from pathlib import Path
 
 import pytest
 
@@ -151,3 +152,22 @@ def test_admitted_parents_get_their_event_and_rejected_ones_do_not():
         assert t == pytest.approx(r.t + 0.7 + r.event.delay_frac * r.deadline_ms / 1000)  # anchored on t_admit
     assert [x["req_id"] for x in out if x["kind"] == "request"] == [r.req_id for r in seq]  # one log row each
     assert sum(x["kind"] == "event" for x in out) == len(admit)
+
+
+def test_single_template_mix_offers_that_template_only(tmp_path):
+    """V15's cqi-only run (V-5 is non-vacuous only on single-template epochs, 15 section 3.4): ``--template``
+    replaces the mix with one template; the default keeps the three-way mix."""
+    from src.workload import edge_generator as eg
+
+    root = Path(__file__).resolve().parents[1]
+    d = tmp_path / "deploy"
+    d.mkdir()
+    for name, src in (("topology.yaml", "deploy/topology.yaml"), ("wan.yaml", "deploy/wan.yaml"),
+                      ("models.yaml", "deploy/local/models.yaml"), ("capacity", "deploy/local/capacity")):
+        (d / name).symlink_to(root / src)
+    base = ["--origin", "E1", "--seed", "3", "--lam-star", "20", "--kappa", "1", "--duration", "10", "--t0", "0",
+            "--epoch-t0", "0", "--out-dir", str(tmp_path), "--deploy-dir", str(d)]
+    one = eg.offered_from_deploy(eg._parse_args(base + ["--template", "cqi_chain"]))
+    mixed = eg.offered_from_deploy(eg._parse_args(base))
+    assert one and {r.template for r in one} == {"cqi_chain"}
+    assert len({r.template for r in mixed}) == 3
