@@ -2,8 +2,17 @@
 
 import asyncio
 
+import pytest
+
 from src.market.ablation import Flags
 from tests.federation_http import Fed, TPD
+
+
+@pytest.fixture(autouse=True)
+def _current_loop_after():
+    """asyncio.run leaves the main thread without a current loop; later tests that call get_event_loop need one."""
+    yield
+    asyncio.set_event_loop(asyncio.new_event_loop())
 
 
 def test_config_endpoint_dumps_resolved_flags():

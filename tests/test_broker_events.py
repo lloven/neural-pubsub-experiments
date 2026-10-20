@@ -24,6 +24,13 @@ async def _event(fed, origin, req_id, ev):
     return r.json()
 
 
+@pytest.fixture(autouse=True)
+def _current_loop_after():
+    """asyncio.run leaves the main thread without a current loop; later tests that call get_event_loop need one."""
+    yield
+    asyncio.set_event_loop(asyncio.new_event_loop())
+
+
 def test_revocation_skips_the_stage_at_its_host(tmp_path):
     async def go():
         fed = Fed(tmp_path, device_s=0.05)  # the DU segment takes ~0.1 s: the event lands before the edge segment

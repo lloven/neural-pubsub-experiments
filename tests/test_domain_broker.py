@@ -19,6 +19,13 @@ from tests.test_export import _table
 from tests.test_route_admission import TOPO
 
 
+@pytest.fixture(autouse=True)
+def _current_loop_after():
+    """asyncio.run leaves the main thread without a current loop; later tests that call get_event_loop need one."""
+    yield
+    asyncio.set_event_loop(asyncio.new_event_loop())
+
+
 def _cfg(domain):
     return DomainConfig(domain=domain, topology=TOPO, capacity_s=CAP, table=_table(), tokens_per_demand=TPD)
 
