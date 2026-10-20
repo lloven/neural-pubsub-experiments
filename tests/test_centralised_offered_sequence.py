@@ -178,3 +178,23 @@ def test_events_reach_centralised_broker(tmp_path):
     b._drop_pipeline(ps2.pipeline_id)
     b._drop_pipeline(ps.pipeline_id)
     assert all(b.central.outstanding(v) == 0 for v in P_STAR)
+
+
+@pytest.mark.parametrize("mode", ["b1_v2", "rr_global", "b1_continuous"])
+def test_decision_logged_on_the_epoch_whose_snapshot_it_drew_on(tmp_path, mode):
+    """Placement and its record are one step (F-1): an epoch tick that fires while the admission awaits its dispatch
+    leaves the arrival and decision on the epoch whose residual snapshot the placement drew on."""
+    b, c = _central(tmp_path, mode)
+    log = b.central_log
+    sent = b._dispatch_ready_stages
+
+    async def dispatch_late(ps):     # the tick loop runs while the source stages are being dispatched
+        log.tick(log.k + 1)
+        await sent(ps)
+    b._dispatch_ready_stages = dispatch_late
+    assert _submit(c, _offered(1))["decision"]["route_id"]
+    log.flush()
+    recs = sorted(read_run(tmp_path), key=lambda r: r.epoch)
+    placed = [r for r in recs if r.decisions]
+    assert len({r.epoch for r in recs}) == 2 and len(placed) == 1
+    assert placed[0].epoch == recs[0].epoch and placed[0].arrivals[0].req_id == "r000001"

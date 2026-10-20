@@ -96,7 +96,7 @@ class Decision:
     stage_vms: dict[str, str] = field(default_factory=dict)  # stage_id -> VM committed to O_v
     price_age_ms: Optional[float] = None  # decision time minus the tick of the oldest snapshot price it used
     peer_export_age_ms: dict[str, float] = field(default_factory=dict)  # V4: per peer, decision time minus its latest Export's tick
-    t_admit: Optional[float] = None  # centralised arms (B1-v2, rr-global): host clock at launch; None if rejected
+    t_admit: Optional[float] = None  # centralised arms (B1-v2, rr-global): host clock at the commit to O_v; None if rejected
 
 
 @dataclass(frozen=True)

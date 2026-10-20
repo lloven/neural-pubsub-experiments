@@ -282,3 +282,21 @@ def test_b1_continuous_reuses_within_epoch(tmp_path):
     dag = TEMPLATES["ran_entangled"]()
     assert placer("b1_continuous").place("x", dag, request("ran_entangled", "E2"))[0] == \
         placer("b1_v2").place("x", dag, request("ran_entangled", "E2"))[0]
+
+
+def test_v1_publish_path_ticks_the_snapshot_too():
+    """/publish (no epoch log directory) also places on the current epoch's snapshot: freed work returns at the next
+    epoch, not never."""
+    from src.broker.b1_v2 import CentralEpochLog
+    from src.market.ablation import Flags
+    from src.measurement.epoch_clock import EpochClock
+    b, c = _broker(placer())
+    b.central_log = CentralEpochLog(b.central, None, "r", EpochClock(0.0, 3600.0), Flags().record())
+    pids = []
+    while (r := c.post("/publish", json={"pipeline_type": "cqi_chain", "config": {}})).status_code == 200:
+        pids.append(r.json()["pipeline_id"])
+    assert "capacity" in r.text and pids
+    b._drop_pipeline(pids[0])
+    assert c.post("/publish", json={"pipeline_type": "cqi_chain", "config": {}}).status_code == 409
+    b.central_log.clock = EpochClock(-3600.0, 3600.0)       # the next epoch
+    assert c.post("/publish", json={"pipeline_type": "cqi_chain", "config": {}}).status_code == 200
