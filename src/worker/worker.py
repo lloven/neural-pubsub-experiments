@@ -24,6 +24,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
+from src.broker.route_dispatch import stage_assignment
 from src.inference.server import ModelsConfig, load_models_yaml
 from src.worker import backends
 from src.worker.capacity import ServiceEwma
@@ -302,6 +303,11 @@ class StageAssignmentModel(BaseModel):
     input_data: bytes = b""
     metadata: dict = {}
     result_url: str = ""  # Sharded-oracle: dispatcher's URL for result callback
+    # v2 direct data plane (12-PLAN section 13 package 1): the committed route plan, the predecessors this message
+    # delivers (stage id -> done time) and the sender's send time
+    route_plan: Optional[dict] = None
+    t_done_in: dict[str, float] = {}
+    t_send: Optional[float] = None
 
 
 class StageResultModel(BaseModel):
@@ -355,6 +361,11 @@ class Worker:
         self._shutdown_event = asyncio.Event()
         self._http_client: Optional[httpx.AsyncClient] = None
         self._service = ServiceEwma()
+        # direct data plane: (pipeline, stage) -> inputs received, skip and start marks
+        # entries stay after the stage ran, so a late skip is refused; ponytail: never pruned (a few hundred bytes per
+        # stage per run), prune by age if a long run makes it matter
+        self._dp: dict[tuple[str, str], dict] = {}
+        self._dp_tasks: set = set()
         self._app = self._build_app()
 
     @property
@@ -400,8 +411,10 @@ class Worker:
     def _build_app(self) -> FastAPI:
         app = FastAPI(title=f"Worker {self.config.node_id}")
 
-        @app.post("/execute", response_model=StageResultModel)
-        async def execute(assignment: StageAssignmentModel) -> StageResultModel:
+        @app.post("/execute", response_model=None)
+        async def execute(assignment: StageAssignmentModel):
+            if assignment.route_plan is not None:  # direct data plane: accepted at once, run when ready
+                return self.accept_direct(assignment)
             sa = StageAssignment(
                 pipeline_id=assignment.pipeline_id,
                 stage_id=assignment.stage_id,
@@ -423,6 +436,10 @@ class Worker:
                 success=result.success,
                 error=result.error,
             )
+
+        @app.post("/v2/skip")
+        async def skip(body: dict) -> dict:
+            return {"skipped": self.skip_direct(body["pipeline_id"], body["stage_id"])}
 
         @app.get("/health", response_model=HealthModel)
         async def health() -> HealthModel:
@@ -573,6 +590,16 @@ class Worker:
             A StageResult with timing metadata. ``success`` is True unless an
             unexpected exception occurs during execution or result reporting.
         """
+        result = await self._run_stage(assignment)
+        # Sharded-oracle: if the dispatcher specified an explicit
+        # result_url (e.g. the coordinator dispatched this stage to us
+        # via cross-shard placement), POST the result there instead of
+        # to our registration broker.
+        await self._report_result(result, result_url=assignment.result_url)
+        return result
+
+    async def _run_stage(self, assignment: StageAssignment) -> StageResult:
+        """Execute one stage (no report)."""
         sleep_s = assignment.computational_demand * self.config.processing_speed
 
         # Track load (lock protects against concurrent coroutine interleaving)
@@ -646,16 +673,79 @@ class Worker:
             server_t0=server_t[0],
             server_t1=server_t[1],
         )
-
-        # Sharded-oracle: if the dispatcher specified an explicit
-        # result_url (e.g. the coordinator dispatched this stage to us
-        # via cross-shard placement), POST the result there instead of
-        # to our registration broker.
-        await self._report_result(result, result_url=assignment.result_url)
         return result
 
+    # ------------------------------------------------------------------
+    # Direct data plane (12-PLAN section 13 package 1)
+    # ------------------------------------------------------------------
+
+    def accept_direct(self, a: StageAssignmentModel) -> dict:
+        """One input of a stage arrives with the route plan; the stage runs once every market predecessor's
+        output is in (a join waits for all of them)."""
+        st = self._dp.setdefault((a.pipeline_id, a.stage_id), {"got": {}, "skipped": False, "started": False})
+        if st["started"]:  # a duplicate, or a re-placement already under way
+            return {"status": "accepted"}
+        st["got"].update(a.t_done_in)
+        st["t_send"] = a.t_send  # the input that completes the set is the stage's dispatch (G-e)
+        plan = a.route_plan
+        preds = {x for x, y in plan["edges"] if y == a.stage_id and x in plan["stages"]}
+        if not preds <= st["got"].keys():
+            return {"status": "accepted"}
+        st["started"] = True
+        t = asyncio.get_running_loop().create_task(self._run_direct(a, st))
+        self._dp_tasks.add(t)
+        t.add_done_callback(self._dp_tasks.discard)
+        return {"status": "accepted"}
+
+    def skip_direct(self, pipeline_id: str, stage_id: str) -> bool:
+        """A revocation (F-3): skip the stage unless it already started; a skipped stage hands its predecessors'
+        output to its successors when they arrive."""
+        st = self._dp.setdefault((pipeline_id, stage_id), {"got": {}, "skipped": False, "started": False})
+        if st["started"]:
+            return False
+        st["skipped"] = True
+        return True
+
+    async def _run_direct(self, a: StageAssignmentModel, st: dict) -> None:
+        plan, sid = a.route_plan, a.stage_id
+        preds = {x for x, y in plan["edges"] if y == sid}
+        t_ready = max([plan["t_admit"], *st["got"].values(),
+                       *(t for p, t in (plan.get("t_done") or {}).items() if p in preds)])
+        if st["skipped"]:
+            now = time.time()
+            result = StageResult(a.pipeline_id, sid, self.config.node_id, now, now, 0.0)
+        else:
+            result = await self._run_stage(StageAssignment(
+                pipeline_id=a.pipeline_id, stage_id=sid, stage_type=a.stage_type,
+                computational_demand=a.computational_demand, input_data=a.input_data, metadata=a.metadata,
+                result_url=a.result_url))
+        error = None
+        if result.success:  # forward first (the data plane), then report (the broker's ledger, off the path)
+            error = await self._forward(plan, sid, result.end_time)
+        await self._report_result(result, result_url=a.result_url, extra={
+            "route_plan": plan, "t_ready": t_ready, "t_send": st["t_send"], "skipped": st["skipped"],
+            "next_hop_error": error})
+
+    async def _forward(self, plan: dict, sid: str, t_done: float) -> Optional[str]:
+        """POST the stage's output to every successor's reserved worker; the first failure, or None."""
+        succ = [y for x, y in plan["edges"] if x == sid and y in plan["stages"]]
+
+        async def one(nxt: str) -> Optional[str]:
+            body = {**stage_assignment(plan, nxt, {sid: t_done}), "t_send": time.time()}
+            try:
+                r = await self._http_client.post(f"{plan['stages'][nxt]['url'].rstrip('/')}/execute", json=body,
+                                                 timeout=5.0)
+                r.raise_for_status()
+            except httpx.HTTPError as exc:
+                logger.warning("next hop %s of %s/%s unreachable: %s", nxt, plan["req_id"], sid, exc)
+                return f"next hop {nxt} at {plan['stages'][nxt]['node']} unreachable: {exc}"
+            return None
+
+        errors = [e for e in await asyncio.gather(*(one(n) for n in succ)) if e]
+        return errors[0] if errors else None
+
     async def _report_result(
-        self, result: StageResult, *, result_url: str = "",
+        self, result: StageResult, *, result_url: str = "", extra: Optional[dict] = None,
     ) -> None:
         """POST the stage result back to the broker.
 
@@ -687,6 +777,7 @@ class Worker:
             "server_ms": result.server_ms,
             "server_t0": result.server_t0,
             "server_t1": result.server_t1,
+            **(extra or {}),
         }
         if self._http_client is None:
             logger.warning(

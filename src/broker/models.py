@@ -80,6 +80,13 @@ class StageResultRequest(BaseModel):
     # its busy interval on the server's wall clock (G-e)
     server_t0: Optional[float] = None
     server_t1: Optional[float] = None
+    # v2 direct data plane (12-PLAN section 13 package 1): the route plan the stage ran under, its ready and dispatch
+    # times as the workers saw them, a revocation's pass-through, and a successor the worker could not reach
+    route_plan: Optional[dict] = None
+    t_ready: Optional[float] = None
+    t_send: Optional[float] = None
+    skipped: bool = False
+    next_hop_error: Optional[str] = None
 
 
 class HealthResponse(BaseModel):

@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from src.broker.domain_broker import DomainBroker, DomainConfig
 from src.market import routes
+from src.market.ablation import Flags
 from src.measurement.epoch_log import read_epochs
 from src.measurement.rtt import RttTable
 from tests.federation_http import CAP, DELTA, T0, TPD, URL, Fed, offered
@@ -58,7 +59,8 @@ def test_rtt_endpoint_is_read_only():
 
 def test_speaks_v1_worker_wire_protocol():
     async def go():
-        fed = Fed(workers=[("w1a", "d1", "E1")])
+        # the v1 wire protocol is the broker data plane's (direct: tests/test_data_plane.py)
+        fed = Fed(workers=[("w1a", "d1", "E1")], flags=Flags(data_plane="broker"))
         await fed.start()
         (reg,) = fed.router.calls("e1", "/register")
         assert set(reg) >= {"node_id", "domain_id", "slice_id", "capacity", "url"}  # v1 RegisterRequest
@@ -319,8 +321,8 @@ STAGE_COLUMNS = ["pipeline", "stage", "domain", "vm", "backend", "model_sha256",
 def test_stage_csv_rows_per_host(tmp_path):
     import csv
 
-    async def go():
-        fed = Fed(tmp_path)
+    async def go():  # broker data plane: epochs on the brokers' test clock (direct: tests/test_data_plane.py)
+        fed = Fed(tmp_path, flags=Flags(data_plane="broker"))
         await fed.start()
         await fed.tick(0)
         assert (await fed.submit(offered("r1")))["decision"]["route_id"] == "cqi_chain/E1/E1/cb"
@@ -754,7 +756,7 @@ def test_stage_rows_carry_the_dispatch_columns(tmp_path):
             return self.t
 
     step = Step(T0)
-    fed = Fed(tmp_path, now=step)
+    fed = Fed(tmp_path, now=step, flags=Flags(data_plane="broker"))  # direct: tests/test_data_plane.py
     fed.clock = step
     seg_start = {}
     start = fed.brokers["C"].start_segment
