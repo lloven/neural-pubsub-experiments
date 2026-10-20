@@ -6,13 +6,18 @@
 # No tc agent: WAN shaping and partitions are testbed-only (V13), so nothing
 # here needs NET_ADMIN, tc or sudo; the runner's wan_emulation stays off.
 #
-# Workers run the endpoint backend and need a service curve measured against
-# this server (rung 1):
+# Brokers are the v2 DomainBroker CLI (python -m src.broker.domain_broker --vm vmN),
+# addressed by service name (--address vm1=broker-e1 vm2=broker-e2 vm3=broker-c),
+# reading the laptop's capacity fixtures deploy/local/capacity/<vm>.json (never
+# shipped to the VMs) and the tiny model; epoch logs go to
+# results/local-v2/$RUN_ID. Workers run the endpoint backend against the same
+# fixtures. To re-measure the fixtures (rung 1):
 #   docker compose -f deploy/docker-compose.local-v2.yaml up -d --build inference
-#   python -m scripts.calibrate_inference --vm local --cpuset 0-1 \
-#       --models deploy/local/models.yaml --lengths 16,32,64 --reference-n-tokens 32 \
-#       --out deploy/capacity/local.json      # server published on 127.0.0.1:18080
-#   EPOCH_T0=$(date +%s) docker compose -f deploy/docker-compose.local-v2.yaml up -d
+#   python -m scripts.calibrate_inference --vm vm1 --cpuset local \
+#       --models deploy/local/models.yaml --lengths 64,256,2048,8192,32768,131072 \
+#       --reference-n-tokens 8192 --concurrency 1,2 --out /tmp/vm1.json
+#   (then copy per VM into deploy/local/capacity/, keeping "local_fixture")
+#   RUN_ID=smoke EPOCH_T0=$(date +%s) docker compose -f deploy/docker-compose.local-v2.yaml up -d
 # Arm switches (ALLOCATOR, FEDERATION, ...) pass through from the shell as on
 # the VMs; empty = the arm's default. Workers get no epoch clock (V14).
 
@@ -31,73 +36,94 @@ services:
     entrypoint:
       - python3
       - -m
-      - ${BROKER_MODULE:-src.broker.neural_broker}
-      - --domain=E1
+      - src.broker.domain_broker
+      - --vm=vm1
       - --port=8080
-      - --peers
-      - http://broker-e2:8080
-      - http://broker-c:8080
+      - --address
+      - vm1=broker-e1
+      - vm2=broker-e2
+      - vm3=broker-c
+      - --capacity-dir=deploy/local/capacity
+      - --models=deploy/local/models.yaml
+      - --run-dir=/results/local-v2/${RUN_ID:-local}
+      - --run-id=${RUN_ID:-local}
     environment:
       - PYTHONUNBUFFERED=1
-      - PLACEMENT_MODE=${PLACEMENT_MODE:-market}
-      - GOVERNANCE_ENABLED=${GOVERNANCE_ENABLED:-true}
       - EPOCH_S=${EPOCH_S:-2.0}
       - EPOCH_T0=${EPOCH_T0:-0.0}
+      - WORKER_INFERENCE_TOKENS_PER_DEMAND=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}
+      - WORKER_LIGHT_MS_PER_DEMAND=${WORKER_LIGHT_MS_PER_DEMAND:-100.0}
       - ALLOCATOR=${ALLOCATOR:-}
       - FEDERATION=${FEDERATION:-}
       - RESERVATION_LEDGER=${RESERVATION_LEDGER:-}
       - GOVERNANCE=${GOVERNANCE:-}
       - PRICES=${PRICES:-}
       - ARM=${ARM:-}
-      - CLEARER=false
+      - HBA_SEED=${HBA_SEED:-}
+      - CBBA_PARALLELISM=${CBBA_PARALLELISM:-}
+      - CBBA_MAX_ROUNDS=${CBBA_MAX_ROUNDS:-}
   broker-e2:
     <<: *platform
     entrypoint:
       - python3
       - -m
-      - ${BROKER_MODULE:-src.broker.neural_broker}
-      - --domain=E2
+      - src.broker.domain_broker
+      - --vm=vm2
       - --port=8080
-      - --peers
-      - http://broker-e1:8080
-      - http://broker-c:8080
+      - --address
+      - vm1=broker-e1
+      - vm2=broker-e2
+      - vm3=broker-c
+      - --capacity-dir=deploy/local/capacity
+      - --models=deploy/local/models.yaml
+      - --run-dir=/results/local-v2/${RUN_ID:-local}
+      - --run-id=${RUN_ID:-local}
     environment:
       - PYTHONUNBUFFERED=1
-      - PLACEMENT_MODE=${PLACEMENT_MODE:-market}
-      - GOVERNANCE_ENABLED=${GOVERNANCE_ENABLED:-true}
       - EPOCH_S=${EPOCH_S:-2.0}
       - EPOCH_T0=${EPOCH_T0:-0.0}
+      - WORKER_INFERENCE_TOKENS_PER_DEMAND=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}
+      - WORKER_LIGHT_MS_PER_DEMAND=${WORKER_LIGHT_MS_PER_DEMAND:-100.0}
       - ALLOCATOR=${ALLOCATOR:-}
       - FEDERATION=${FEDERATION:-}
       - RESERVATION_LEDGER=${RESERVATION_LEDGER:-}
       - GOVERNANCE=${GOVERNANCE:-}
       - PRICES=${PRICES:-}
       - ARM=${ARM:-}
-      - CLEARER=false
+      - HBA_SEED=${HBA_SEED:-}
+      - CBBA_PARALLELISM=${CBBA_PARALLELISM:-}
+      - CBBA_MAX_ROUNDS=${CBBA_MAX_ROUNDS:-}
   broker-c:
     <<: *platform
     entrypoint:
       - python3
       - -m
-      - ${BROKER_MODULE:-src.broker.neural_broker}
-      - --domain=C
+      - src.broker.domain_broker
+      - --vm=vm3
       - --port=8080
-      - --peers
-      - http://broker-e1:8080
-      - http://broker-e2:8080
+      - --address
+      - vm1=broker-e1
+      - vm2=broker-e2
+      - vm3=broker-c
+      - --capacity-dir=deploy/local/capacity
+      - --models=deploy/local/models.yaml
+      - --run-dir=/results/local-v2/${RUN_ID:-local}
+      - --run-id=${RUN_ID:-local}
     environment:
       - PYTHONUNBUFFERED=1
-      - PLACEMENT_MODE=${PLACEMENT_MODE:-market}
-      - GOVERNANCE_ENABLED=${GOVERNANCE_ENABLED:-true}
       - EPOCH_S=${EPOCH_S:-2.0}
       - EPOCH_T0=${EPOCH_T0:-0.0}
+      - WORKER_INFERENCE_TOKENS_PER_DEMAND=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}
+      - WORKER_LIGHT_MS_PER_DEMAND=${WORKER_LIGHT_MS_PER_DEMAND:-100.0}
       - ALLOCATOR=${ALLOCATOR:-}
       - FEDERATION=${FEDERATION:-}
       - RESERVATION_LEDGER=${RESERVATION_LEDGER:-}
       - GOVERNANCE=${GOVERNANCE:-}
       - PRICES=${PRICES:-}
       - ARM=${ARM:-}
-      - CLEARER=true
+      - HBA_SEED=${HBA_SEED:-}
+      - CBBA_PARALLELISM=${CBBA_PARALLELISM:-}
+      - CBBA_MAX_ROUNDS=${CBBA_MAX_ROUNDS:-}
   inference:
     image: nps-inference:latest
     build:
@@ -139,7 +165,7 @@ services:
       - WORKER_INFERENCE_API=decide
       - WORKER_INFERENCE_ENDPOINT=http://inference:18080
       - WORKER_INFERENCE_MODEL_MAP=deploy/local/models.yaml
-      - WORKER_INFERENCE_SERVICE_CURVE=${LOCAL_SERVICE_CURVE:-deploy/capacity/local.json}
+      - WORKER_INFERENCE_SERVICE_CURVE=deploy/local/capacity/vm1.json
       - WORKER_INFERENCE_TOKENS_PER_DEMAND=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}
       - WORKER_LIGHT_MS_PER_DEMAND=${WORKER_LIGHT_MS_PER_DEMAND:-100.0}
       - ALLOCATOR=${ALLOCATOR:-}
@@ -168,7 +194,7 @@ services:
       - WORKER_INFERENCE_API=decide
       - WORKER_INFERENCE_ENDPOINT=http://inference:18080
       - WORKER_INFERENCE_MODEL_MAP=deploy/local/models.yaml
-      - WORKER_INFERENCE_SERVICE_CURVE=${LOCAL_SERVICE_CURVE:-deploy/capacity/local.json}
+      - WORKER_INFERENCE_SERVICE_CURVE=deploy/local/capacity/vm1.json
       - WORKER_INFERENCE_TOKENS_PER_DEMAND=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}
       - WORKER_LIGHT_MS_PER_DEMAND=${WORKER_LIGHT_MS_PER_DEMAND:-100.0}
       - ALLOCATOR=${ALLOCATOR:-}
@@ -197,7 +223,7 @@ services:
       - WORKER_INFERENCE_API=decide
       - WORKER_INFERENCE_ENDPOINT=http://inference:18080
       - WORKER_INFERENCE_MODEL_MAP=deploy/local/models.yaml
-      - WORKER_INFERENCE_SERVICE_CURVE=${LOCAL_SERVICE_CURVE:-deploy/capacity/local.json}
+      - WORKER_INFERENCE_SERVICE_CURVE=deploy/local/capacity/vm2.json
       - WORKER_INFERENCE_TOKENS_PER_DEMAND=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}
       - WORKER_LIGHT_MS_PER_DEMAND=${WORKER_LIGHT_MS_PER_DEMAND:-100.0}
       - ALLOCATOR=${ALLOCATOR:-}
@@ -226,7 +252,7 @@ services:
       - WORKER_INFERENCE_API=decide
       - WORKER_INFERENCE_ENDPOINT=http://inference:18080
       - WORKER_INFERENCE_MODEL_MAP=deploy/local/models.yaml
-      - WORKER_INFERENCE_SERVICE_CURVE=${LOCAL_SERVICE_CURVE:-deploy/capacity/local.json}
+      - WORKER_INFERENCE_SERVICE_CURVE=deploy/local/capacity/vm2.json
       - WORKER_INFERENCE_TOKENS_PER_DEMAND=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}
       - WORKER_LIGHT_MS_PER_DEMAND=${WORKER_LIGHT_MS_PER_DEMAND:-100.0}
       - ALLOCATOR=${ALLOCATOR:-}
@@ -255,7 +281,7 @@ services:
       - WORKER_INFERENCE_API=decide
       - WORKER_INFERENCE_ENDPOINT=http://inference:18080
       - WORKER_INFERENCE_MODEL_MAP=deploy/local/models.yaml
-      - WORKER_INFERENCE_SERVICE_CURVE=${LOCAL_SERVICE_CURVE:-deploy/capacity/local.json}
+      - WORKER_INFERENCE_SERVICE_CURVE=deploy/local/capacity/vm3.json
       - WORKER_INFERENCE_TOKENS_PER_DEMAND=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}
       - WORKER_LIGHT_MS_PER_DEMAND=${WORKER_LIGHT_MS_PER_DEMAND:-100.0}
       - ALLOCATOR=${ALLOCATOR:-}
@@ -284,7 +310,7 @@ services:
       - WORKER_INFERENCE_API=decide
       - WORKER_INFERENCE_ENDPOINT=http://inference:18080
       - WORKER_INFERENCE_MODEL_MAP=deploy/local/models.yaml
-      - WORKER_INFERENCE_SERVICE_CURVE=${LOCAL_SERVICE_CURVE:-deploy/capacity/local.json}
+      - WORKER_INFERENCE_SERVICE_CURVE=deploy/local/capacity/vm3.json
       - WORKER_INFERENCE_TOKENS_PER_DEMAND=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}
       - WORKER_LIGHT_MS_PER_DEMAND=${WORKER_LIGHT_MS_PER_DEMAND:-100.0}
       - ALLOCATOR=${ALLOCATOR:-}
@@ -313,7 +339,7 @@ services:
       - WORKER_INFERENCE_API=decide
       - WORKER_INFERENCE_ENDPOINT=http://inference:18080
       - WORKER_INFERENCE_MODEL_MAP=deploy/local/models.yaml
-      - WORKER_INFERENCE_SERVICE_CURVE=${LOCAL_SERVICE_CURVE:-deploy/capacity/local.json}
+      - WORKER_INFERENCE_SERVICE_CURVE=deploy/local/capacity/vm4.json
       - WORKER_INFERENCE_TOKENS_PER_DEMAND=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}
       - WORKER_LIGHT_MS_PER_DEMAND=${WORKER_LIGHT_MS_PER_DEMAND:-100.0}
       - ALLOCATOR=${ALLOCATOR:-}
@@ -342,7 +368,7 @@ services:
       - WORKER_INFERENCE_API=decide
       - WORKER_INFERENCE_ENDPOINT=http://inference:18080
       - WORKER_INFERENCE_MODEL_MAP=deploy/local/models.yaml
-      - WORKER_INFERENCE_SERVICE_CURVE=${LOCAL_SERVICE_CURVE:-deploy/capacity/local.json}
+      - WORKER_INFERENCE_SERVICE_CURVE=deploy/local/capacity/vm4.json
       - WORKER_INFERENCE_TOKENS_PER_DEMAND=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}
       - WORKER_LIGHT_MS_PER_DEMAND=${WORKER_LIGHT_MS_PER_DEMAND:-100.0}
       - ALLOCATOR=${ALLOCATOR:-}

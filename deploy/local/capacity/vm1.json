@@ -1,0 +1,103 @@
+{
+  "concurrency": [
+    {
+      "concurrency": 1,
+      "cv": 0.11111090342863077,
+      "mean_ms": 1.536489534676851,
+      "median_ms": 1.4935830258764327,
+      "model": "tiny",
+      "n": 24,
+      "n_tokens": 8192,
+      "p95_ms": 1.8344857031479476
+    },
+    {
+      "concurrency": 2,
+      "cv": 0.19612353026188786,
+      "mean_ms": 3.9797621623923383,
+      "median_ms": 4.129583510803059,
+      "model": "tiny",
+      "n": 24,
+      "n_tokens": 8192,
+      "p95_ms": 5.016606219578534
+    }
+  ],
+  "cpuset": "local",
+  "curve": [
+    {
+      "concurrency": 1,
+      "cv": 0.2015713517538032,
+      "mean_ms": 0.07274824990114818,
+      "median_ms": 0.06760450196452439,
+      "model": "tiny",
+      "n": 24,
+      "n_tokens": 64,
+      "p95_ms": 0.09568746027071028
+    },
+    {
+      "concurrency": 1,
+      "cv": 0.5481198588580823,
+      "mean_ms": 0.15281421171190837,
+      "median_ms": 0.12714602053165436,
+      "model": "tiny",
+      "n": 24,
+      "n_tokens": 256,
+      "p95_ms": 0.2514062711270525
+    },
+    {
+      "concurrency": 1,
+      "cv": 0.42340864207634166,
+      "mean_ms": 0.5706509958448199,
+      "median_ms": 0.47643750440329313,
+      "model": "tiny",
+      "n": 24,
+      "n_tokens": 2048,
+      "p95_ms": 1.1131892882985992
+    },
+    {
+      "concurrency": 1,
+      "cv": 0.30816847553454413,
+      "mean_ms": 1.934447910268015,
+      "median_ms": 1.7124584992416203,
+      "model": "tiny",
+      "n": 24,
+      "n_tokens": 8192,
+      "p95_ms": 3.1278973736334583
+    },
+    {
+      "concurrency": 1,
+      "cv": 0.10016721816514226,
+      "mean_ms": 6.108362795202993,
+      "median_ms": 6.058041501091793,
+      "model": "tiny",
+      "n": 24,
+      "n_tokens": 32768,
+      "p95_ms": 6.989679508842527
+    },
+    {
+      "concurrency": 1,
+      "cv": 0.05105255782660835,
+      "mean_ms": 23.077133679180406,
+      "median_ms": 23.173312016297132,
+      "model": "tiny",
+      "n": 24,
+      "n_tokens": 131072,
+      "p95_ms": 25.1279893098399
+    }
+  ],
+  "departure": 0.2,
+  "local_fixture": "laptop only: measured once on the development laptop against deploy/local/models.yaml (the 34 kB tiny encoder) with scripts.calibrate_inference and copied per VM, for the local v2 compose and scripts/local_smoke_v2.sh; never shipped to the VMs (multi_vm_runner._RSYNC_EXCLUDES); the VMs' deploy/capacity/<vm>.json come from the 5GTN bench",
+  "models": {
+    "tiny": {
+      "file_bytes": 34330,
+      "sha256": "c9303add561e2c50609a996b6c16b9d823209f489433f74c5bd145b80d7f235d"
+    }
+  },
+  "n_w": 1,
+  "p_star": 1,
+  "ranking": [
+    "tiny"
+  ],
+  "reference_n_tokens": 8192,
+  "schema": "nps.service-curve/1",
+  "vm": "vm1"
+}

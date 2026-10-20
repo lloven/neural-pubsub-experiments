@@ -195,7 +195,8 @@ def test_local_v2_compose_matches_topology():
     for name, c in topo.clouds.items():
         owner.update({v: name for v in c.vms})
     s = yaml.safe_load((root / "deploy" / "docker-compose.local-v2.yaml").read_text())["services"]
-    brokers = {k: next(a.split("=", 1)[1] for a in v["entrypoint"] if a.startswith("--domain="))
+    from src.broker.domain_broker import domain_of_vm
+    brokers = {k: domain_of_vm(topo, next(a.split("=", 1)[1] for a in v["entrypoint"] if a.startswith("--vm=")))
                for k, v in s.items() if k.startswith("broker-")}
     assert sorted(brokers.values()) == sorted([*topo.edges, *topo.clouds])
     url_of = {d: f"http://{k}:8080" for k, d in brokers.items()}
