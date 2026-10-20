@@ -277,3 +277,24 @@ def test_http_routes():
     s, b = agent.handle("POST", "/heal", b"{}")
     assert s == 200 and fake.filters == []
     assert agent.handle("GET", "/nope")[0] == 404
+
+
+def test_requests_without_the_run_token_are_refused():
+    """V13 ruling 2: besides the peer allowlist, every call carries the run's token."""
+    fake, clock = FakeTc(), Clock()
+    agent = ta.TcAgent(fake, iface=IFACE, clock=clock, peers=[E2, C1, C2], token="t" * 32)
+    body = json.dumps({"peer_ips": [C1]}).encode()
+    for tok in (None, "", "x" * 32):
+        assert agent.handle("POST", "/isolate", body, token=tok)[0] == 401
+        assert agent.handle("POST", "/heartbeat", token=tok)[0] == 401
+        assert agent.handle("GET", "/status", token=tok)[0] == 401
+    assert fake.adds("filter") == []
+    assert agent.handle("POST", "/isolate", body, token="t" * 32)[0] == 200
+    assert agent.handle("GET", "/status", token="t" * 32)[0] == 200
+
+
+def test_agent_main_refuses_without_a_token_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("NPS_TC_PEERS", E2)
+    monkeypatch.setenv("NPS_TC_TOKEN_FILE", str(tmp_path / "missing"))
+    with pytest.raises(SystemExit, match="token"):
+        ta.main()

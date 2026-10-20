@@ -321,3 +321,56 @@ def test_guard_refuses_on_foreign_lock_or_meld_brain(reply, ok):
             with pytest.raises(RuntimeError):
                 m.assert_cluster_idle(vm, session="NPS-me")
     assert "5GTN-LOCK" in ex.call_args.args[1]
+
+
+# ---------------------------------------------------------------------------
+# V14: the E1, E2, C layout from deploy/topology.yaml (07b:207, F-5)
+# ---------------------------------------------------------------------------
+
+def _env_of(cmd: str) -> dict[str, str]:
+    head = cmd.split(" docker compose ", 1)[0]
+    return dict(p.split("=", 1) for p in head.split() if "=" in p and not p.startswith("&&"))
+
+
+@patch("scripts.multi_vm_runner._exec")
+def test_cloud_workers_on_second_vm_register_with_cloud_broker(mock_exec, n_w):
+    from scripts.multi_vm_runner import VMS
+    start_cluster(placement_mode="market", dry_run=True)
+    env = {vm: _env_of(cmd) for vm, cmd in _cmds(mock_exec).items()}
+    vm3 = next(v for v in VMS if v.name == "vm3")
+    assert env["vm4"]["WORKER_BROKER_URL"] == f"http://{vm3.ip}:8080"
+    assert {vm: e["TOPOLOGY_DOMAIN"] for vm, e in env.items()} == {
+        "vm1": "E1", "vm2": "E2", "vm3": "C", "vm4": "C"}
+
+
+@patch("scripts.multi_vm_runner._exec")
+def test_no_broker_started_on_cloud_worker_vm(mock_exec, n_w):
+    start_cluster(placement_mode="market", dry_run=True)
+    cmds = _cmds(mock_exec)
+    assert "broker" not in _up_services(cmds["vm4"])
+    clearer = {vm: _env_of(c).get("CLEARER") for vm, c in cmds.items()}
+    assert clearer == {"vm1": "false", "vm2": "false", "vm3": "true", "vm4": "false"}, (
+        "the clearer flag on C's broker only")
+
+
+@patch("scripts.multi_vm_runner._exec")
+def test_layout_read_from_topology_file(mock_exec, n_w, tmp_path, monkeypatch):
+    from scripts import multi_vm_runner as m
+    topo = tmp_path / "topology.yaml"
+    topo.write_text("edges:\n  E1: {vm: vm1, parent: C}\n  E2: {vm: vm2, parent: C}\n"
+                    "clouds:\n  C: {vms: [vm3, vm4], broker_vm: vm4}\n")
+    monkeypatch.setattr(m, "TOPOLOGY_FILE", topo)
+    start_cluster(placement_mode="market", dry_run=True)
+    cmds = _cmds(mock_exec)
+    assert "broker" in _up_services(cmds["vm4"]) and "broker" not in _up_services(cmds["vm3"])
+    vm4 = next(v for v in m.VMS if v.name == "vm4")
+    assert _env_of(cmds["vm3"])["WORKER_BROKER_URL"] == f"http://{vm4.ip}:8080"
+    assert _env_of(cmds["vm4"])["CLEARER"] == "true"
+
+
+@pytest.mark.parametrize("name", ["docker-compose.vm.yaml", "docker-compose.vm-ablation.yaml"])
+def test_vm_compose_broker_takes_the_topology_domain(name):
+    import yaml
+    from scripts.multi_vm_runner import DEPLOY_DIR
+    broker = yaml.safe_load((DEPLOY_DIR / name).read_text())["services"]["broker"]
+    assert "--domain=${TOPOLOGY_DOMAIN:-${BROKER_DOMAIN}}" in broker["entrypoint"]

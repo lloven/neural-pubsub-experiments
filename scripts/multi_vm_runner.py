@@ -65,6 +65,7 @@ except ImportError:
     pass
 
 DEPLOY_DIR = Path(__file__).parent.parent / "deploy"
+TOPOLOGY_FILE = DEPLOY_DIR / "topology.yaml"   # E1, E2, C: the layout (V2, V14)
 CAPACITY_DIR = DEPLOY_DIR / "capacity"  # <vm>.json, written by calibrate_inference
 
 #: The inter-VM firewall passes 8080-8092 only: broker 8080, workers 8081 to
@@ -178,12 +179,17 @@ TC_AGENT_PORT = 8092      # src.measurement.tc_agent.AGENT_PORT (stdlib, VM side
 TC_HEARTBEAT_TIMEOUT_S = 180
 TC_HEARTBEAT_EVERY_S = 30.0
 TC_SESSION = "nps-tc"     # tmux session running the agent on each VM
+TC_TOKEN_FILE = "~/.nps-tc-token"   # 0600, one token per run (V13 ruling 2)
+TC_TOKEN_HEADER = "X-NPS-Token"     # src.measurement.tc_agent.TOKEN_HEADER
+#: The current run's agent token; never logged, never on a command line.
+#: ponytail: module state, one run per process (the 5GTN lock allows one).
+_tc_token: str | None = None
 
 
 def _vm_domains() -> dict[str, str]:
     """VM name -> topology domain (E1, E2, C) from deploy/topology.yaml."""
     from src.market.routes import load_topology
-    topo = load_topology(DEPLOY_DIR / "topology.yaml")
+    topo = load_topology(TOPOLOGY_FILE)
     dom = {e.vm: name for name, e in topo.edges.items()}
     for name, c in topo.clouds.items():
         dom.update({v: name for v in c.vms})
@@ -230,7 +236,7 @@ def _agent_post(vm: VMConfig, path: str, body: dict | None = None,
     req = urllib.request.Request(
         f"http://{vm.ip}:{TC_AGENT_PORT}{path}", method="POST",
         data=json.dumps(body or {}).encode(),
-        headers={"Content-Type": "application/json"})
+        headers={"Content-Type": "application/json", TC_TOKEN_HEADER: _tc_token or ""})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read() or b"{}")
@@ -254,16 +260,37 @@ def _wait_for_agents(dry_run: bool = False, timeout_s: float = 15.0) -> None:
                 time.sleep(0.5)
 
 
+def _put_secret(vm: VMConfig, path: str, text: str) -> None:
+    """Write *text* to *path* (mode 0600) on *vm* through stdin, so it is on
+    no command line and in no log line."""
+    if is_local_vm(vm):
+        p = Path(os.path.expanduser(path))
+        p.touch(mode=0o600)
+        p.chmod(0o600)
+        p.write_text(text)
+        return
+    subprocess.run(["ssh", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10",
+                    vm.ssh_host, f"umask 077 && cat > {path}"],
+                   input=text, text=True, capture_output=True, timeout=30, check=True)
+
+
 def start_tc_agents(dry_run: bool = False) -> None:
     """(Re)start the agent on every VM in tmux, peers = the other VMs only.
-    The agent itself runs tc through ``sudo -n`` on its host."""
+    The agent itself runs tc through ``sudo -n`` on its host. A fresh token
+    per run goes to each VM's TC_TOKEN_FILE; every agent call carries it."""
+    import secrets
+    global _tc_token
+    _tc_token = secrets.token_hex(16)
     for vm in VMS:
         peers = ",".join(p.ip for p in VMS if p is not vm)
+        if not dry_run:
+            _put_secret(vm, TC_TOKEN_FILE, _tc_token)
         _exec(vm, (
             f"cd {REMOTE_PROJECT_DIR} && "
             f"(tmux kill-session -t {TC_SESSION} 2>/dev/null; true) && "
             f"tmux new-session -d -s {TC_SESSION} "
             f"'NPS_TC_PEERS={peers} NPS_TC_IFACE={WAN_INTERFACE} "
+            f"NPS_TC_TOKEN_FILE={TC_TOKEN_FILE} "
             f"NPS_TC_TIMEOUT={TC_HEARTBEAT_TIMEOUT_S} "
             f"python3 -m src.measurement.tc_agent >> tc-agent.log 2>&1'"),
             dry_run=dry_run, check=True)
@@ -273,6 +300,7 @@ def start_tc_agents(dry_run: bool = False) -> None:
 def stop_tc_agents(dry_run: bool = False) -> None:
     """Remove every tree (read back by the agent), then stop the agents.
     Every VM is attempted; the first failure is raised after the loop."""
+    global _tc_token
     err = None
     for vm in VMS:
         try:
@@ -282,8 +310,9 @@ def stop_tc_agents(dry_run: bool = False) -> None:
             err = err or e
             logger.error("tc heal on %s failed: %s (by hand: sudo tc qdisc del "
                          "dev %s root)", vm.name, e, WAN_INTERFACE)
-        _exec(vm, f"tmux kill-session -t {TC_SESSION} 2>/dev/null || true",
-              dry_run=dry_run)
+        _exec(vm, f"tmux kill-session -t {TC_SESSION} 2>/dev/null || true; "
+                  f"rm -f {TC_TOKEN_FILE}", dry_run=dry_run)
+    _tc_token = None
     if err:
         raise err
 
@@ -407,23 +436,34 @@ def inject_remote_kill(
     else:
         containers_str = container
     _ssh(vm.ssh_host, f"docker kill {containers_str}", dry_run=dry_run, check=True)
-    assert_not_restarted(vm, containers_str.split(), dry_run=dry_run)
+    return assert_not_restarted(vm, containers_str.split(), dry_run=dry_run)
 
 
-def assert_not_restarted(vm: VMConfig, names: list[str], dry_run: bool = False) -> None:
+def assert_not_restarted(vm: VMConfig, names: list[str], dry_run: bool = False) -> int:
     """C-S3: a killed container must stay dead. The deploy composes carry no
-    restart policy; this reads Docker's own count to prove it."""
+    restart policy; this reads Docker's own count to prove it. Every name must
+    be listed with RestartCount 0 and state exited or dead; returns how many
+    kills are so verified (BUG-003: a kill is counted only once it held)."""
     if dry_run:
-        return
+        return 0
     out = _ssh(vm.ssh_host,
                "docker inspect -f '{{.Name}} {{.RestartCount}} {{.State.Status}}' "
                + " ".join(names), check=True)
+    seen = {}
     for line in out.splitlines():
         parts = line.strip().lstrip("/").split()
-        if len(parts) == 3 and (parts[1] != "0" or parts[2] == "running"):
+        if len(parts) == 3:
+            seen[parts[0]] = parts
+    for name in names:
+        if name not in seen:
+            raise RuntimeError(f"{name} on {vm.name}: not listed by docker inspect after "
+                               f"the kill; the kill cannot be verified")
+        _, restarts, status = seen[name]
+        if restarts != "0" or status not in ("exited", "dead"):
             raise RuntimeError(
-                f"{parts[0]} on {vm.name} restarted after the kill "
-                f"(RestartCount {parts[1]}, {parts[2]}): the cell is invalid")
+                f"{name} on {vm.name} restarted after the kill "
+                f"(RestartCount {restarts}, {status}): the cell is invalid")
+    return len(names)
 
 
 LOCK_PATH = "~/5GTN-LOCK"
@@ -574,11 +614,12 @@ _RSYNC_EXCLUDES = [
     # deploy replaced the remote log with an April snapshot and silently
     # destroyed entries that had been verified present hours earlier.
     "OPERATIONS_LOG.md",
-    # The S-2 bench writes deploy/capacity/<vm>.json ON the VM; --delete from a
-    # tree without it would erase the result. fetch_capacity copies it back
-    # for commit (V1p ruling 3); the VM keeps its own file.
-    "deploy/capacity/",
 ]
+#: The S-2 bench writes deploy/capacity/<vm>.json ON the VM. Protected, not
+#: excluded (V13 ruling 1): --delete never removes the VM's files, and the
+#: committed laptop copies (the source of truth after fetch_capacity) are
+#: still delivered.
+_RSYNC_FILTERS = ["P deploy/capacity/***"]
 
 
 def _write_deploy_marker(dry_run: bool = False) -> str:
@@ -658,6 +699,8 @@ def deploy_code(dry_run: bool = False) -> None:
         exclude_flags = []
         for pattern in _RSYNC_EXCLUDES:
             exclude_flags.extend(["--exclude", pattern])
+        for rule in _RSYNC_FILTERS:
+            exclude_flags.extend(["--filter", rule])
         full_cmd = [
             "rsync", "-az", "--delete", "-e", _RSYNC_SSH,
         ] + exclude_flags + [src, dst]
@@ -731,7 +774,7 @@ def worker_containers(vm: VMConfig) -> list[str]:
 def _broker_vm_names() -> dict[str, str]:
     """VM name -> the VM whose broker its workers register with (topology.yaml)."""
     from src.market.routes import load_topology
-    topo = load_topology(DEPLOY_DIR / "topology.yaml")
+    topo = load_topology(TOPOLOGY_FILE)
     owner = {e.vm: e.vm for e in topo.edges.values()}
     for c in topo.clouds.values():
         owner.update({v: c.broker_vm for v in c.vms})
@@ -774,6 +817,9 @@ def start_cluster(
         )
 
     owner = _broker_vm_names()
+    domain_of = _vm_domains()
+    from src.market.routes import load_topology
+    clearers = {c.broker_vm for c in load_topology(TOPOLOGY_FILE).clouds.values()}
     by_name = {v.name: v for v in VMS}
     caps = {vm.name: capacity(vm) for vm in VMS}       # fail before any start
     env_all = {**(extra_env or {})}
@@ -788,6 +834,10 @@ def start_cluster(
             f"PLACEMENT_MODE={placement_mode}",
             f"GOVERNANCE_ENABLED={gov_enabled}",
             f"VM_IP={vm.ip}",
+            # The broker's topology domain (E1, E2, C); worker labels d1-d4
+            # and node ids stay per VM (V1p ruling 1). The cloud's broker clears.
+            f"TOPOLOGY_DOMAIN={domain_of[vm.name]}",
+            f"CLEARER={'true' if vm.name in clearers else 'false'}",
         ]
 
         # Oracle mode: VM2-4 workers register with VM1's broker. Otherwise a
@@ -997,6 +1047,85 @@ def _build_workload_cmd(
     )
 
 
+#: The workers' default service-time knob (the composes'
+#: WORKER_INFERENCE_TOKENS_PER_DEMAND default); the manifest records the value
+#: the run used, the replay reads it there.
+TOKENS_PER_DEMAND = 256.0
+EPOCH_S = 2.0    # Delta (F-11); a run overrides it through extra_env["EPOCH_S"]
+
+#: The arms of 15 section 3.3 as the env switches of src.market.ablation.Flags
+#: (V10); the runner sets them on every VM and records all six in flags.json.
+ARMS: dict[str, dict[str, str]] = {
+    "DEP": {},
+    "EXA": {"ALLOCATOR": "exact"},
+    "MKT0": {"ALLOCATOR": "capacity_first_fit"},
+    "FED0": {"FEDERATION": "off"},
+    "LED0": {"RESERVATION_LEDGER": "off"},
+    "GOV0": {"GOVERNANCE": "off"},
+    "PX0": {"PRICES": "fixed"},
+    "SL": {"ARM": "SL"},
+}
+
+
+BROKER_CONTAINER = "deploy-broker-1"   # compose project "deploy", service "broker"
+
+
+def verify_host_flags(expected: dict[str, str], oracle_mode: bool = False,
+                      oracle_sharded_mode: bool = False, dry_run: bool = False) -> None:
+    """Refuse the run unless every broker's six switches, read back from its
+    running container's env, equal the run's flags.json record (V14). One
+    broker per topology domain (none on the cloud's second VM); VM1's only
+    in oracle mode."""
+    if dry_run:
+        return
+    from src.market.ablation import Flags
+    owner = _broker_vm_names()
+    hosts = [VMS[0]] if oracle_mode else list(VMS) if oracle_sharded_mode \
+        else [v for v in VMS if owner.get(v.name) == v.name]
+    bad = []
+    for vm in hosts:
+        out = _exec(vm, "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "
+                        + BROKER_CONTAINER)
+        env = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+        if "PATH" not in env:
+            raise RuntimeError(f"cannot read {BROKER_CONTAINER}'s env on {vm.name}; "
+                               f"refusing the run (its switches are unverified)")
+        got = Flags.from_env(env).record()
+        diff = {k: (got[k], expected[k]) for k in expected if got.get(k) != expected[k]}
+        if diff:
+            bad.append(f"{vm.name}: " + ", ".join(f"{k}={g!r} (run: {w!r})"
+                                                  for k, (g, w) in diff.items()))
+    if bad:
+        raise RuntimeError("host switches disagree with flags.json: " + "; ".join(bad))
+
+
+def _git_commit() -> str:
+    try:
+        return subprocess.run(["git", "rev-parse", "HEAD"], cwd=DEPLOY_DIR.parent,
+                              capture_output=True, text=True).stdout.strip()
+    except OSError:
+        return ""
+
+
+class W5Events:
+    """W5 event timing (M-4; V9 applies the event): an admitted parent's
+    revoke or append fires ``delay_frac`` x its deadline after its admission.
+    ``admitted`` arms one timer and returns the fire time (None: no event)."""
+
+    def __init__(self, fire, timer=None, now=time.time):
+        import threading
+        self._fire, self._timer, self._now = fire, timer or threading.Timer, now
+
+    def admitted(self, req, t_admit: float) -> float | None:
+        if req.event is None:
+            return None
+        t_fire = t_admit + req.event.delay_frac * req.deadline_ms / 1000
+        t = self._timer(max(0.0, t_fire - self._now()), self._fire, [req])
+        t.daemon = True
+        t.start()
+        return t_fire
+
+
 def run_single(
     config: str,
     seed: int,
@@ -1017,6 +1146,7 @@ def run_single(
     oracle_sharded_mode: bool = False,
     run_id: str | None = None,
     session: str | None = None,
+    arm: str | None = None,
     dry_run: bool = False,
 ) -> None:
     """Execute a single experiment run on the 4-VM cluster.
@@ -1043,6 +1173,41 @@ def run_single(
     # repo root is the LOCAL-Docker smoke variant.
 
     session = session or os.environ.get("NPS_SESSION", LOCK_OWNER)
+
+    # Arm switches (V10 Flags) on every VM; a conflicting explicit value is an error.
+    from src.market.ablation import Flags
+    from src.measurement.epoch_log import record_run_inference, write_flags, write_manifest
+    extra_env = dict(extra_env or {})
+    # An arm fixes all six switches (DEP = every default), so nothing leaks in.
+    for k, v in (Flags.from_env(ARMS[arm]).record() if arm else {}).items():
+        if extra_env.get(k, v) != v:
+            raise ValueError(f"arm {arm} sets {k}={v}, extra_env has {extra_env[k]!r}")
+        extra_env[k] = v
+    flags = Flags.from_env(extra_env)
+    # One epoch origin for every broker and server (F-1), recorded in the manifest.
+    extra_env.setdefault("EPOCH_T0", str(int(time.time())))
+    run_dir = RESULTS_BASE / results_subdir / run_id
+    manifest = {"run_id": run_id, "config": config, "seed": seed, "arm": arm,
+                "placement_mode": placement_mode, "governance_config": governance_config,
+                "compose_file": compose_file, "warmup_s": warmup_s,
+                "measurement_s": measurement_s, "commit": _git_commit(),
+                "epoch_t0": float(extra_env["EPOCH_T0"]),
+                "epoch_s": float(extra_env.get("EPOCH_S", EPOCH_S)),
+                "status": "started", "t_start": time.time()}
+    record_run_inference(
+        manifest, tokens_per_demand=float(extra_env.get(
+            "WORKER_INFERENCE_TOKENS_PER_DEMAND", TOKENS_PER_DEMAND)),
+        service_curves={vm.name: CAPACITY_DIR / f"{vm.name}.json" for vm in VMS
+                        if (CAPACITY_DIR / f"{vm.name}.json").exists()})
+    write_manifest(run_dir, manifest)
+    write_flags(run_dir, {**flags.record(), "arm": arm, "config": config, "seed": seed,
+                          "wan_emulation": wan_emulation,
+                          "failure_injection": failure_fn is not None})
+
+    def _finish(status: str) -> None:
+        manifest.update(status=status, t_end=time.time())
+        write_manifest(run_dir, manifest)
+
     for vm in VMS:
         assert_cluster_idle(vm, session, dry_run=dry_run)
     for vm in VMS:
@@ -1079,7 +1244,17 @@ def run_single(
             if not wait_for_federation(oracle_mode=oracle_mode, dry_run=dry_run):
                 logger.error("Federation failed, skipping run %s", run_id)
                 stop_cluster(compose_file=compose_file, dry_run=dry_run)
+                _finish("failed")
                 return {"run_id": run_id, "status": "failed", "error": "federation_timeout"}
+
+            # 3b. Every broker runs the switches flags.json records, or no run.
+            try:
+                verify_host_flags(flags.record(), oracle_mode=oracle_mode,
+                                  oracle_sharded_mode=oracle_sharded_mode, dry_run=dry_run)
+            except RuntimeError:
+                stop_cluster(compose_file=compose_file, dry_run=dry_run)
+                _finish("refused")
+                raise
 
             # 4. Failure injection in a background thread; its error fails the run
             injector = None
@@ -1125,10 +1300,14 @@ def run_single(
         finally:
             for vm in VMS:
                 remove_lock(vm, session, dry_run=dry_run)
+            if manifest["status"] == "started":     # an exception left the run
+                _finish("aborted")
     if failure_errors:
+        _finish("failed")
         raise RuntimeError(f"run {run_id}: failure injection failed: "
                            f"{failure_errors[0]!r}") from failure_errors[0]
 
+    _finish("completed")
     logger.info("=== Completed: %s ===", run_id)
     return {"run_id": run_id, "status": "completed"}
 

@@ -377,10 +377,11 @@ _WORKER_VARS = (
     "WORKER_INFERENCE_MODEL_MAP", "WORKER_INFERENCE_SERVICE_CURVE",
     "WORKER_INFERENCE_TOKENS_PER_DEMAND", "WORKER_INFERENCE_TIMEOUT_S",
     "WORKER_LIGHT_MS_PER_DEMAND")
-#: 15 section 3.3 flags plus the epoch and role variables, on broker and workers.
+#: 15 section 3.3 flags plus the role variables, on broker and workers.
 _SHARED_VARS = ("ALLOCATOR", "FEDERATION", "RESERVATION_LEDGER", "GOVERNANCE",
-                "PRICES", "ARM", "EPOCH_S", "EPOCH_T0", "DEVICE_BACKEND", "ROLE",
-                "CLEARER")
+                "PRICES", "ARM", "DEVICE_BACKEND", "ROLE", "CLEARER")
+#: The epoch clock: broker only since V14 (workers hold no epoch account).
+_BROKER_VARS = ("EPOCH_S", "EPOCH_T0")
 
 
 def _declared(svc: dict) -> set[str]:
@@ -388,7 +389,7 @@ def _declared(svc: dict) -> set[str]:
     out = set()
     for e in svc.get("environment", []):
         name, _, value = str(e).partition("=")
-        if name in _WORKER_VARS + _SHARED_VARS:
+        if name in _WORKER_VARS + _SHARED_VARS + _BROKER_VARS:
             assert value.startswith(f"${{{name}"), f"{name} is pinned: {e}"
             out.add(name)
     return out
@@ -402,7 +403,7 @@ def _assert_declares_inference_env(path):
     for w in workers:
         missing = set(_WORKER_VARS + _SHARED_VARS) - _declared(services[w])
         assert not missing, f"{path.name}:{w} lacks {sorted(missing)}"
-    missing = set(_SHARED_VARS) - _declared(services["broker"])
+    missing = set(_SHARED_VARS + _BROKER_VARS) - _declared(services["broker"])
     assert not missing, f"{path.name}:broker lacks {sorted(missing)}"
     assert "inference" in services
 

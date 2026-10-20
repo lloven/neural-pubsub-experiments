@@ -20,13 +20,18 @@ cannot import across repos) with the NPS changes of 07 C-S4 and 07b:203:
   agent removes the tree, once, and refuses installs from then on (409).
 
 Only the configured peer addresses (the other VMs) may be shaped or cut, so
-no call can touch the management path. Stdlib only; runs on the VM host:
-    NPS_TC_PEERS=a,b,c python3 -m src.measurement.tc_agent
+no call can touch the management path, and every call (``/status`` included)
+must carry the run's shared token in the ``X-NPS-Token`` header (V13 ruling
+2): the runner generates one per run and writes it to a 0600 file on each VM;
+it is never on a command line and never logged. Stdlib only; runs on the VM host:
+    NPS_TC_PEERS=a,b,c NPS_TC_TOKEN_FILE=~/.nps-tc-token python3 -m src.measurement.tc_agent
 Env: NPS_TC_PORT (8092), NPS_TC_IFACE (enp1s0), NPS_TC_TIMEOUT s (180),
-NPS_TC_POLL s (5), NPS_TC_EXEC (prefix for tc, default "sudo -n").
+NPS_TC_POLL s (5), NPS_TC_EXEC (prefix for tc, default "sudo -n"),
+NPS_TC_TOKEN_FILE (required; default ~/.nps-tc-token).
 """
 from __future__ import annotations
 
+import hmac
 import ipaddress
 import json
 import math
@@ -36,6 +41,7 @@ import time
 from typing import Callable
 
 AGENT_PORT = 8092
+TOKEN_HEADER = "X-NPS-Token"
 #: (value, mask) of the cut destination ports: 8080-8087 and 8088-8091.
 CUT_MASKS = ((0x1F90, 0xFFF8), (0x1F98, 0xFFFC))
 ISOLATE_PREF = 1
@@ -111,8 +117,9 @@ class TcAgent:
     def __init__(self, runner: Callable, *, iface: str = "enp1s0",
                  heartbeat_timeout_s: float = 180.0,
                  clock: Callable[[], float] = time.monotonic,
-                 peers: list[str] | None = None):
+                 peers: list[str] | None = None, token: str | None = None):
         self._run = runner
+        self._token = token
         self.iface = iface
         self.timeout = heartbeat_timeout_s
         self._clock = clock
@@ -291,9 +298,13 @@ class TcAgent:
             return self.torn
 
     # -- HTTP ----------------------------------------------------------------------
-    def handle(self, method: str, path: str, body: bytes = b"") -> tuple[int, bytes]:
+    def handle(self, method: str, path: str, body: bytes = b"",
+               token: str | None = None) -> tuple[int, bytes]:
         def reply(status, doc):
             return status, json.dumps(doc).encode()
+        if self._token is not None and not hmac.compare_digest(
+                (token or "").encode(), self._token.encode()):
+            return reply(401, {"error": "missing or wrong run token"})
         if method == "GET" and path == "/status":
             return reply(200, self.status())
         if method != "POST" or path not in ("/shape", "/isolate", "/heal", "/heartbeat"):
@@ -332,6 +343,14 @@ def main() -> None:                                   # pragma: no cover - VM ho
     peers = [p for p in os.environ.get("NPS_TC_PEERS", "").split(",") if p]
     if not peers:
         raise SystemExit("NPS_TC_PEERS (the other VMs' addresses) is required")
+    token_file = os.path.expanduser(os.environ.get("NPS_TC_TOKEN_FILE", "~/.nps-tc-token"))
+    try:
+        with open(token_file) as f:
+            token = f.read().strip()
+    except OSError:
+        token = ""
+    if not token:
+        raise SystemExit(f"no run token in {token_file} (written by the runner per run)")
 
     def log(msg):
         print(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} tc-agent: {msg}",
@@ -346,7 +365,7 @@ def main() -> None:                                   # pragma: no cover - VM ho
             log(f"{' '.join(argv)} -> rc={cp.returncode} {cp.stderr.strip()}")
         return cp
 
-    agent = TcAgent(runner, iface=iface, heartbeat_timeout_s=timeout, peers=peers)
+    agent = TcAgent(runner, iface=iface, heartbeat_timeout_s=timeout, peers=peers, token=token)
 
     class Handler(BaseHTTPRequestHandler):
         def _reply(self, status, body):
@@ -357,12 +376,13 @@ def main() -> None:                                   # pragma: no cover - VM ho
             self.wfile.write(body)
 
         def do_GET(self):                             # noqa: N802
-            self._reply(*agent.handle("GET", self.path))
+            self._reply(*agent.handle("GET", self.path, token=self.headers.get(TOKEN_HEADER)))
 
         def do_POST(self):                            # noqa: N802
             n = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(n) if n else b""
-            status, resp = agent.handle("POST", self.path, body)
+            status, resp = agent.handle("POST", self.path, body,
+                                        token=self.headers.get(TOKEN_HEADER))
             if self.path != "/heartbeat":
                 log(f"POST {self.path} {body.decode(errors='replace')} -> {status}")
             self._reply(status, resp)

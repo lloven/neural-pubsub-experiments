@@ -57,6 +57,7 @@ def test_failure_thread_error_fails_the_run(monkeypatch, tmp_path):
         monkeypatch.setattr(m, f, lambda *a, **k: None)
     monkeypatch.setattr(m, "wait_for_federation", lambda **k: True)
     monkeypatch.setattr(m, "_exec", lambda *a, **k: "")
+    monkeypatch.setattr(m, "verify_host_flags", lambda *a, **k: None)  # tested in test_runner_manifest
 
     def boom():
         raise RuntimeError("deploy-broker-1 restarted")

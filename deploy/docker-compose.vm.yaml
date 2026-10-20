@@ -44,11 +44,10 @@ x-worker-common: &worker-common
     - WORKER_INFERENCE_TOKENS_PER_DEMAND=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}
     - WORKER_INFERENCE_TIMEOUT_S=${WORKER_INFERENCE_TIMEOUT_S:-120.0}
     - WORKER_LIGHT_MS_PER_DEMAND=${WORKER_LIGHT_MS_PER_DEMAND:-100.0}
-    # Epoch clock (one EPOCH_T0 per run, set by the runner) and the arm flags
-    # of 15 section 3.3 plus the role variables; empty = the arm's default
-    # (behaviour in V10).
-    - EPOCH_S=${EPOCH_S:-2.0}
-    - EPOCH_T0=${EPOCH_T0:-0.0}
+    # The arm flags of 15 section 3.3 plus the role variables; empty = the
+    # arm's default (behaviour in V10). No epoch clock: workers hold no epoch
+    # account since 50f9382, so EPOCH_S and EPOCH_T0 reach only the broker
+    # and the inference server (V14).
     - ALLOCATOR=${ALLOCATOR:-}
     - FEDERATION=${FEDERATION:-}
     - RESERVATION_LEDGER=${RESERVATION_LEDGER:-}
@@ -79,7 +78,7 @@ services:
       - python3
       - -m
       - ${BROKER_MODULE:-src.broker.neural_broker}
-      - --domain=${BROKER_DOMAIN}
+      - --domain=${TOPOLOGY_DOMAIN:-${BROKER_DOMAIN}}
       - --port=${BROKER_PORT:-8080}
       - --peers
       - ${PEER_URL_1}

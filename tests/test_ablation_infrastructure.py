@@ -148,6 +148,7 @@ class TestRunAblationPhase:
             "failure-5-24", "failure-8-24", "failure-10-24",
             "sat-5", "sat-10", "sat-15",
             "heterogeneous",
+            "kill-quarter", "kill-half",          # v2 E-F factorial (BUG-003 re-spec, V14)
         }
 
     def test_four_strategies_per_scenario(self):
@@ -157,7 +158,8 @@ class TestRunAblationPhase:
         }
 
     def test_run_matrix_600_runs(self):
-        """10 scenarios x 4 strategies x 3 pipelines x 5 seeds = 600.
+        """12 scenarios x 4 strategies x 3 pipelines x 5 seeds = 720
+        (10 v1 cells plus the two v2 kill-fraction cells).
 
         Full cartesian product. Campaign invocations may filter the
         strategy list per scenario (e.g., run oracle-sharded only on
@@ -169,7 +171,7 @@ class TestRunAblationPhase:
             strategies=list(STRATEGIES),
             seeds=[42, 123, 456, 789, 0],
         )
-        assert len(runs) == 600
+        assert len(runs) == 720
 
     def test_failure_scenarios_have_failure_target_or_targets(self):
         from scripts.run_ablation import SCENARIOS

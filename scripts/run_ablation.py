@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -132,10 +133,54 @@ PIPELINE_SLUGS = list(PIPELINE_MAP)
 # against the compose file so the two cannot drift apart again.
 
 def kill_targets(scenario: dict) -> list[tuple[int, list[str]]]:
-    """(VM index, every worker container on it) for each VM the scenario kills."""
+    """(VM index, the worker containers to kill on it) for the scenario.
+
+    v2 factorial cells (``kill_fraction``): the first floor(f x N_w + 1/2)
+    workers of every VM, so each domain loses the same share. v1 cells
+    (``failure_vms``): every worker on each listed VM."""
     from scripts import multi_vm_runner
-    return [(i, multi_vm_runner.worker_containers(multi_vm_runner.VMS[i]))
+    vms = multi_vm_runner.VMS
+    if "kill_fraction" in scenario:
+        f = scenario["kill_fraction"]
+        plan = [(i, multi_vm_runner.worker_containers(vm)) for i, vm in enumerate(vms)]
+        return [(i, names[:math.floor(f * len(names) + 0.5)]) for i, names in plan
+                if math.floor(f * len(names) + 0.5)]
+    return [(i, multi_vm_runner.worker_containers(vms[i]))
             for i in scenario["failure_vms"]]
+
+
+def kill_and_verify(scenario: dict, run_dir=None) -> dict:
+    """Fire the scenario's kills on every VM at once (after its delay), then
+    verify each by RestartCount and state; write ``failure.json`` (planned and
+    verified per VM) and raise unless every planned kill was verified (BUG-003)."""
+    import json
+    import threading
+    from scripts import multi_vm_runner
+    targets = kill_targets(scenario)
+    rec = {multi_vm_runner.VMS[i].name: {"planned": len(n), "verified": 0, "containers": n}
+           for i, n in targets}
+    errors = []
+
+    def one(i, names):
+        try:
+            rec[multi_vm_runner.VMS[i].name]["verified"] = multi_vm_runner.inject_remote_kill(
+                multi_vm_runner.VMS[i], names, delay_s=scenario.get("failure_delay_s", 0))
+        except Exception as e:                          # noqa: BLE001
+            errors.append(e)
+    threads = [threading.Thread(target=one, args=t, daemon=True) for t in targets]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    if run_dir is not None:
+        Path(run_dir).mkdir(parents=True, exist_ok=True)
+        (Path(run_dir) / "failure.json").write_text(json.dumps(rec, indent=1, sort_keys=True))
+    if errors:
+        raise errors[0]
+    short = {vm: r for vm, r in rec.items() if r["verified"] != r["planned"]}
+    if short:
+        raise RuntimeError(f"kills not verified: {short}")
+    return rec
 
 
 def _failure_scenario(load: float, kill_count: int) -> dict:
@@ -182,7 +227,28 @@ def _failure_scenario(load: float, kill_count: int) -> dict:
 #     5 pps =  72% util (near-saturation)
 #     8 pps = 116% util (over-saturation; key cell)
 #    10 pps = 145% util (severe over-saturation; market should reject via pricing)
+#: E-F (15 section 3.1; C-S2): kill a quarter or a half of every VM's N_w
+#: workers at measurement second 300, load rho 0.72 of the knee. KNEE_PPS is the
+#: 15 section 1 target lambda* = 6, provisional until the pilot's knee
+#: calibration. The v1 "failure-*" cells below are retired from the
+#: resubmission (BUG-003) and kept for v1.0.0 reproduction only; they also
+#: fired at run second 300 = measurement second 60, since the injector's delay
+#: counts from the workload start, warm-up included.
+KNEE_PPS = 6.0
+FACTORIAL_RHO = 0.72
+
+
+def _factorial_cell(fraction: float) -> dict:
+    return {"description": f"Kill {fraction:.0%} of every VM's workers at rho {FACTORIAL_RHO}",
+            "kill_fraction": fraction, "rho": FACTORIAL_RHO,
+            "arrival_rate": FACTORIAL_RHO * KNEE_PPS,
+            "failure_delay_s": _WARMUP_S + 300,
+            "warmup_s": _WARMUP_S, "measurement_s": _MEASUREMENT_S}
+
+
 SCENARIOS: dict[str, dict] = {
+    "kill-quarter": _factorial_cell(0.25),
+    "kill-half": _factorial_cell(0.5),
     "failure-5-12": _failure_scenario(5.0, 12),
     "failure-8-12": _failure_scenario(8.0, 12),
     "failure-10-12": _failure_scenario(10.0, 12),
@@ -280,21 +346,11 @@ def _run_distributed(run: AblationRunConfig, dry_run: bool) -> dict:
     # Failure injection setup. Every target VM's kill fires concurrently after
     # the same delay, so the capacity loss is simultaneous, not staggered.
     failure_fn = None
-    if "failure_vms" in scenario:
+    if "failure_vms" in scenario or "kill_fraction" in scenario:
         targets = kill_targets(scenario)
-        delay_s = scenario["failure_delay_s"]
 
         def _kill():
-            import threading
-            threads = [threading.Thread(
-                target=multi_vm_runner.inject_remote_kill,
-                kwargs={"vm": multi_vm_runner.VMS[i], "container": names,
-                        "delay_s": delay_s},
-                daemon=True) for i, names in targets]
-            for th in threads:
-                th.start()
-            for th in threads:
-                th.join()
+            kill_and_verify(scenario, run_dir=multi_vm_runner.RESULTS_BASE / "ablation" / run.run_id)
 
         failure_fn = _kill
 
