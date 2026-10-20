@@ -396,3 +396,28 @@ def test_e_e_central_kill_targets_vm1_broker(monkeypatch):
     for r in market:
         fn = m._matrix_failure_fn(r, r["run_id"])
         assert fn.args == (m.VMS[1], m.V2_BROKER_CONTAINER) and fn.keywords["delay_s"] == r["warmup_s"] + m.FAULT_AT_S
+
+
+def _run_of(tmp_path, monkeypatch, *, workload_env=W, extra_env=None, arm="DEP"):
+    """(flags.json, the brokers' extra_env) of one dry v2 run (stream A, V-5 and the posted cap/onset)."""
+    import json
+    _calls(monkeypatch)
+    monkeypatch.setattr(m, "RESULTS_BASE", tmp_path / "results")
+    starts = []
+    monkeypatch.setattr(m, "start_cluster", lambda *a, **k: starts.append(k))
+    for f in ("stop_cluster", "collect_results", "verify_host_flags", "_run_edge_generators"):
+        monkeypatch.setattr(m, f, lambda *a, **k: None)
+    monkeypatch.setattr(m, "wait_for_federation", lambda **k: True)
+    m.run_single(config=arm, seed=4, placement_mode="v2", governance_config="all", warmup_s=0, measurement_s=1,
+                 workload_env=workload_env, results_subdir="v2", wan_emulation=False, session="NPS-test", arm=arm,
+                 v2=True, extra_env=extra_env)
+    [run] = (tmp_path / "results" / "v2").iterdir()
+    return json.loads((run / "flags.json").read_text()), starts[0]["extra_env"]
+
+
+def test_single_template_run_tells_the_brokers_what_it_offers(tmp_path, monkeypatch, n_w):
+    """V-5 (12-PLAN V15 ruling 1): a single-template row's brokers pack only that template's recipes."""
+    flags, env = _run_of(tmp_path / "a", monkeypatch, workload_env={**W, "TEMPLATE": "cqi_chain"})
+    assert env["OFFERED_TEMPLATES"] == flags["OFFERED_TEMPLATES"] == "cqi_chain"
+    flags, env = _run_of(tmp_path / "b", monkeypatch)
+    assert "OFFERED_TEMPLATES" not in env and flags["OFFERED_TEMPLATES"] == "all"

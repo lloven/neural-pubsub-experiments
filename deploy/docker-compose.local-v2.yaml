@@ -62,6 +62,7 @@ services:
       - HBA_SEED=${HBA_SEED:-}
       - CBBA_PARALLELISM=${CBBA_PARALLELISM:-}
       - CBBA_MAX_ROUNDS=${CBBA_MAX_ROUNDS:-}
+      - OFFERED_TEMPLATES=${OFFERED_TEMPLATES:-}
   broker-e2:
     <<: *platform
     entrypoint:
@@ -93,6 +94,7 @@ services:
       - HBA_SEED=${HBA_SEED:-}
       - CBBA_PARALLELISM=${CBBA_PARALLELISM:-}
       - CBBA_MAX_ROUNDS=${CBBA_MAX_ROUNDS:-}
+      - OFFERED_TEMPLATES=${OFFERED_TEMPLATES:-}
   broker-c:
     <<: *platform
     entrypoint:
@@ -124,6 +126,7 @@ services:
       - HBA_SEED=${HBA_SEED:-}
       - CBBA_PARALLELISM=${CBBA_PARALLELISM:-}
       - CBBA_MAX_ROUNDS=${CBBA_MAX_ROUNDS:-}
+      - OFFERED_TEMPLATES=${OFFERED_TEMPLATES:-}
   inference:
     image: nps-inference:latest
     build:

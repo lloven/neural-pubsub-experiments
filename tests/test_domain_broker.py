@@ -626,3 +626,48 @@ def test_decision_arriving_during_a_tick_is_logged_once_in_its_tag_epoch(tmp_pat
     from scripts.replay import replay
     results, totals = replay.replay_run(tmp_path, tokens_per_demand=TPD)
     assert totals["epochs_failed"] == 0, [(r.epoch, r.failures) for r in results if r.failures]
+
+
+# ------------------------------------------------------------------ V-5: recipes of the offered templates only
+
+
+def test_recipe_sets_are_the_templates_the_run_offers(tmp_path):
+    """12-PLAN V15 ruling 1: a block's recipe set is the run's offered templates (plus pending fragments), so a
+    cqi-only run exports single-recipe blocks; the default offers every template."""
+    async def go(run_dir, **kw):
+        fed = Fed(run_dir, workers=(), **kw)
+        await fed.start()
+        await fed.tick(0)
+        await fed.close()
+
+    asyncio.run(go(tmp_path / "cqi", templates=("cqi_chain",)))
+    asyncio.run(go(tmp_path / "all"))
+    cqi = {r.domain: r for r in read_run(tmp_path / "cqi")}
+    everything = {r.domain: r for r in read_run(tmp_path / "all")}
+    for d, r in cqi.items():
+        assert all(len(rs) == 1 for rs in r.recipes.values()), (d, r.recipes)
+        assert {b for b, rs in r.recipes.items() if rs} == {b for b in r.recipes if b[1] in ("cb", "all")}
+        assert all(n == 0 for b, n in r.export.items() if b[1] == "eo")  # no edge-only template offered
+    assert len(everything["E1"].recipes[("E1", "cb")]) > 1  # every template's recipe at the block
+
+
+def test_v5_holds_on_a_cqi_only_run(tmp_path):
+    from scripts.replay import gates, replay
+
+    async def go():
+        fed = Fed(tmp_path, templates=("cqi_chain",))
+        await fed.start()
+        for k in range(8):
+            await fed.tick(k)
+            for j in range(6):
+                fed.clock.t += 0.05
+                await fed.submit(offered(f"r{k}-{j}", origin=("E1", "E2")[j % 2], value=0.1 + 0.2 * j))
+        await fed.tick(8)
+        await fed.drain()
+        await fed.close()
+
+    asyncio.run(go())
+    results, totals = replay.replay_run(tmp_path, tokens_per_demand=TPD)
+    assert totals["epochs_failed"] == 0
+    v5 = gates.v5(tmp_path, results)
+    assert v5["epochs"] >= 8 and v5["failures"] == [] and v5["single_template_other_recipes"]["epochs"] == 0

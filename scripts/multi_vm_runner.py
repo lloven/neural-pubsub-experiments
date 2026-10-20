@@ -1304,6 +1304,9 @@ def run_single(
         run_id += "_outside-region"
     # The deadline level is a workload property shared by every arm (E-A factor, 12-PLAN ruling 2).
     deadline = (workload_env or {}).get("DEADLINE", "tight")
+    # V-5 (12-PLAN V15 ruling 1): a single-template run's brokers pack only that template's recipes.
+    if (workload_env or {}).get("TEMPLATE"):
+        extra_env.setdefault("OFFERED_TEMPLATES", workload_env["TEMPLATE"])
     # One epoch origin for every broker and server (F-1), recorded in the manifest.
     extra_env.setdefault("EPOCH_T0", str(int(time.time())))
     if centralised:
@@ -1326,6 +1329,7 @@ def run_single(
     write_flags(run_dir, {**flags.record(), "arm": arm, "config": config, "seed": seed,
                           "wan_emulation": wan_emulation, "outside_proved_region": outside,
                           "failure_injection": failure_fn is not None, "deadline": deadline, **knobs,
+                          "OFFERED_TEMPLATES": extra_env.get("OFFERED_TEMPLATES", "all"),
                           # the centralised arms' capacity semantics: F-1 epochs, or B1-continuous's reuse
                           **({"placement_mode": placement_mode, "capacity_semantics":
                               "continuous" if placement_mode == "b1_continuous" else "epoch"} if centralised else {})})

@@ -108,3 +108,16 @@ def test_cbba_and_hba_knobs_from_the_env(tmp_path):
     env = {**ENV, "HBA_SEED": "9", "CBBA_PARALLELISM": "2.5", "CBBA_MAX_ROUNDS": "40"}
     cfg, _, _ = db.config_from_args(_argv(d), env)
     assert (cfg.hba_seed, cfg.cbba_parallelism, cfg.cbba_max_rounds) == (9, 2.5, 40)
+
+
+def test_offered_templates_from_the_cli_or_the_env(tmp_path):
+    """V-5 (12-PLAN V15 ruling 1): the broker packs only the templates the run offers."""
+    d = _deploy(tmp_path)
+    cfg, _, _ = db.config_from_args(_argv(d), ENV)
+    assert cfg.templates == tuple(TEMPLATES)  # default: every template
+    cfg, _, _ = db.config_from_args(_argv(d, templates="cqi_chain"), ENV)
+    assert cfg.templates == ("cqi_chain",)
+    cfg, _, _ = db.config_from_args(_argv(d), {**ENV, "OFFERED_TEMPLATES": "cqi_chain,anomaly_sp"})
+    assert cfg.templates == ("cqi_chain", "anomaly_sp") and cfg.resolved()["templates"] == ["cqi_chain", "anomaly_sp"]
+    with pytest.raises(SystemExit):
+        db.config_from_args(_argv(d, templates="nope"), ENV)

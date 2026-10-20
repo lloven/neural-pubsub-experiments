@@ -218,10 +218,16 @@ class DomainConfig:
     hba_seed: int = 0  # HBA: the shared consensus-disturbance seed; edge i draws its pods from hba_seed + 1 + i
     http_timeout_s: float = 10.0
     dispatch_timeout_s: float = 120.0
+    # V-5 (12-PLAN V15 ruling 1): the templates the run offers; their recipes (plus pending fragments) are the
+    # blocks' recipe sets, so a single-template run exports single-recipe blocks
+    templates: tuple[str, ...] = tuple(TEMPLATES)
 
     def __post_init__(self) -> None:
         if self.domain not in self.topology.edges and self.domain not in self.topology.clouds:
             raise ValueError(f"domain {self.domain!r} is not in the topology")
+        unknown = set(self.templates) - set(TEMPLATES)
+        if unknown or not self.templates:
+            raise ValueError(f"offered templates {sorted(unknown) or '(none)'}: valid {sorted(TEMPLATES)}")
 
     @property
     def role(self) -> str:
@@ -247,7 +253,7 @@ class DomainConfig:
                 "max_factor": self.max_factor, "ttl_s": self.ttl_s, "count_budget_s": self.count_budget_s,
                 "device_s_per_demand": self.device_s_per_demand, "light_s_per_demand": self.light_s_per_demand,
                 "cbba_max_rounds": self.cbba_max_rounds, "cbba_parallelism": self.cbba_parallelism,
-                "hba_seed": self.hba_seed}
+                "hba_seed": self.hba_seed, "templates": list(self.templates)}
 
 
 # ------------------------------------------------------------------ hosts as the market code sees them
@@ -404,7 +410,7 @@ class DomainBroker:
         self.now = now
         self.rtt = rtt or RttTable(k=c.rtt_k)
         self.client = client
-        recipes = block_recipes(c.topology, TEMPLATES, c.tokens_per_demand)
+        recipes = block_recipes(c.topology, {t: TEMPLATES[t] for t in c.templates}, c.tokens_per_demand)
         self.domain_host = adm.DomainHost(
             c.domain, c.topology, c.capacity_s, c.table, recipes, tokens_per_demand=c.tokens_per_demand,
             onset=c.onset, max_factor=c.max_factor, count_budget_s=c.count_budget_s if c.role == "cloud" else None,
@@ -1454,7 +1460,7 @@ class DomainBroker:
 
 def config_from_args(argv=None, env: Mapping[str, str] = os.environ) -> tuple[DomainConfig, int, str]:
     """(config, port, host) from the deploy files (topology, ``<capacity-dir>/<vm>.json`` for every VM, models.yaml)
-    and the env: EPOCH_T0 (required), EPOCH_S, the section 3.3 flags, WORKER_INFERENCE_TOKENS_PER_DEMAND,
+    and the env: EPOCH_T0 (required), EPOCH_S, the section 3.3 flags, OFFERED_TEMPLATES, WORKER_INFERENCE_TOKENS_PER_DEMAND,
     WORKER_LIGHT_MS_PER_DEMAND, and the runner's HBA_SEED, CBBA_PARALLELISM and CBBA_MAX_ROUNDS. C_v = P*_v x Delta; s-hat from each VM's bench curve at its stage models."""
     import argparse
     import json
@@ -1477,7 +1483,12 @@ def config_from_args(argv=None, env: Mapping[str, str] = os.environ) -> tuple[Do
     ap.add_argument("--models", default=env.get("WORKER_INFERENCE_MODEL_MAP", "deploy/models.yaml"))
     ap.add_argument("--run-dir", default=env.get("RUN_DIR") or None)
     ap.add_argument("--run-id", default=env.get("RUN_ID", ""))
+    ap.add_argument("--templates", default=env.get("OFFERED_TEMPLATES") or ",".join(TEMPLATES),
+                    help="comma-separated templates the run offers (V-5: the blocks' recipe sets); default all")
     a = ap.parse_args(argv)
+    templates = tuple(t for t in a.templates.split(",") if t)
+    if not templates or set(templates) - set(TEMPLATES):
+        ap.error(f"--templates {a.templates!r}: valid {sorted(TEMPLATES)}")
     topo = load_topology(a.topology)
     broker_vm = {e: site.vm for e, site in topo.edges.items()} | {c: cl.broker_vm for c, cl in topo.clouds.items()}
     domain = next((d for d, v in broker_vm.items() if v == a.vm), None)
@@ -1511,7 +1522,7 @@ def config_from_args(argv=None, env: Mapping[str, str] = os.environ) -> tuple[Do
                        light_s_per_demand=float(env.get("WORKER_LIGHT_MS_PER_DEMAND") or 100.0) / 1000,
                        cbba_max_rounds=int(env.get("CBBA_MAX_ROUNDS") or DEFAULT_MAX_ROUNDS),
                        cbba_parallelism=float(env.get("CBBA_PARALLELISM") or 1.0),
-                       hba_seed=int(env.get("HBA_SEED") or 0))
+                       hba_seed=int(env.get("HBA_SEED") or 0), templates=templates)
     return cfg, a.port, a.host
 
 
