@@ -172,3 +172,13 @@ def test_inference_server_binds_loopback_only(path):
     env = " ".join(svc["environment"])
     for var in ("INFERENCE_P", "INFERENCE_MODELS", "EPOCH_S", "EPOCH_T0"):
         assert f"{var}=${{{var}" in env, var
+
+
+def test_no_service_has_restart_policy():
+    """C-S3 (07): no deploy compose restarts a killed container."""
+    deploy = VM_COMPOSE.parent
+    files = sorted(deploy.glob("docker-compose.vm*.yaml"))
+    assert len(files) >= 3
+    for f in files:
+        for svc, spec in yaml.safe_load(f.read_text())["services"].items():
+            assert spec.get("restart", "no") == "no", (f.name, svc)

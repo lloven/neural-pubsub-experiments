@@ -217,8 +217,8 @@ class TestFunctionsUseExec:
     @patch("scripts.multi_vm_runner.wait_for_federation", return_value=True)
     @patch("scripts.multi_vm_runner.start_cluster")
     @patch("scripts.multi_vm_runner.stop_cluster")
-    @patch("scripts.multi_vm_runner.setup_wan_emulation")
-    @patch("scripts.multi_vm_runner.teardown_wan_emulation")
+    @patch("scripts.multi_vm_runner.start_tc_agents")
+    @patch("scripts.multi_vm_runner.stop_tc_agents")
     def test_run_single_workload_uses_exec(self, _tw, _sw, _stop, _start,
                                             _wait, _collect, mock_exec):
         from scripts.multi_vm_runner import run_single

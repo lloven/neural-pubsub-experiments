@@ -92,6 +92,7 @@ class RunConfig:
     broker_failure: bool = False
     network_partition: bool = False
     failure_delay_s: int = 900
+    partition_s: int = 120
     warmup_s: int = 120
     measurement_s: int = 600
 
@@ -135,12 +136,15 @@ def _run_distributed(run: RunConfig, dry_run: bool) -> dict:
             delay_s=run.failure_delay_s,
         )
     elif run.network_partition:
-        # Partition between edge site (VM2) and cloud site (VM3)
+        # A real network cut of E1 (vm1) from the cloud domain C (vm3, vm4)
+        # through the per-VM tc agents (08b E-E; 11b row 14)
+        vms = multi_vm_runner.VMS
         failure_fn = partial(
-            multi_vm_runner.inject_remote_partition,
-            vm_src=multi_vm_runner.VMS[1],
-            vm_dst=multi_vm_runner.VMS[2],
+            multi_vm_runner.inject_partition,
+            side_a=[vms[0]],
+            side_b=[vms[2], vms[3]],
             delay_s=run.failure_delay_s,
+            duration_s=run.partition_s,
         )
 
     gov_config = "all" if run.governance else "none"

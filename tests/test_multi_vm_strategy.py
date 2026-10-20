@@ -112,9 +112,9 @@ def test_start_cluster_passes_extra_env(mock_ssh):
 # ---------------------------------------------------------------------------
 
 @patch("scripts.multi_vm_runner.collect_results")
-@patch("scripts.multi_vm_runner.teardown_wan_emulation")
+@patch("scripts.multi_vm_runner.stop_tc_agents")
 @patch("scripts.multi_vm_runner.wait_for_federation", return_value=True)
-@patch("scripts.multi_vm_runner.setup_wan_emulation")
+@patch("scripts.multi_vm_runner.start_tc_agents")
 @patch("scripts.multi_vm_runner.stop_cluster")
 @patch("scripts.multi_vm_runner.start_cluster")
 @patch("scripts.multi_vm_runner._ssh", return_value="")
@@ -138,9 +138,9 @@ def test_run_single_results_subdir(mock_ssh, mock_start, mock_stop,
 
 
 @patch("scripts.multi_vm_runner.collect_results")
-@patch("scripts.multi_vm_runner.teardown_wan_emulation")
+@patch("scripts.multi_vm_runner.stop_tc_agents")
 @patch("scripts.multi_vm_runner.wait_for_federation", return_value=True)
-@patch("scripts.multi_vm_runner.setup_wan_emulation")
+@patch("scripts.multi_vm_runner.start_tc_agents")
 @patch("scripts.multi_vm_runner.stop_cluster")
 @patch("scripts.multi_vm_runner.start_cluster")
 @patch("scripts.multi_vm_runner._ssh", return_value="")
@@ -290,3 +290,34 @@ def test_the_inference_image_carries_onnxruntime_only():
     text = (DEPLOY_DIR / "Dockerfile.inference").read_text()
     assert "requirements-inference.txt" in text
     assert "sentence" not in text and "requirements.txt " not in text
+
+
+# ---------------------------------------------------------------------------
+# Busy-cluster guard and lock (V13, G-6; 12-PLAN section 8 protocol)
+# ---------------------------------------------------------------------------
+
+def _guard_reply(containers="", listeners="", lock=""):
+    return f"{containers}\n---\n{listeners}\n---\n{lock}\n"
+
+
+@pytest.mark.parametrize("reply, ok", [
+    (_guard_reply(), True),
+    (_guard_reply(lock="owner=NPS-v2\nsession=NPS-me\nstart=x\nexpected_end=y"), True),
+    (_guard_reply(containers="meld-brain"), False),
+    (_guard_reply(lock="owner=MELD-revision\nsession=meld-r14\nexpected_end=later"), False),
+    (_guard_reply(lock="owner=NPS-v2\nsession=NPS-other"), False),
+    (_guard_reply(listeners="LISTEN 0 4096 0.0.0.0:8090 0.0.0.0:*"), False),
+    (_guard_reply(listeners="LISTEN 0 4096 *:8092 *:*"), False),
+    (_guard_reply(listeners="LISTEN 0 4096 [::]:8093 [::]:*\nLISTEN 0 128 0.0.0.0:22 0.0.0.0:*"), True),
+    (_guard_reply(containers="deploy-broker-1"), False),
+])
+def test_guard_refuses_on_foreign_lock_or_meld_brain(reply, ok):
+    from scripts import multi_vm_runner as m
+    vm = m.VMS[0]
+    with patch("scripts.multi_vm_runner._exec", return_value=reply) as ex:
+        if ok:
+            m.assert_cluster_idle(vm, session="NPS-me")
+        else:
+            with pytest.raises(RuntimeError):
+                m.assert_cluster_idle(vm, session="NPS-me")
+    assert "5GTN-LOCK" in ex.call_args.args[1]

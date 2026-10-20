@@ -25,10 +25,11 @@
 #
 # Only the broker host runs kafka + the sidecar; peer VMs run workers only.
 
+# No restart policy on any service (C-S3): a killed broker or worker stays
+# dead, and the runner asserts RestartCount 0 after every kill.
 x-worker-common: &worker-common
   image: neural-pubsub:latest
   network_mode: host
-  restart: unless-stopped
   ulimits:
     nofile:
       soft: 65536
@@ -43,7 +44,6 @@ services:
   kafka:
     image: apache/kafka:3.7.0
     network_mode: host
-    restart: unless-stopped
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -100,7 +100,6 @@ services:
       PLACEMENT_MODE: ${PLACEMENT_MODE:-neural}
       GOVERNANCE_ENABLED: ${GOVERNANCE_ENABLED:-true}
       PEERS: ${PEERS:-}
-    restart: unless-stopped
 
   # Consumes assignments from Kafka and HTTP-POSTs them to the target worker,
   # under a bounded semaphore. Without this service, messages accumulate in
@@ -129,7 +128,6 @@ services:
       # themselves stop accepting.
       - --max-concurrent
       - "${KAFKA_MAX_CONCURRENT:-256}"
-    restart: unless-stopped
 
   # Worker entrypoint is copied verbatim from the ablation compose so the two
   # deployments differ ONLY in transport. Workers always receive /execute over
