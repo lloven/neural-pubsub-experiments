@@ -781,6 +781,27 @@ def _broker_vm_names() -> dict[str, str]:
     return owner
 
 
+#: The v2 DomainBroker's container (not compose-managed: started by ``v2_broker_cmd``).
+V2_BROKER_CONTAINER = "nps-v2-broker"
+GEN_CONTAINERS = ("npubsub-gen-E1", "npubsub-gen-E2")   # one per-edge generator per edge VM
+
+
+def v2_broker_cmd(vm: str) -> str:
+    """The v2 broker's command line on *vm*: the one place to adjust when stream A's CLI is fixed."""
+    # ponytail: placeholder CLI (12-PLAN V4c, stream A); swap in the exact flags when they are reported.
+    return f"python -m src.broker.domain_broker --vm {vm}"
+
+
+def _v2_broker_launch(vm: VMConfig, env_parts: list[str]) -> str:
+    """docker run of ``v2_broker_cmd`` with the VM's env file, the run's env and the deploy files."""
+    env = "".join(f"-e {p} " for p in env_parts)
+    return (f"cd {REMOTE_PROJECT_DIR} && (docker rm -f {V2_BROKER_CONTAINER} 2>/dev/null || true) && "
+            f"mkdir -p results && docker run -d --name {V2_BROKER_CONTAINER} --network=host "
+            f"--user $(id -u):$(id -g) --env-file deploy/{vm.env_file} {env}"
+            f"-v $PWD/deploy:/app/deploy:ro -v $PWD/results:/results --entrypoint '' "
+            f"neural-pubsub:latest {v2_broker_cmd(vm.name)}")
+
+
 def start_cluster(
     placement_mode: str = "market",
     governance_config: str = "all",
@@ -791,9 +812,14 @@ def start_cluster(
     compose_file: str = "deploy/docker-compose.vm.yaml",
     oracle_mode: bool = False,
     oracle_sharded_mode: bool = False,
+    v2: bool = False,
     dry_run: bool = False,
 ) -> None:
     """Start compose stacks on all VMs.
+
+    ``v2`` (the DomainBroker arms): each broker VM of deploy/topology.yaml
+    (vm1, vm2, vm3; none on vm4) runs ``v2_broker_cmd`` in its own container
+    instead of the compose ``broker`` service; workers still come from compose.
 
     When ``oracle_mode`` is True, only VM1 runs a broker. VM2-4 run
     workers only, all registering with VM1's broker. This implements
@@ -889,7 +915,9 @@ def start_cluster(
 
         # Every service named, so a compose file that declares more workers
         # than N_w (it declares the band's 11) never starts them.
-        services = (["broker"] if has_broker else []) \
+        if v2 and has_broker:
+            _exec(vm, _v2_broker_launch(vm, env_parts), dry_run=dry_run)
+        services = (["broker"] if has_broker and not v2 else []) \
             + (["inference"] if endpoint else []) + worker_services(vm)
         cmd = (
             f"cd {REMOTE_PROJECT_DIR} && "
@@ -912,6 +940,7 @@ def stop_cluster(
     for vm in VMS:
         cmd = (
             f"cd {REMOTE_PROJECT_DIR} && "
+            f"(docker rm -f {V2_BROKER_CONTAINER} {' '.join(GEN_CONTAINERS)} 2>/dev/null || true) && "
             f"docker compose --env-file deploy/{vm.env_file} "
             f"-f {compose_file} down --remove-orphans"
         )
@@ -1053,6 +1082,34 @@ def _build_workload_cmd(
     )
 
 
+def _build_edge_generator_cmd(
+    *, run_id: str, results_subdir: str, seed: int, warmup_s: int, measurement_s: int, origin: str,
+    t0: float, epoch_t0: float, epoch_s: float, workload_env: dict[str, str] | None,
+    broker_url: str = "http://localhost:8080", tokens_per_demand: float | None = None,
+) -> str:
+    """docker run of the per-edge v2 generator (src.workload.edge_generator) on *origin*'s VM.
+
+    ``workload_env``: LAM_STAR and KAPPA are required (asserted, never
+    defaulted); WORKLOAD (W0), RHO (1) and DYNAMIC_F (0) are optional.
+    """
+    env = dict(workload_env or {})
+    for k in ("LAM_STAR", "KAPPA"):
+        if k not in env:
+            raise ValueError(f"workload_env must contain {k} for a v2 generator")
+    return (
+        f"cd {REMOTE_PROJECT_DIR} && mkdir -p results/{results_subdir}/{run_id} && "
+        f"docker run --rm --name npubsub-gen-{origin} --network=host --user $(id -u):$(id -g) "
+        f"-v $PWD/deploy:/app/deploy:ro -v $PWD/results:/results --entrypoint python3 "
+        f"neural-pubsub:latest -m src.workload.edge_generator "
+        f"--origin {origin} --broker-url {broker_url} --seed {seed} "
+        f"--workload {env.get('WORKLOAD', 'W0')} --lam-star {env['LAM_STAR']} --rho {env.get('RHO', '1.0')} "
+        f"--dynamic-f {env.get('DYNAMIC_F', '0.0')} --kappa {env['KAPPA']} "
+        f"--warmup {warmup_s} --duration {measurement_s} --t0 {t0} --epoch-t0 {epoch_t0} --epoch-s {epoch_s} "
+        f"--tokens-per-demand {tokens_per_demand or TOKENS_PER_DEMAND} "
+        f"--deploy-dir /app/deploy --out-dir /results/{results_subdir}/{run_id}"
+    )
+
+
 #: The workers' default service-time knob (the composes'
 #: WORKER_INFERENCE_TOKENS_PER_DEMAND default); the manifest records the value
 #: the run used, the replay reads it there.
@@ -1064,6 +1121,8 @@ EPOCH_S = 2.0    # Delta (F-11); a run overrides it through extra_env["EPOCH_S"]
 ARMS: dict[str, dict[str, str]] = {
     "DEP": {},
     "EXA": {"ALLOCATOR": "exact"},
+    "CBBA": {"ALLOCATOR": "cbba"},
+    "HBA": {"ALLOCATOR": "hormone"},
     "MKT0": {"ALLOCATOR": "capacity_first_fit"},
     "FED0": {"FEDERATION": "off"},
     "LED0": {"RESERVATION_LEDGER": "off"},
@@ -1077,7 +1136,8 @@ BROKER_CONTAINER = "deploy-broker-1"   # compose project "deploy", service "brok
 
 
 def verify_host_flags(expected: dict[str, str], oracle_mode: bool = False,
-                      oracle_sharded_mode: bool = False, dry_run: bool = False) -> None:
+                      oracle_sharded_mode: bool = False, dry_run: bool = False,
+                      container: str = BROKER_CONTAINER) -> None:
     """Refuse the run unless every broker's six switches, read back from its
     running container's env, equal the run's flags.json record (V14). One
     broker per topology domain (none on the cloud's second VM); VM1's only
@@ -1091,10 +1151,10 @@ def verify_host_flags(expected: dict[str, str], oracle_mode: bool = False,
     bad = []
     for vm in hosts:
         out = _exec(vm, "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "
-                        + BROKER_CONTAINER)
+                        + container)
         env = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
         if "PATH" not in env:
-            raise RuntimeError(f"cannot read {BROKER_CONTAINER}'s env on {vm.name}; "
+            raise RuntimeError(f"cannot read {container}'s env on {vm.name}; "
                                f"refusing the run (its switches are unverified)")
         got = Flags.from_env(env).record()
         diff = {k: (got[k], expected[k]) for k in expected if got.get(k) != expected[k]}
@@ -1131,6 +1191,31 @@ def _git_commit() -> str:
         return ""
 
 
+GEN_LEAD_S = 15.0   # the offered clock starts this long after launch, on an epoch boundary
+
+
+def _run_edge_generators(run_id, results_subdir, seed, warmup_s, measurement_s, workload_env,
+                         extra_env, manifest, dry_run) -> None:
+    """One generator per edge on its own VM, in parallel; any failure fails the run."""
+    import math
+    from concurrent.futures import ThreadPoolExecutor
+
+    epoch_t0 = float(extra_env["EPOCH_T0"])
+    epoch_s = float(extra_env.get("EPOCH_S", EPOCH_S))
+    t0 = epoch_t0 + epoch_s * math.ceil((time.time() + GEN_LEAD_S - epoch_t0) / epoch_s)
+    manifest["generator_t0"] = t0
+    tpd = float(extra_env.get("WORKER_INFERENCE_TOKENS_PER_DEMAND", TOKENS_PER_DEMAND))
+    jobs = [(vm, _build_edge_generator_cmd(
+        run_id=run_id, results_subdir=results_subdir, seed=seed, warmup_s=warmup_s,
+        measurement_s=measurement_s, origin=origin, t0=t0, epoch_t0=epoch_t0, epoch_s=epoch_s,
+        workload_env=workload_env, broker_url=url, tokens_per_demand=tpd))
+        for vm, url, origin in ingress_plan()]
+    timeout = int(t0 - time.time() + warmup_s + measurement_s + 120)
+    with ThreadPoolExecutor(len(jobs)) as pool:
+        for f in [pool.submit(_exec, vm, cmd, dry_run=dry_run, timeout=timeout) for vm, cmd in jobs]:
+            f.result()
+
+
 def run_single(
     config: str,
     seed: int,
@@ -1152,9 +1237,14 @@ def run_single(
     run_id: str | None = None,
     session: str | None = None,
     arm: str | None = None,
+    v2: bool = False,
     dry_run: bool = False,
 ) -> None:
     """Execute a single experiment run on the 4-VM cluster.
+
+    ``v2``: the DomainBroker arms. Brokers on vm1, vm2 and vm3 (``start_cluster``),
+    and one generator per edge site on its own VM posting to its own ingress
+    (``ingress_plan``), all on one offered clock ``t0`` recorded in the manifest.
 
     ``wan_emulation`` starts the per-VM tc agents, installs deploy/wan.yaml's
     delay table (recorded in ``<run dir>/wan.json``) and heartbeats the agents
@@ -1246,6 +1336,7 @@ def run_single(
                 compose_file=compose_file,
                 oracle_mode=oracle_mode,
                 oracle_sharded_mode=oracle_sharded_mode,
+                v2=v2,
                 dry_run=dry_run,
             )
 
@@ -1259,7 +1350,8 @@ def run_single(
             # 3b. Every broker runs the switches flags.json records, or no run.
             try:
                 verify_host_flags(flags.record(), oracle_mode=oracle_mode,
-                                  oracle_sharded_mode=oracle_sharded_mode, dry_run=dry_run)
+                                  oracle_sharded_mode=oracle_sharded_mode, dry_run=dry_run,
+                                  **({"container": V2_BROKER_CONTAINER} if v2 else {}))
             except RuntimeError:
                 stop_cluster(compose_file=compose_file, dry_run=dry_run)
                 _finish("refused")
@@ -1278,17 +1370,22 @@ def run_single(
                 injector = threading.Thread(target=_inject, daemon=True)
                 injector.start()
 
-            # 5. Start workload on VM1 via Docker (blocks until done)
-            workload_cmd = _build_workload_cmd(
-                run_id=run_id,
-                results_subdir=results_subdir,
-                seed=seed,
-                warmup_s=warmup_s,
-                measurement_s=measurement_s,
-                workload_env=workload_env,
-            )
-            _exec(VMS[0], workload_cmd, dry_run=dry_run,
-                  timeout=warmup_s + measurement_s + 120)
+            # 5. Start the workload via Docker (blocks until done): v2, one
+            #    generator per edge on its VM; v1, one generator on VM1.
+            if v2:
+                _run_edge_generators(run_id, results_subdir, seed, warmup_s, measurement_s,
+                                     workload_env, extra_env, manifest, dry_run)
+            else:
+                workload_cmd = _build_workload_cmd(
+                    run_id=run_id,
+                    results_subdir=results_subdir,
+                    seed=seed,
+                    warmup_s=warmup_s,
+                    measurement_s=measurement_s,
+                    workload_env=workload_env,
+                )
+                _exec(VMS[0], workload_cmd, dry_run=dry_run,
+                      timeout=warmup_s + measurement_s + 120)
             if injector is not None:
                 injector.join(timeout=300)   # a partition heals before it returns
 
@@ -1338,6 +1435,11 @@ CONFIG_MAP = {
     "rr-global":       {"placement": "rr_global", "governance": "all", "oracle_mode": True},
     # --- SL (V10s): stage-level ablation on the same broker, outside P1's proved region ---
     "SL":              {"placement": "sl", "governance": "all", "oracle_mode": True, "arm": "SL"},
+    # --- v2 arms on the DomainBroker (V4c): brokers E1, E2, C; one generator per edge ---
+    **{name: {"placement": "v2", "governance": "all", "v2": True, "arm": arm}
+       for name, arm in (("DEP", "DEP"), ("EXA", "EXA"), ("CBBA", "CBBA"), ("HBA", "HBA"),
+                         ("SL-v2", "SL"), ("MKT0", "MKT0"), ("FED0", "FED0"), ("LED0", "LED0"),
+                         ("GOV0", "GOV0"), ("PX0", "PX0"))},
     # --- Market/allocation strategies ---
     "oracle-global":   {"placement": "oracle",        "governance": "all"},
     "oracle-sharded":  {"placement": "sharded_oracle", "governance": "all",
@@ -1372,6 +1474,12 @@ def main() -> None:
     parser.add_argument("--warmup", type=int, default=240)
     parser.add_argument("--measurement", type=int, default=600)
     parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING"])
+    v2 = parser.add_argument_group("v2 arms (src.workload.edge_generator)")
+    v2.add_argument("--lam-star", default=None, help="the knee, pipelines/s (required for a v2 config)")
+    v2.add_argument("--kappa", default=None, help="value scale (required for a v2 config)")
+    v2.add_argument("--workload", default="W0", choices=["W0", "W1", "W2", "W3", "W4", "W5"])
+    v2.add_argument("--rho", default="1.0")
+    v2.add_argument("--dynamic-f", default="0.0")
     args = parser.parse_args()
 
     logging.basicConfig(level=getattr(logging, args.log_level), format="%(asctime)s %(levelname)s %(message)s")
@@ -1393,6 +1501,10 @@ def main() -> None:
         deploy_image(dry_run=args.dry_run, platform=args.platform)
 
     cfg = CONFIG_MAP[args.config]
+    workload_env = None
+    if cfg.get("v2"):
+        workload_env = {k: v for k, v in (("LAM_STAR", args.lam_star), ("KAPPA", args.kappa)) if v is not None}
+        workload_env.update(WORKLOAD=args.workload, RHO=args.rho, DYNAMIC_F=args.dynamic_f)
     run_single(
         config=args.config,
         seed=args.seed,
@@ -1403,6 +1515,8 @@ def main() -> None:
         oracle_mode=cfg.get("oracle_mode", False),
         oracle_sharded_mode=cfg.get("oracle_sharded_mode", False),
         arm=cfg.get("arm"),
+        v2=cfg.get("v2", False),
+        workload_env=workload_env,
         warmup_s=args.warmup,
         measurement_s=args.measurement,
         wan_emulation=False,  # requires sudo; enable when available
