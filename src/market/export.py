@@ -22,7 +22,6 @@ model stages; its seconds at VM v come from the injected service table
 
 from __future__ import annotations
 
-import itertools
 import logging
 import math
 from collections import Counter
@@ -229,33 +228,65 @@ def _mix_packs(res: Mapping[str, float], y: Counter, table: ServiceTable) -> boo
     raise RuntimeError(f"milp failed: {out.message}")
 
 
+def _compositions(n: int, parts: int):
+    """Every tuple of ``parts`` non-negative ints summing to n."""
+    if parts == 1:
+        yield (n,)
+        return
+    for c in range(n, -1, -1):
+        for rest in _compositions(n - c, parts - 1):
+            yield (c,) + rest
+
+
 def _mixes(recipes: list[Counter], n: int):
-    for mix in itertools.combinations_with_replacement(range(len(recipes)), n):
-        yield sum((recipes[i] for i in mix), Counter())
+    """Every multiset of n recipes as one aggregated Counter (built from counts, O(keys) per mix)."""
+    for counts in _compositions(n, len(recipes)):
+        y = Counter()
+        for c, r in zip(counts, recipes):
+            if c:
+                for k, m in r.items():
+                    y[k] += c * m
+        yield y
 
 
 def cloud_count(res: Mapping[str, float], recipes: list[Counter], table: ServiceTable,
                 max_mixes: int = 2000) -> int:
     """Largest N such that every mix of N pipelines packs on the pooled VMs.
 
-    Starts at the Any-Fit floor (certified for every mix) and steps up while
-    every mix of N + 1 packs (down-closed, so the first failure ends it). If a
-    step has more than ``max_mixes`` mixes, returns the certified count and
-    logs the fallback.
+    Starts at the Any-Fit floor (certified for every mix), gallops up and then
+    bisects; the predicate is down-closed, so the search is exact. A candidate
+    with more than ``max_mixes`` mixes counts as not certified: the result is
+    then the largest certified N within the mix budget and the fallback is
+    logged.
     """
     recipes = _maximal(recipes)
     res = {v: max(0.0, x) for v, x in res.items()}
     n = anyfit_floor(res, recipes, table)
     if not recipes:
         return 0
-    while True:
-        m = math.comb(n + len(recipes), len(recipes) - 1)
-        if m > max_mixes:
-            log.warning("cloud_count fallback: %d mixes at N=%d exceed %d; exporting %d", m, n + 1, max_mixes, n)
-            return n
-        if not all(_mix_packs(res, y, table) for y in _mixes(recipes, n + 1)):
-            return n
-        n += 1
+    capped = []
+
+    def ok(m: int) -> bool:
+        if math.comb(m + len(recipes) - 1, len(recipes) - 1) > max_mixes:
+            capped.append(m)
+            return False
+        return all(_mix_packs(res, y, table) for y in _mixes(recipes, m))
+
+    step = 1
+    while ok(n + step):
+        n += step
+        step *= 2
+    hi = n + step  # not certified
+    while hi - n > 1:
+        mid = (n + hi) // 2
+        if ok(mid):
+            n = mid
+        else:
+            hi = mid
+    if capped and min(capped) == n + 1:
+        log.warning("cloud_count fallback: %d mixes at N=%d exceed %d; exporting %d",
+                    math.comb(n + len(recipes), len(recipes) - 1), n + 1, max_mixes, n)
+    return n
 
 
 def packs(budgets: list[float], items: list[list[float]]) -> bool:
