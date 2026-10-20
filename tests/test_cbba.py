@@ -1,0 +1,220 @@
+"""V12: the CBBA baseline (07b V12; 15 section 3.3). Renau, Ullah and Hart (IEEE NCA 2025,
+doi 10.1109/NCA67271.2025.00020) adapt CBBA (Choi, Brunet and How, IEEE T-RO 25(4), 2009,
+doi 10.1109/TRO.2009.2022423) to resource selection: providers bid on independent tasks, all-to-all
+consensus. Here the agents are the edge brokers, the tasks the epoch's requests (each one route slice),
+the score v_i (1 - l_e(bundle + i) / d_i) under the same caps, menus and counts as the posted arm.
+"""
+
+import itertools
+import json
+import random
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from src.market import cbba as cb
+from src.market import routes
+from tests.test_route_admission import TOPO, federation, offered
+
+REF = Path(__file__).resolve().parent / "fixtures" / "renau2025_cbba"
+BIG = {"vm1": 3.0, "vm2": 3.0, "vm3": 10.0, "vm4": 10.0}
+
+
+def batch(view, reqs):
+    return type(view)(**{**view.__dict__, "bids": tuple(reqs)})
+
+
+def random_requests(rng, n):
+    out = []
+    for i in range(n):
+        out.append(offered(f"r{i}", template=rng.choice(list(routes.TEMPLATES)), origin=rng.choice(["E1", "E2"]),
+                           value=float(rng.randint(1, 10)), deadline_ms=rng.choice([600.0, 1500.0, 1e6]),
+                           sovereign=rng.random() < 0.3))
+    return out
+
+
+def assert_conflict_free(res):
+    owned = [t for b in res.bundles.values() for t in b]
+    assert len(owned) == len(set(owned))  # no task in two bundles
+    for t, a in res.winners.items():
+        assert (a is None) == all(t not in b for b in res.bundles.values())
+        assert a is None or t in res.bundles[a]
+
+
+# ----------------------------------------------------------------- engine
+
+
+def test_matches_known_small_instance():
+    # Hand-run (two agents, bundles of two, scores fall by a per-agent step with bundle size):
+    # round 1 A takes t1 (10) and t2 (6), B t1 (9) and t2 (6); consensus gives t1 and the t2 tie to A
+    # (lower index); B loses its first item and releases its bundle. Round 2 B outbids A on t2 (7 > 6)
+    # and adds t3 (5); A releases t2. Round 3 changes nothing.
+    base = {"A": {"t1": 10, "t2": 8, "t3": 3}, "B": {"t1": 9, "t2": 7, "t3": 6}}
+    step = {"A": 2, "B": 1}
+
+    def score(a, bundle, t):
+        return None if len(bundle) >= 2 else base[a][t] - step[a] * len(bundle)
+
+    res = cb.cbba(["A", "B"], ["t1", "t2", "t3"], score, max_rounds=10)
+    assert res.winners == {"t1": "A", "t2": "B", "t3": "B"}
+    assert res.bids == {"t1": 10, "t2": 7, "t3": 5}
+    assert res.converged and res.rounds == 3
+    assert_conflict_free(res)
+    # Release rule: A bids t1 (10) then t2 (8 - 3 = 5); B takes t1 (12). A's t2 bid assumed t1, so A
+    # releases t2 with t1 and rebids it from an empty bundle at 8 (keeping it would leave the stale 5).
+    tab = {("A", "t1"): 10, ("A", "t2"): 8, ("B", "t1"): 12}
+    res = cb.cbba(["A", "B"], ["t1", "t2"],
+                  lambda a, b, t: None if (a, t) not in tab or len(b) >= 2 else tab[a, t] - 3 * len(b))
+    assert res.winners == {"t1": "B", "t2": "A"} and res.bids == {"t1": 12, "t2": 8} and res.rounds == 3
+
+
+def _reference(instances, tmp_path):
+    """The authors' cbba() (Zenodo 10.5281/zenodo.16681840, verbatim) on fixed bid tables, under python -I
+    in a fresh directory; one interpreter for all instances (their module imports pandas)."""
+    run = tmp_path / "ref"
+    run.mkdir()
+    shutil.copy(REF / "sw_cbba.py", run)
+    (run / "sw_utilities.py").write_text("def is_available(requirement, ressource):\n"
+                                         "    return ressource['cpu'] >= requirement[0]\n")
+    script = tmp_path / "drive.py"
+    script.write_text(
+        "import json, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import sw_cbba\n"
+        "out = []\n"
+        "for bids, cap in json.loads(sys.argv[2]):\n"
+        "    sw_cbba.Agent.compute_bid = lambda self, t, bids=bids: bids[self.id][t]\n"
+        "    tasks = [dict(cpu=1, ram=0, storage=0, Location='None') for _ in bids[0]]\n"
+        "    agents = [sw_cbba.Agent(i, dict(cpu=cap, ram=0, storage=0, Discount=0.0), tasks)\n"
+        "              for i in range(len(bids))]\n"
+        "    out.append(sw_cbba.cbba(agents))\n"
+        "print(json.dumps(out))\n")
+    res = subprocess.run([sys.executable, "-I", str(script), str(run), json.dumps(instances)],
+                         cwd=run, capture_output=True, text=True, check=True)
+    return [{int(k): (None if v == -1 else v) for k, v in w.items()} for w in json.loads(res.stdout)]
+
+
+def test_matches_reference_on_small_instances(tmp_path):
+    """Oracle: the authors' code, offline. It applies only where its rules and standard CBBA coincide:
+    bundle-independent bids (theirs) and capacity that does not bind (their rebuild re-consumes the
+    resources of retained tasks every round). Bids are distinct, so no tie-break is exercised."""
+    rng = random.Random(12)
+    instances = []
+    for _ in range(25):
+        n_a, n_t = rng.randint(2, 4), rng.randint(1, 6)
+        vals = rng.sample(range(1, 100), n_a * n_t)
+        instances.append(([vals[a * n_t:(a + 1) * n_t] for a in range(n_a)], n_t))
+    for (bids, _), ref in zip(instances, _reference(instances, tmp_path)):
+        res = cb.cbba(list(range(len(bids))), list(range(len(bids[0]))), lambda a, b, t: float(bids[a][t]),
+                      max_rounds=20)
+        assert res.converged and res.winners == ref
+
+
+def test_converges_within_round_cap():
+    hosts, view, _ = federation(cap=BIG)
+    rng = random.Random(3)
+    for _ in range(20):
+        res = cb.CbbaAllocator(TOPO, max_rounds=8).run(batch(view, random_requests(rng, rng.randint(1, 14))))
+        assert res.converged and res.rounds <= 8
+        assert_conflict_free(res)
+    # Truncated at one round: not converged, still one winner per task inside its winner's bundle.
+    contested = [offered(f"r{i}", template="ran_entangled", origin=f"E{1 + i % 2}", value=10.0 - i) for i in range(4)]
+    res = cb.CbbaAllocator(TOPO, max_rounds=1).run(batch(view, contested))
+    assert res.rounds == 1 and not res.converged
+    assert_conflict_free(res)
+
+
+def test_converges_to_conflict_free_assignment():
+    hosts, view, _ = federation(cap=BIG)
+    rng = random.Random(4)
+    for _ in range(30):
+        reqs = random_requests(rng, rng.randint(0, 16))
+        alloc = cb.CbbaAllocator(TOPO)
+        out = alloc.allocate(batch(view, reqs))
+        res = alloc.last
+        assert res.converged
+        assert_conflict_free(res)
+        assert set(out) == {r.req_id for r in reqs}
+        for r in reqs:
+            route = out[r.req_id]
+            assert (route is None) == (res.winners[r.req_id] is None)
+            assert route is None or route.edge == res.winners[r.req_id]
+
+
+# ------------------------------------------------------------------ score
+
+
+def test_score_function_diminishing_marginal_gain():
+    """Choi et al.'s DMG condition (c_ij(b) >= c_ij(b + b')), on which convergence and the 50% bound rest."""
+    hosts, view, _ = federation(cap=BIG)
+    alloc = cb.CbbaAllocator(TOPO)
+    rng = random.Random(5)
+    neg = lambda c: -float("inf") if c is None else c
+    for _ in range(300):
+        reqs = random_requests(rng, 7)
+        i, rest = reqs[0], reqs[1:]
+        small = tuple(rng.sample(rest, rng.randint(0, 3)))
+        large = small + tuple(r for r in rest if r not in small and rng.random() < 0.5)
+        for e in TOPO.edges:
+            assert neg(alloc.score(view, e, small, i)) >= neg(alloc.score(view, e, large, i))
+    # Strict where the bundle loads the agent's VM: one more pipeline ahead lowers the bid.
+    r = offered("x", deadline_ms=2000.0)
+    assert alloc.score(view, "E1", (offered("y"),), r) < alloc.score(view, "E1", (), r)
+
+
+test_score_has_diminishing_marginal_gains = test_score_function_diminishing_marginal_gain  # 07b:197 name
+
+
+def test_respects_sovereignty_caps_and_capacity():
+    hosts, view, _ = federation()  # one cb and one eo slot per edge
+    reqs = ([offered(f"s{i}", origin="E1", sovereign=True, value=50.0 + i) for i in range(3)]
+            + [offered(f"f{i}", template="ran_entangled", origin="E2", value=10.0 + i) for i in range(3)]
+            + [offered("late", template="ran_entangled", origin="E1", value=99.0, deadline_ms=100.0)])
+    alloc = cb.CbbaAllocator(TOPO)
+    out = alloc.allocate(batch(view, reqs))
+    assert all(out[f"s{i}"] is None or out[f"s{i}"].edge == "E1" for i in range(3))  # residency cap
+    assert out["s2"] is not None and out["s2"].edge == "E1"  # the highest sovereign bid wins E1's cb slot
+    assert out["late"] is None  # no route meets 100 ms
+    used = {}
+    for route in out.values():
+        if route is not None:
+            used[route.blocks[0]] = used.get(route.blocks[0], 0) + 1
+    assert all(n <= view.counts[b] for b, n in used.items())
+    assert used == {("E1", "cb"): 1, ("E1", "eo"): 1, ("E2", "eo"): 1}
+    # GOV0 lifts the cap: E2's cb slot then goes to a sovereign request from E1.
+    out0 = cb.CbbaAllocator(TOPO, gov0=True).allocate(batch(view, reqs))
+    assert any(out0[f"s{i}"] is not None and out0[f"s{i}"].edge == "E2" for i in range(3))
+
+
+# ------------------------------------------------------------ reservation
+
+
+def test_runs_through_reserve_route():
+    hosts, view, _ = federation()
+    reqs = [offered("a", value=5.0), offered("b", template="ran_entangled", origin="E2", value=3.0)]
+    clr = cb.CbbaAllocator(TOPO).clear(batch(view, reqs), hosts)
+    by = {d.req_id: d for d in clr.decisions}
+    assert by["a"].route_id == "cqi_chain/E1/E1/cb" and by["b"].route_id == "ran_entangled/E2/E2/eo"
+    assert by["a"].stage_vms and by["a"].price_paid is None  # no payments in CBBA
+    assert "a" in hosts["E1"].live[("E1", "cb")] and "a" in hosts["C"].live[("C", "all")]
+    assert hosts["E1"].budget[("E1", "cb")] == 0 and hosts["E2"].budget[("E2", "eo")] == 0
+    assert not any(h._holds for h in hosts.values())
+    assert clr.refusals == 0 and clr.converged and clr.control_ms >= 0 and clr.messages > 0
+
+
+def test_cloud_refusal_returns_task_to_consensus():
+    hosts, view, _ = federation()
+    hosts["C"].budget[("C", "all")] = 1  # C has one slot left; CBBA does not see it (no shared constraint)
+    reqs = [offered("a", value=9.0), offered("b", origin="E2", value=8.0)]
+    clr = cb.CbbaAllocator(TOPO).clear(batch(view, reqs), hosts)
+    by = {d.req_id: d for d in clr.decisions}
+    assert by["a"].route_id == "cqi_chain/E1/E1/cb"
+    # b won E2 in the first consensus, C refused it, the next consensus re-offered it with E2's route
+    # excluded; E1's cb slot is taken, so it ends unassigned.
+    assert clr.refusals == 1 and clr.passes == 2
+    assert by["b"].route_id is None and by["b"].reject_reason == "capacity"
+    assert hosts["E2"].budget[("E2", "cb")] == 1  # the edge hold was aborted
+    assert not any(h._holds for h in hosts.values())
