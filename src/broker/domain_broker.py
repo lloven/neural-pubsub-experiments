@@ -81,7 +81,7 @@ from src.workload.schedules import DynamicEvent, OfferedRequest
 
 log = logging.getLogger(__name__)
 
-BATCHED = ("exact", "cbba")  # arms that hold epoch-k arrivals to tick k + 1
+BATCHED = ("exact", "cbba", "hormone")  # arms that hold epoch-k arrivals to tick k + 1
 
 
 # ------------------------------------------------------------------ topology
@@ -214,14 +214,13 @@ class DomainConfig:
     light_s_per_demand: float = DEFAULT_LIGHT_S_PER_DEMAND
     cbba_max_rounds: int = DEFAULT_MAX_ROUNDS
     cbba_parallelism: float = 1.0
+    hba_seed: int = 0  # HBA: the shared consensus-disturbance seed; edge i draws its pods from hba_seed + 1 + i
     http_timeout_s: float = 10.0
     dispatch_timeout_s: float = 120.0
 
     def __post_init__(self) -> None:
         if self.domain not in self.topology.edges and self.domain not in self.topology.clouds:
             raise ValueError(f"domain {self.domain!r} is not in the topology")
-        if self.flags.allocator == "hormone":
-            raise ValueError("ALLOCATOR=hormone is not built")
 
     @property
     def role(self) -> str:
@@ -246,7 +245,8 @@ class DomainConfig:
                 "rtt_k": self.rtt_k, "rtt_probes": self.rtt_probes, "onset": self.onset,
                 "max_factor": self.max_factor, "ttl_s": self.ttl_s, "count_budget_s": self.count_budget_s,
                 "device_s_per_demand": self.device_s_per_demand, "light_s_per_demand": self.light_s_per_demand,
-                "cbba_max_rounds": self.cbba_max_rounds, "cbba_parallelism": self.cbba_parallelism}
+                "cbba_max_rounds": self.cbba_max_rounds, "cbba_parallelism": self.cbba_parallelism,
+                "hba_seed": self.hba_seed}
 
 
 # ------------------------------------------------------------------ hosts as the market code sees them
@@ -427,6 +427,7 @@ class DomainBroker:
         # CBBA
         self._cbba_in: dict[tuple, dict] = {}
         self._cbba_cv = threading.Condition()
+        self._hba = None  # HBA: this agent's allocator (pools, hormone, generators persist across epochs)
         self._stopped = False
 
     # -------------------------------------------------------------- plumbing
@@ -527,9 +528,9 @@ class DomainBroker:
         if self.flags.allocator == "exact":
             self.ingress._held += [adm.HeldArrival(f, self.now(), k) for f in due]
             await self._exa_ingress(k - 1)
-        elif self.flags.allocator == "cbba":
+        elif self.flags.allocator in ("cbba", "hormone"):
             self.ingress._held += [adm.HeldArrival(f, self.now(), k) for f in due]
-            await self._cbba_epoch(k - 1)
+            await (self._cbba_epoch(k - 1) if self.flags.allocator == "cbba" else self._hba_epoch(k - 1))
         else:
             for f in due:
                 await self._decide(f)
@@ -1045,9 +1046,19 @@ class DomainBroker:
         try:
             clr, view, alloc = await self._thread(self._cbba_sync, k, own)
             decided = {d.req_id: d for d in clr.decisions}
+            self._control("cbba", clr, rounds=clr.rounds, passes=clr.passes, converged=clr.converged,
+                          refusals=clr.refusals)
         except (TimeoutError, httpx.HTTPError) as exc:
             log.warning("%s: CBBA for epoch %d failed: %s", self.domain, k, exc)
             view, alloc, decided = self.view(epoch=k + 1), self._cbba_allocator(), {}
+        self._log_batched(held, own, view, alloc, decided)
+
+    def _control(self, arm: str, clr, **kw) -> None:
+        if self._rec is not None:
+            self._rec.control.update(arm=arm, control_ms=clr.control_ms, messages=clr.messages, **kw)
+
+    def _log_batched(self, held, own, view, alloc, decided) -> None:
+        """Log and launch a batched baseline's epoch: every held item once, with its snapshot menu."""
         for h, item in zip(held, own):
             frag = item if isinstance(item, adm.Fragment) else None
             probe = adm._probe(_req(item), frag, h.t_arrival, h.request.deadline_ms)
@@ -1082,28 +1093,65 @@ class DomainBroker:
             view, alloc
 
     def _cbba_exchange(self, k: int, key: str, msg):
+        return self._exchange("/cbba/round", k, key, msg)
+
+    def _exchange(self, path: str, k: int, key: str, msg):
         """Send ``msg`` to every other edge agent and wait for theirs (all-to-all, one message per agent per key)."""
         others = [d for d in self.peers if d in self.topology.edges]
         body = {"epoch": k, "key": key, "agent": self.domain, "msg": msg}
         for d in others:
-            self._call_sync(self.url_of(d), "/cbba/round", body)
+            self._call_sync(self.url_of(d), path, body)
         end = time.monotonic() + self.config.http_timeout_s
         with self._cbba_cv:
-            while not all((k, key, d) in self._cbba_in for d in others):
+            while not all((path, k, key, d) in self._cbba_in for d in others):
                 left = end - time.monotonic()
                 if left <= 0:
-                    raise TimeoutError(f"CBBA {k}/{key}: no message from {[d for d in others if (k, key, d) not in self._cbba_in]}")
+                    missing = [d for d in others if (path, k, key, d) not in self._cbba_in]
+                    raise TimeoutError(f"{path} {k}/{key}: no message from {missing}")
                 self._cbba_cv.wait(left)
-            out = {d: self._cbba_in.pop((k, key, d)) for d in others}
+            out = {d: self._cbba_in.pop((path, k, key, d)) for d in others}
         out[self.domain] = msg
         return out
 
-    def cbba_message(self, body: Mapping) -> None:
+    def cbba_message(self, body: Mapping, path: str = "/cbba/round") -> None:
         if self.config.role != "edge":
-            raise HTTPException(409, f"{self.domain} is not a CBBA agent")
+            raise HTTPException(409, f"{self.domain} is not an edge agent")
         with self._cbba_cv:
-            self._cbba_in[(body["epoch"], body["key"], body["agent"])] = body["msg"]
+            self._cbba_in[(path, body["epoch"], body["key"], body["agent"])] = body["msg"]
             self._cbba_cv.notify_all()
+
+    # -------------------------------------------------------------- HBA (Wu and Schranz; rounds over HTTP)
+
+    async def _hba_epoch(self, k: int) -> None:
+        """Tick k + 1 at an edge agent: CBRA rows and hormone diffusion with the other edges over
+        ``POST /hba/round``; this ingress's own held epoch-k pods scheduled by (75)-(76) and reserved under tag k + 1
+        (remaining deadlines, as CBBA)."""
+        if k < 0:
+            return
+        t_clear = self.config.clock.start(k + 1)
+        held = self.ingress.take(k)
+        own = [_remaining(h.request, 1000 * (t_clear - h.t_arrival)) for h in held]
+        view = dataclasses.replace(self.view(epoch=k + 1), bids=tuple(own))
+        alloc = self._hba_allocator()
+        try:
+            clr = await self._thread(alloc.clear, view, self._hosts(), me=self.domain,
+                                     exchange=lambda key, m: self._exchange("/hba/round", k, key, m))
+            decided = {d.req_id: d for d in clr.decisions}
+            self._control("hormone", clr, cbra_steps=clr.cbra_steps, cc=clr.cc, refusals=clr.refusals)
+        except (TimeoutError, httpx.HTTPError) as exc:
+            log.warning("%s: HBA for epoch %d failed: %s", self.domain, k, exc)
+            decided = {}
+        self._log_batched(held, own, view, alloc, decided)
+
+    def _hba_allocator(self):
+        if self._hba is None:
+            from src.market.hba import HbaAllocator
+
+            c = self.config
+            i = list(self.topology.edges).index(self.domain)
+            self._hba = HbaAllocator(self.topology, c.capacity_s, seed=c.hba_seed + 1 + i, gov0=self.flags.gov0,
+                                     fed0=self.flags.fed0, consensus_seed=c.hba_seed)
+        return self._hba
 
     # -------------------------------------------------------------- app
 
@@ -1234,6 +1282,11 @@ class DomainBroker:
         @app.post("/cbba/round")
         def cbba_round(body: dict) -> dict:
             broker.cbba_message(body)
+            return {"status": "ok"}
+
+        @app.post("/hba/round")
+        def hba_round(body: dict) -> dict:
+            broker.cbba_message(body, "/hba/round")
             return {"status": "ok"}
 
         return app

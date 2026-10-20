@@ -56,10 +56,11 @@ def test_revocation_skips_the_stage_at_its_host(tmp_path):
     asyncio.run(go())
 
 
-@pytest.mark.parametrize("arm", ["DEP", "EXA", "CBBA"])
+@pytest.mark.parametrize("arm", ["DEP", "EXA", "CBBA", "HBA"])
 def test_append_bids_next_epoch_on_one_route_menu(tmp_path, arm):
     async def go():
-        flags = {"DEP": Flags(), "EXA": Flags(allocator="exact"), "CBBA": Flags(allocator="cbba")}[arm]
+        flags = {"DEP": Flags(), "EXA": Flags(allocator="exact"), "CBBA": Flags(allocator="cbba"),
+                 "HBA": Flags(allocator="hormone")}[arm]
         fed = Fed(tmp_path, flags=flags, device_s=0.05)
         await fed.start()
         await fed.tick(0)
@@ -68,6 +69,7 @@ def test_append_bids_next_epoch_on_one_route_menu(tmp_path, arm):
             await fed.tick(1)  # r1 is cleared at tick 1 and admitted under tag 1
         k = 0 if arm == "DEP" else 1
         assert "r1" in fed.brokers["E1"].pipelines
+        edge = fed.brokers["E1"].pipelines["r1"].route.edge  # HBA's start agent is a draw: either edge
         dag = routes.TEMPLATES["cqi_chain"]()
         last = dag.get_stage("smo_report")
         new = dataclasses.replace(last, id="smo_report_app", metadata=dict(last.metadata))
@@ -85,10 +87,10 @@ def test_append_bids_next_epoch_on_one_route_menu(tmp_path, arm):
         recs = read_run(tmp_path)
         line = "exa" if arm == "EXA" else "E1"
         bid = next(r for r in recs if r.domain == line and any(a.req_id == "r1.a" for a in r.arrivals))
-        assert bid.epoch == (k + 1 if arm == "DEP" else k + 2)  # EXA and CBBA clear epoch-(k+1) bids at tick k + 2
+        assert bid.epoch == (k + 1 if arm == "DEP" else k + 2)  # EXA, CBBA and HBA clear epoch-(k+1) bids at tick k + 2
         a = next(a for a in bid.arrivals if a.req_id == "r1.a")
         assert a.parent_id == "r1" and [s.id for s in a.stages] == ["smo_report_app"]
-        assert [m.route_id for m in a.menu] == ["cqi_chain/E1/E1/frag"] and a.menu[0].blocks == (("C", "all"),)
+        assert [m.route_id for m in a.menu] == [f"cqi_chain/E1/{edge}/frag"] and a.menu[0].blocks == (("C", "all"),)
         c = next(r for r in recs if r.domain == "C" and r.epoch == bid.epoch)
         assert len(c.recipes[("C", "all")]) == 2  # the fragment recipe joined C's block at that tick
 

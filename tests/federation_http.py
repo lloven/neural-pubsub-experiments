@@ -114,7 +114,8 @@ def offered(rid, template="cqi_chain", origin="E1", value=100.0, deadline_ms=1e6
 TEMPLATES = list(routes.TEMPLATES)
 
 
-ARMS = {"DEP": Flags(), "EXA": Flags(allocator="exact"), "CBBA": Flags(allocator="cbba")}
+ARMS = {"DEP": Flags(), "EXA": Flags(allocator="exact"), "CBBA": Flags(allocator="cbba"),
+        "HBA": Flags(allocator="hormone")}
 
 
 async def drive(fed: Fed, *, epochs: int, per_epoch: int, seed: int = 0, drain_each: bool = True) -> list:

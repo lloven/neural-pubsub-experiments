@@ -227,6 +227,17 @@ def test_submit_to_dispatch_end_to_end_in_process(tmp_path, arm):
         assert "tasks" in keys and any(x.endswith("/r2") for x in keys) and any("outcome" in x for x in keys)
     else:
         assert not fed.router.calls(path="/cbba/round")
+    if arm == "HBA":  # pool rows and hormone diffusion over HTTP, both directions; replicas agree
+        for a, b in (("e1", "E2"), ("e2", "E1")):
+            keys = {m["key"] for m in fed.router.calls(a, "/hba/round") if m["agent"] == b}
+            assert {"r0", "h"} <= keys
+        e1, e2 = (fed.brokers[d]._hba for d in ("E1", "E2"))
+        assert e1.H == pytest.approx(e2.H) and e1.r == pytest.approx(e2.r) and e1.H.sum() > 0
+    else:
+        assert not fed.router.calls(path="/hba/round")
+    if arm in ("CBBA", "HBA"):  # the control plane's cost per epoch on the edge lines
+        ctl = [r.control for r in recs if r.domain in ("E1", "E2") and r.control]
+        assert len(ctl) >= 2 * 29 and all(c["control_ms"] >= 0 and c["messages"] > 0 for c in ctl)
 
 
 @pytest.mark.parametrize("arm", list(ARMS))
