@@ -42,8 +42,27 @@ def test_prices_fixed_within_epoch():
     assert hosts["C"].prices == p0
     assert view.prices[("C", "all")] == p0[("C", "all")]
     rec = hosts["C"].tick(1)
-    # Next tick: used = 3 admitted, unreleased pipelines in C, full = the exported count.
+    # Next tick: used = 3 admitted, unreleased pipelines in C, full = used + the exported count.
     assert rec.used[("C", "all")] == 3
-    u = 3 / rec.export[("C", "all")]
+    u = 3 / rec.full[("C", "all")]
     assert rec.prices[("C", "all")] == pytest.approx(p0[("C", "all")] / (1 - u))
     assert hosts["C"].prices[("C", "all")] > p0[("C", "all")]
+
+
+def test_utilisation_uses_used_plus_export():
+    # Corrected R-4 (12-PLAN V5 ruling 1): the export is already net of committed work, so
+    # full = used + exported count at the epoch-start snapshot and u = used / full.
+    hosts, view, _ = federation(cap={"vm1": 50.0, "vm2": 0.7, "vm3": 1.0, "vm4": 1.0})
+    c0 = hosts["C"].counts[("C", "all")]
+    p0 = hosts["C"].prices[("C", "all")]
+    n = c0 // 2  # half of C's room admitted: the next tick exports about as many slots as are used
+    for i in range(n):
+        assert hosts["E1"].admit(offered(f"h{i}"), view, hosts)[1].route_id is not None
+    rec = hosts["C"].tick(1)
+    b = ("C", "all")
+    assert rec.used[b] == n
+    assert rec.full[b] == n + rec.export[b]
+    u = n / rec.full[b]
+    assert 0.3 < u < 0.7
+    assert rec.prices[b] == pytest.approx(p0 / (1 - u))
+    assert rec.prices[b] < pricing.DEFAULT_MAX_FACTOR * p0  # not at the cap at half load

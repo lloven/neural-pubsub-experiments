@@ -2,8 +2,8 @@
 
 One congestion-indexed price per exported block, computed once per epoch at
 the tick from the epoch-start snapshot and held for the epoch (F-1):
-``used`` = admitted, unreleased pipelines in the block, ``full`` = the block's
-exported count. Prices are in calibrated service-seconds (K-1); a route is
+``used`` = admitted, unreleased pipelines in the block, ``full`` = used + the
+block's exported count (the export is already net of committed work). Prices are in calibrated service-seconds (K-1); a route is
 ONE item whose price is the sum of the block prices along it.
 """
 

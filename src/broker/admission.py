@@ -2,8 +2,9 @@
 
 Each domain host owns its blocks. At tick k it computes its export (C_v - O_v,
 ``cloud_count`` under a 150 ms budget with an exact/fallback flag), its block
-prices (R-4: ``used`` = admitted, unreleased pipelines in the block, ``full`` =
-the exported count) and opens the epoch-k budget = the count.
+prices (R-4 as corrected: ``used`` = admitted, unreleased pipelines in the
+block, ``full`` = used + the exported count, u = used / full)
+and opens the epoch-k budget = the count.
 
 F-1: a hold decrements the budget; only the abort of an uncommitted hold (or
 its ttl lapse) restores it; a completion frees O_v for the next export and
@@ -88,14 +89,15 @@ class DomainHost:
         counts, exact = domain_export_flagged(self.domain, self.topology, self.capacity, self.work, self.recipes,
                                               self._s, weights, time_budget_s=self.count_budget_s)
         used = {b: len(self.live[b]) for b in self.blocks}
-        prices = {b: block_price(unit_cost(self.recipes.get(b, []), self._s, self.vms), used[b], counts[b],
+        full = {b: used[b] + counts[b] for b in self.blocks}  # the export is net of committed work (R-4)
+        prices = {b: block_price(unit_cost(self.recipes.get(b, []), self._s, self.vms), used[b], full[b],
                                  self.onset, self.max_factor) for b in self.blocks}
         self.epoch, self.counts, self.budget, self.prices = epoch, counts, dict(counts), prices
         return EpochRecord(
             run_id=self.run_id, domain=self.domain, epoch=epoch, t_tick=self.now(), epoch_s=self.epoch_s,
             capacity_s=dict(self.capacity), outstanding_s={v: self.work.outstanding(v) for v in self.vms},
             residuals_s=residuals(self.capacity, self.work), service_s=self._s, recipes=self.recipes,
-            export=counts, prices=prices, used=used, export_exact=exact, weights=tuple(weights))
+            export=counts, full=full, prices=prices, used=used, export_exact=exact, weights=tuple(weights))
 
     # ------------------------------------------------------------ two phase
 

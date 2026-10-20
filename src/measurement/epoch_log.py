@@ -93,7 +93,7 @@ class EpochRecord:
     service_s: dict[str, dict[StageKey, float]] = field(default_factory=dict)  # s-hat per VM and key
     recipes: dict[Block, list[Counter]] = field(default_factory=dict)
     export: dict[Block, int] = field(default_factory=dict)
-    full: dict[Block, int] = field(default_factory=dict)              # count at zero committed work
+    full: dict[Block, int] = field(default_factory=dict)              # R-4: used + export at the tick
     prices: dict[Block, float] = field(default_factory=dict)
     used: dict[Block, int] = field(default_factory=dict)              # R-4: admitted, unreleased pipelines at the tick
     export_exact: dict[Block, bool] = field(default_factory=dict)     # False = certified fallback (time or mix budget)
