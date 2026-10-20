@@ -25,6 +25,14 @@ becomes cloud-bound. A revocation (``revoke_stage``) skips one remaining
 stage (``skip_stage``: its successors take its predecessor's output); the
 stage leaves O_v at once, the slot stays held, the epoch budget does not move,
 and the release is logged on the next tick's line.
+
+Ablation switches (V10; 15 section 3.3) come from the host's ``Flags``: MKT0
+picks with ``CapacityFirstFitAllocator`` and charges no price; FED0 offers the
+origin route only and the ingress prices C at C's logged reserve; LED0 admits
+against the tick-k count with no hold and no decrement; GOV0 drops the caps
+from the menus (``would_be_violations`` counts what they would have refused);
+PX0 holds every block at its first tick's reserve price for the whole run.
+Each tick line records the flags and the reserve prices.
 """
 
 from __future__ import annotations
@@ -38,7 +46,13 @@ from typing import Callable, Mapping
 
 from src.broker.route_dispatch import segments
 from src.market import exact
-from src.market.allocators import REJECT_REASONS, EpochView, PostedAllocator  # noqa: F401 (re-export)
+from src.market.ablation import Flags
+from src.market.allocators import (  # noqa: F401 (re-export)
+    REJECT_REASONS,
+    CapacityFirstFitAllocator,
+    EpochView,
+    PostedAllocator,
+)
 from src.market.export import (
     CommittedWork,
     ServiceTable,
@@ -146,7 +160,8 @@ class DomainHost:
                  recipes: Mapping, *, tokens_per_demand: float, onset: float = 0.0,
                  max_factor: float = DEFAULT_MAX_FACTOR, count_budget_s: float | None = CLOUD_COUNT_BUDGET_S,
                  ttl_s: float = DEFAULT_TTL_S, now: Callable[[], float] = time.time, run_id: str = "",
-                 epoch_s: float = 2.0) -> None:
+                 epoch_s: float = 2.0, flags: Flags = Flags()) -> None:
+        self.flags = flags
         edge = domain in topology.edges
         self.domain, self.topology = domain, topology
         self.vms = (topology.edges[domain].vm,) if edge else tuple(topology.clouds[domain].vms)
@@ -167,6 +182,8 @@ class DomainHost:
         self.counts: dict[Block, int] = {}
         self.budget: dict[Block, int] = {}
         self.prices: dict[Block, float] = {}
+        self.reserve_prices: dict[Block, float] = {}
+        self._px0: dict[Block, float] | None = None  # PX0: the first tick's reserve, held for the run
         self._s: dict = {}
 
     # ------------------------------------------------------------------ tick
@@ -183,17 +200,22 @@ class DomainHost:
                                               self._s, weights, time_budget_s=self.count_budget_s)
         used = {b: len(self.live[b]) for b in self.blocks}
         full = {b: used[b] + counts[b] for b in self.blocks}  # the export is net of committed work (R-4)
-        prices = {b: block_price(unit_cost(recipes.get(b, []), self._s, self.vms), used[b], full[b],
-                                 self.onset, self.max_factor) for b in self.blocks}
+        reserve = {b: unit_cost(recipes.get(b, []), self._s, self.vms) for b in self.blocks}  # g = 1 at u = 0
+        if self.flags.px0:
+            reserve = self._px0 = self._px0 or reserve
+            prices = dict(reserve)
+        else:
+            prices = {b: block_price(reserve[b], used[b], full[b], self.onset, self.max_factor) for b in self.blocks}
         released, self._released = self._released, []
         self.epoch, self.counts, self.budget, self.prices = epoch, counts, dict(counts), prices
+        self.reserve_prices = reserve
         self.t_tick = self.now()
         return EpochRecord(
             run_id=self.run_id, domain=self.domain, epoch=epoch, t_tick=self.t_tick, epoch_s=self.epoch_s,
             capacity_s=dict(self.capacity), outstanding_s={v: self.work.outstanding(v) for v in self.vms},
             residuals_s=residuals(self.capacity, self.work), service_s=self._s, recipes=recipes,
             export=counts, full=full, prices=prices, used=used, export_exact=exact, weights=tuple(weights),
-            releases=released)
+            releases=released, flags=self.flags.record(), reserve_prices=dict(reserve))
 
     # ------------------------------------------------------------ two phase
 
@@ -209,6 +231,12 @@ class DomainHost:
     def reserve(self, block: Block, req_id: str, tag: int) -> tuple[str | None, str | None]:
         if tag != self.epoch:
             return None, EPOCH_SKEW
+        if self.flags.led0:  # no hold and no within-epoch decrement: the tick-k count only
+            if self.counts.get(block, 0) <= 0:
+                return None, "capacity"
+            hid = f"{self.domain}/{next(self._ids)}"
+            self._holds[hid] = _Hold(block, req_id, float("inf"))
+            return hid, None
         if self.budget_of(block) <= 0:
             return None, "capacity"
         self.budget[block] -= 1
@@ -223,7 +251,7 @@ class DomainHost:
     def abort(self, hid: str) -> None:
         """Restore the budget of an uncommitted hold; a no-op for a committed or dropped one."""
         h = self._holds.pop(hid, None)
-        if h is not None:
+        if h is not None and not self.flags.led0:
             self.budget[h.block] += 1
 
     def commit(self, hid: str, stages) -> dict[str, str] | None:
@@ -273,8 +301,10 @@ class DomainHost:
     # --------------------------------------------------------- coordinator
 
     def admit(self, request, view: EpochView, hosts: Mapping[str, "DomainHost"], *, gov0: bool = False,
-              fed0: bool = False, allocator: PostedAllocator | None = None) -> tuple[Arrival, Decision]:
+              fed0: bool = False, allocator=None) -> tuple[Arrival, Decision]:
         """Posted admission of one arrival (a request or a ``Fragment``) at its origin edge, under the view's tag."""
+        gov0, fed0 = gov0 or self.flags.gov0, fed0 or self.flags.fed0
+        allocator = allocator or (CapacityFirstFitAllocator() if self.flags.mkt0 else PostedAllocator())
         request, frag = _unwrap(request, view.epoch)
         if request.origin != self.domain:
             raise ValueError(f"{request.req_id} originates at {request.origin}, not {self.domain}")
@@ -285,15 +315,21 @@ class DomainHost:
             menu = view.menu(probe, admissible_routes(request, self.topology, gov0=gov0, fed0=fed0))
             uncapped = view.menu(probe, admissible_routes(request, self.topology, gov0=True, fed0=fed0))
         arrival = dataclasses.replace(probe, menu=[MenuEntry(route_id(r), r.blocks) for r in menu])
-        route, why = (allocator or PostedAllocator()).choose(probe, menu, view, uncapped)
+        route, why = allocator.choose(probe, menu, view, uncapped)
         age = view.price_age_ms(route.domains if route else {b[0] for r in menu for b in r.blocks}, self.now())
         if route is not None:
             stages = _route_stages(route, request, frag)
             stage_vms, why = reserve_route(route, request.req_id, view.epoch, hosts, stages)
             if why is None:
-                return arrival, Decision(request.req_id, route_id(route), route_price(route, view.prices), None, None,
-                                         stage_vms, age)
+                paid = route_price(route, view.prices) if allocator.priced else None
+                return arrival, Decision(request.req_id, route_id(route), paid, None, None, stage_vms, age)
         return arrival, Decision(request.req_id, None, None, None, why, price_age_ms=age)
+
+
+def would_be_violations(arrivals, decisions) -> int:
+    """GOV0's count: sovereign arrivals admitted on a route whose edge is not their origin (15 section 3.3)."""
+    sov = {a.req_id: a.origin for a in arrivals if a.sovereign}
+    return sum(1 for d in decisions if d.route_id and d.req_id in sov and d.route_id.split("/")[2] != sov[d.req_id])
 
 
 def reserve_route(route: Route, req_id: str, epoch: int, hosts: Mapping[str, DomainHost],
@@ -325,6 +361,9 @@ def epoch_view(hosts: Mapping[str, DomainHost], topology: Topology, table: Servi
         raise ValueError(f"hosts are in different epochs: {sorted(epochs)}")
     counts = {b: n for h in hosts.values() for b, n in h.counts.items()}
     prices = {b: p for h in hosts.values() for b, p in h.prices.items()}
+    for d, h in hosts.items():  # FED0: no Export exchange, so the ingress prices C at C's logged reserve
+        if h.flags.fed0 and d in topology.clouds:
+            prices.update(h.reserve_prices)
     kw.setdefault("price_t", {d: h.t_tick for d, h in hosts.items()})
     return EpochView.snapshot(epochs.pop(), counts, prices, topology, table, rtt_min_s, tokens_per_demand, **kw)
 
@@ -404,6 +443,8 @@ async def exact_clear(epoch: int, held: list[HeldArrival], hosts: Mapping[str, D
     Each menu uses the remaining deadline, batching wait included (F-12); the logged
     arrival carries that remaining deadline, so the menu replays from the record.
     """
+    gov0 = gov0 or any(h.flags.gov0 for h in hosts.values())
+    fed0 = fed0 or any(h.flags.fed0 for h in hosts.values())
     tag = epoch + 1
     ready = await await_tick(hosts, tag, exa_wait_s(delta_s) if wait_s is None else wait_s, poll_s)
     counts = {b: (h.counts[b] if d in ready else 0) for d, h in hosts.items() for b in h.blocks}
