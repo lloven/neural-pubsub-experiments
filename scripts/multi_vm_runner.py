@@ -614,6 +614,8 @@ _RSYNC_EXCLUDES = [
     # deploy replaced the remote log with an April snapshot and silently
     # destroyed entries that had been verified present hours earlier.
     "OPERATIONS_LOG.md",
+    # The laptop's capacity fixtures (local smoke only); the VMs' files come from the 5GTN bench.
+    "deploy/local/capacity",
 ]
 #: The S-2 bench writes deploy/capacity/<vm>.json ON the VM. Protected, not
 #: excluded (V13 ruling 1): --delete never removes the VM's files, and the
@@ -786,20 +788,20 @@ V2_BROKER_CONTAINER = "nps-v2-broker"
 GEN_CONTAINERS = ("npubsub-gen-E1", "npubsub-gen-E2")   # one per-edge generator per edge VM
 
 
-def v2_broker_cmd(vm: str) -> str:
-    """The v2 broker's command line on *vm*: the one place to adjust when stream A's CLI is fixed."""
-    # ponytail: placeholder CLI (12-PLAN V4c, stream A); swap in the exact flags when they are reported.
-    return f"python -m src.broker.domain_broker --vm {vm}"
+def v2_broker_cmd(vm: str, run_id: str, results_subdir: str) -> str:
+    """The v2 broker's command line on *vm* (stream A's CLI): peers from deploy/topology.yaml at the env file's
+    VMn_IP and BROKER_PORT; capacity files and models.yaml from deploy/; epoch logs into the run directory."""
+    return f"python -m src.broker.domain_broker --vm {vm} --run-dir /results/{results_subdir}/{run_id} --run-id {run_id}"
 
 
-def _v2_broker_launch(vm: VMConfig, env_parts: list[str]) -> str:
+def _v2_broker_launch(vm: VMConfig, env_parts: list[str], run_id: str, results_subdir: str) -> str:
     """docker run of ``v2_broker_cmd`` with the VM's env file, the run's env and the deploy files."""
     env = "".join(f"-e {p} " for p in env_parts)
     return (f"cd {REMOTE_PROJECT_DIR} && (docker rm -f {V2_BROKER_CONTAINER} 2>/dev/null || true) && "
             f"mkdir -p results && docker run -d --name {V2_BROKER_CONTAINER} --network=host "
             f"--user $(id -u):$(id -g) --env-file deploy/{vm.env_file} {env}"
             f"-v $PWD/deploy:/app/deploy:ro -v $PWD/results:/results --entrypoint '' "
-            f"neural-pubsub:latest {v2_broker_cmd(vm.name)}")
+            f"neural-pubsub:latest {v2_broker_cmd(vm.name, run_id, results_subdir)}")
 
 
 def start_cluster(
@@ -813,13 +815,16 @@ def start_cluster(
     oracle_mode: bool = False,
     oracle_sharded_mode: bool = False,
     v2: bool = False,
+    run_id: str | None = None,
+    results_subdir: str = "market",
     dry_run: bool = False,
 ) -> None:
     """Start compose stacks on all VMs.
 
     ``v2`` (the DomainBroker arms): each broker VM of deploy/topology.yaml
     (vm1, vm2, vm3; none on vm4) runs ``v2_broker_cmd`` in its own container
-    instead of the compose ``broker`` service; workers still come from compose.
+    instead of the compose ``broker`` service, logging to ``results/<results_subdir>/<run_id>``; workers still
+    come from compose.
 
     When ``oracle_mode`` is True, only VM1 runs a broker. VM2-4 run
     workers only, all registering with VM1's broker. This implements
@@ -841,6 +846,8 @@ def start_cluster(
         raise ValueError(
             "oracle_mode and oracle_sharded_mode are mutually exclusive."
         )
+    if v2 and not run_id:
+        raise ValueError("v2 brokers need the run_id: they write the epoch logs into its run directory")
 
     owner = _broker_vm_names()
     domain_of = _vm_domains()
@@ -916,7 +923,7 @@ def start_cluster(
         # Every service named, so a compose file that declares more workers
         # than N_w (it declares the band's 11) never starts them.
         if v2 and has_broker:
-            _exec(vm, _v2_broker_launch(vm, env_parts), dry_run=dry_run)
+            _exec(vm, _v2_broker_launch(vm, env_parts, run_id, results_subdir), dry_run=dry_run)
         services = (["broker"] if has_broker and not v2 else []) \
             + (["inference"] if endpoint else []) + worker_services(vm)
         cmd = (
@@ -1128,7 +1135,8 @@ ARMS: dict[str, dict[str, str]] = {
     "LED0": {"RESERVATION_LEDGER": "off"},
     "GOV0": {"GOVERNANCE": "off"},
     "PX0": {"PRICES": "fixed"},
-    "SL": {"ARM": "SL"},
+    "SL2": {"ARM": "SL2"},  # the v2 stage-level arm on the DomainBroker
+    "SL": {"ARM": "SL"},    # the v1-path SL, development only
 }
 
 
@@ -1279,8 +1287,14 @@ def run_single(
             raise ValueError(f"arm {arm} sets {k}={v}, extra_env has {extra_env[k]!r}")
         extra_env[k] = v
     flags = Flags.from_env(extra_env)
+    # v2 knobs (V4c ruling 5): the HBA consensus seed defaults to the run's seed, CBBA's to the broker's defaults.
+    knobs = {}
+    if v2:
+        from src.market.cbba import DEFAULT_MAX_ROUNDS
+        for k, v in (("HBA_SEED", str(seed)), ("CBBA_PARALLELISM", "1.0"), ("CBBA_MAX_ROUNDS", str(DEFAULT_MAX_ROUNDS))):
+            knobs[k] = extra_env.setdefault(k, v)
     # SL is outside P1's proved region: labelled in the run id (hence the CSV name) and both records.
-    outside = flags.arm == "SL"
+    outside = flags.arm in ("SL", "SL2")
     if outside and "outside-region" not in run_id:
         run_id += "_outside-region"
     # One epoch origin for every broker and server (F-1), recorded in the manifest.
@@ -1301,7 +1315,7 @@ def run_single(
     write_manifest(run_dir, manifest)
     write_flags(run_dir, {**flags.record(), "arm": arm, "config": config, "seed": seed,
                           "wan_emulation": wan_emulation, "outside_proved_region": outside,
-                          "failure_injection": failure_fn is not None})
+                          "failure_injection": failure_fn is not None, **knobs})
 
     def _finish(status: str) -> None:
         manifest.update(status=status, t_end=time.time())
@@ -1337,6 +1351,8 @@ def run_single(
                 oracle_mode=oracle_mode,
                 oracle_sharded_mode=oracle_sharded_mode,
                 v2=v2,
+                run_id=run_id,
+                results_subdir=results_subdir,
                 dry_run=dry_run,
             )
 
@@ -1438,7 +1454,7 @@ CONFIG_MAP = {
     # --- v2 arms on the DomainBroker (V4c): brokers E1, E2, C; one generator per edge ---
     **{name: {"placement": "v2", "governance": "all", "v2": True, "arm": arm}
        for name, arm in (("DEP", "DEP"), ("EXA", "EXA"), ("CBBA", "CBBA"), ("HBA", "HBA"),
-                         ("SL-v2", "SL"), ("MKT0", "MKT0"), ("FED0", "FED0"), ("LED0", "LED0"),
+                         ("SL2", "SL2"), ("MKT0", "MKT0"), ("FED0", "FED0"), ("LED0", "LED0"),
                          ("GOV0", "GOV0"), ("PX0", "PX0"))},
     # --- Market/allocation strategies ---
     "oracle-global":   {"placement": "oracle",        "governance": "all"},
@@ -1480,6 +1496,9 @@ def main() -> None:
     v2.add_argument("--workload", default="W0", choices=["W0", "W1", "W2", "W3", "W4", "W5"])
     v2.add_argument("--rho", default="1.0")
     v2.add_argument("--dynamic-f", default="0.0")
+    v2.add_argument("--hba-seed", default=None, help="HBA consensus-disturbance seed (default: the run's --seed)")
+    v2.add_argument("--cbba-parallelism", default=None, help="CBBA load-term servers (default 1.0)")
+    v2.add_argument("--cbba-max-rounds", default=None, help="CBBA round cap (default src.market.cbba)")
     args = parser.parse_args()
 
     logging.basicConfig(level=getattr(logging, args.log_level), format="%(asctime)s %(levelname)s %(message)s")
@@ -1517,6 +1536,8 @@ def main() -> None:
         arm=cfg.get("arm"),
         v2=cfg.get("v2", False),
         workload_env=workload_env,
+        extra_env={k: v for k, v in (("HBA_SEED", args.hba_seed), ("CBBA_PARALLELISM", args.cbba_parallelism),
+                                     ("CBBA_MAX_ROUNDS", args.cbba_max_rounds)) if v is not None},
         warmup_s=args.warmup,
         measurement_s=args.measurement,
         wan_emulation=False,  # requires sudo; enable when available

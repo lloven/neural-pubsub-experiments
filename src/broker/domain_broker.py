@@ -1360,8 +1360,8 @@ class DomainBroker:
 
 def config_from_args(argv=None, env: Mapping[str, str] = os.environ) -> tuple[DomainConfig, int, str]:
     """(config, port, host) from the deploy files (topology, ``<capacity-dir>/<vm>.json`` for every VM, models.yaml)
-    and the env: EPOCH_T0 (required), EPOCH_S, the section 3.3 flags, WORKER_INFERENCE_TOKENS_PER_DEMAND and
-    WORKER_LIGHT_MS_PER_DEMAND. C_v = P*_v x Delta; s-hat from each VM's bench curve at its stage models."""
+    and the env: EPOCH_T0 (required), EPOCH_S, the section 3.3 flags, WORKER_INFERENCE_TOKENS_PER_DEMAND,
+    WORKER_LIGHT_MS_PER_DEMAND, and the runner's HBA_SEED, CBBA_PARALLELISM and CBBA_MAX_ROUNDS. C_v = P*_v x Delta; s-hat from each VM's bench curve at its stage models."""
     import argparse
     import json
     from pathlib import Path
@@ -1375,8 +1375,8 @@ def config_from_args(argv=None, env: Mapping[str, str] = os.environ) -> tuple[Do
     ap.add_argument("--vm", required=True, help="this broker's VM; its domain is the one whose broker runs there")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=int(env.get("BROKER_PORT") or 8080))
-    ap.add_argument("--address", nargs="+", default=[], metavar="VM=HOST",
-                    help="broker VM addresses (default: the env file's VMn_IP)")
+    ap.add_argument("--address", nargs="+", default=[], metavar="VM=HOST[:PORT]",
+                    help="broker VM addresses (default: the env file's VMn_IP); a PORT overrides BROKER_PORT")
     ap.add_argument("--self-url", default=None, help="default http://<this VM's address>:<port>")
     ap.add_argument("--topology", default=env.get("TOPOLOGY_FILE", "deploy/topology.yaml"))
     ap.add_argument("--capacity-dir", default=env.get("CAPACITY_DIR", "deploy/capacity"))
@@ -1397,10 +1397,14 @@ def config_from_args(argv=None, env: Mapping[str, str] = os.environ) -> tuple[Do
             ap.error(f"no address for {vm}: pass --address {vm}=HOST or set {vm.upper()}_IP")
         return host
 
+    def url(vm: str, port: int) -> str:  # an address HOST:PORT (brokers sharing one host) keeps its own port
+        host = addr(vm)
+        return f"http://{host}" if ":" in host else f"http://{host}:{port}"
+
     # peers: every other domain of the topology, at its broker VM (a workers-only VM is never a peer)
     peer_port = int(env.get("BROKER_PORT") or 8080)
-    peers = {d: f"http://{addr(v)}:{peer_port}" for d, v in broker_vm.items() if d != domain}
-    self_url = a.self_url or f"http://{addr(a.vm)}:{a.port}"
+    peers = {d: url(v, peer_port) for d, v in broker_vm.items() if d != domain}
+    self_url = a.self_url or url(a.vm, a.port)
     clock = EpochClock.from_env(env)
     vms = sorted({e.vm for e in topo.edges.values()} | {v for c in topo.clouds.values() for v in c.vms})
     paths = {vm: Path(a.capacity_dir) / f"{vm}.json" for vm in vms}
@@ -1410,7 +1414,10 @@ def config_from_args(argv=None, env: Mapping[str, str] = os.environ) -> tuple[Do
     cfg = DomainConfig(domain=domain, topology=topo, capacity_s=capacities(p_star, clock.delta_s), table=table,
                        tokens_per_demand=tpd, peers=peers, self_url=self_url, clock=clock,
                        flags=Flags.from_env(env), run_dir=a.run_dir, run_id=a.run_id,
-                       light_s_per_demand=float(env.get("WORKER_LIGHT_MS_PER_DEMAND") or 100.0) / 1000)
+                       light_s_per_demand=float(env.get("WORKER_LIGHT_MS_PER_DEMAND") or 100.0) / 1000,
+                       cbba_max_rounds=int(env.get("CBBA_MAX_ROUNDS") or DEFAULT_MAX_ROUNDS),
+                       cbba_parallelism=float(env.get("CBBA_PARALLELISM") or 1.0),
+                       hba_seed=int(env.get("HBA_SEED") or 0))
     return cfg, a.port, a.host
 
 

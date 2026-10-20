@@ -28,14 +28,21 @@ def _arg(spec, flag):
     return next(a.split("=", 1)[1] for a in spec["entrypoint"] if a.startswith(f"--{flag}="))
 
 
+def _broker_domain(spec):
+    from src.broker.domain_broker import domain_of_vm
+    from src.market.routes import load_topology
+    return domain_of_vm(load_topology(ROOT / "deploy" / "topology.yaml"), _arg(spec, "vm"))
+
+
+LOCAL_CAP = ROOT / "deploy" / "local" / "capacity"
+
+
 def test_local_v2_compose_has_three_domains_and_inference():
     from src.inference.server import load_models_yaml
     from src.market import routes
     s = _services()
-    brokers = {_arg(v, "domain"): k for k, v in s.items() if k.startswith("broker-")}
+    brokers = {_broker_domain(v): k for k, v in s.items() if k.startswith("broker-")}
     assert set(brokers) == {"E1", "E2", "C"}
-    assert {d: _env(s[n])["CLEARER"] for d, n in brokers.items()} == {
-        "E1": "false", "E2": "false", "C": "true"}
     groups = {k.split("-worker-")[0] for k in s if "-worker-" in k}
     assert groups == {"vm1", "vm2", "vm3", "vm4"}
     [inf] = [k for k in s if k == "inference"]
@@ -64,3 +71,52 @@ def test_local_v2_compose_renders():
     r = subprocess.run(["docker", "compose", "-f", str(LOCAL), "config", "-q"],
                        capture_output=True, text=True, cwd=ROOT, timeout=60)
     assert r.returncode == 0, r.stderr
+
+
+def test_local_v2_brokers_run_the_domain_broker_cli_with_the_service_names():
+    """12-PLAN V4c next (stream B): each compose broker is ``python -m src.broker.domain_broker --vm vmN`` with
+    ``--address vm1=broker-e1 vm2=broker-e2 vm3=broker-c``, the local capacity fixtures and the tiny model."""
+    import os
+
+    from src.broker import domain_broker as db
+    s = _services()
+    names = {"vm1": "broker-e1", "vm2": "broker-e2", "vm3": "broker-c"}
+    for name, spec in ((k, v) for k, v in s.items() if k.startswith("broker-")):
+        ep = spec["entrypoint"]
+        assert ep[:3] == ["python3", "-m", "src.broker.domain_broker"], name
+        i = ep.index("--address")
+        assert ep[i + 1:i + 4] == [f"{vm}={n}" for vm, n in names.items()]
+        env = {k: v.split(":-", 1)[1].rstrip("}") if v.startswith("${") else v for k, v in _env(spec).items()}
+        cwd = os.getcwd()
+        try:
+            os.chdir(ROOT)  # the container's /app
+            cfg, port, _ = db.config_from_args([a.replace("${RUN_ID:-local}", "local") for a in ep[3:]],
+                                               {**env, "EPOCH_T0": "0"})
+        finally:
+            os.chdir(cwd)
+        assert names[_arg(spec, "vm")] == name and port == 8080
+        assert cfg.self_url == f"http://{name}:8080"
+        assert set(cfg.peers.values()) == {f"http://{n}:8080" for n in names.values() if n != name}
+        assert _arg(spec, "capacity-dir") == "deploy/local/capacity"
+        assert _arg(spec, "run-dir") == "/results/local-v2/${RUN_ID:-local}"
+        for k in ("WORKER_INFERENCE_TOKENS_PER_DEMAND", "WORKER_LIGHT_MS_PER_DEMAND"):  # the workers' knobs, one value
+            assert _env(spec)[k] == _env(s["vm1-worker-0"])[k], k
+    for k, v in s.items():
+        if "-worker-" in k:
+            vm = k.split("-worker-")[0]
+            assert _env(v)["WORKER_INFERENCE_SERVICE_CURVE"] == f"deploy/local/capacity/{vm}.json", k
+
+
+def test_local_capacity_fixtures_are_marked_local_and_valid():
+    """Laptop fixtures (measured against the tiny model), never the VMs' bench files (rsync excludes them)."""
+    import json
+
+    from scripts.calibrate_inference import validate_curve
+    s = _services()
+    for vm in ("vm1", "vm2", "vm3", "vm4"):
+        doc = json.loads((LOCAL_CAP / f"{vm}.json").read_text())
+        validate_curve(doc)
+        assert doc["vm"] == vm and "laptop" in doc["local_fixture"]
+        assert 1 <= doc["n_w"] <= sum(k.startswith(f"{vm}-worker-") for k in s), vm
+    assert not (ROOT / "deploy" / "capacity").exists() or not any(
+        "local_fixture" in p.read_text() for p in (ROOT / "deploy" / "capacity").glob("*.json"))
