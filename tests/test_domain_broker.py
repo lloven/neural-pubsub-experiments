@@ -313,7 +313,7 @@ def test_split_weights_are_the_previous_epochs_offered_shares(tmp_path, arm):
 # ------------------------------------------------------------------ V4c item 4: stage CSV (v2 path)
 
 STAGE_COLUMNS = ["pipeline", "stage", "domain", "vm", "backend", "model_sha256", "service_ms", "queue_ms", "epoch",
-                 "success"]
+                 "success", "t_ready", "t_send", "server_t0", "server_t1"]  # G-e's columns after the V4c ones
 
 
 def test_stage_csv_rows_per_host(tmp_path):
@@ -359,7 +359,8 @@ def test_stage_row_splits_server_service_from_queue():
            "server_ms": 15.0, "success": True}
     got = stage_row("r1", "nrt_aggregate", "C", row, epoch=0)
     assert got == {"pipeline": "r1", "stage": "nrt_aggregate", "domain": "C", "vm": "vm3", "backend": "endpoint",
-                   "model_sha256": "a", "service_ms": 15.0, "queue_ms": 25.0, "epoch": 0, "success": True}
+                   "model_sha256": "a", "service_ms": 15.0, "queue_ms": 25.0, "epoch": 0, "success": True,
+                   "t_ready": None, "t_send": None, "server_t0": None, "server_t1": None}
 
 
 # ------------------------------------------------------------------ V4c item 5: the real-time run() loop
@@ -730,3 +731,78 @@ def test_du_device_stages_write_stage_rows(tmp_path):
 
 
 ROOT_MODELS = __import__("pathlib").Path(__file__).resolve().parents[1] / "deploy" / "local" / "models.yaml"
+
+
+def test_stage_rows_carry_the_dispatch_columns(tmp_path):
+    """12-PLAN G-e: every v2 stage row carries t_ready (admission, or the last predecessor's done time, wherever on
+    the route that predecessor ran), t_send (just before POST /execute) and the server's booked interval from the
+    worker's result, after STAGE_COLUMNS (b1_v2.DISPATCH_COLUMNS)."""
+    import csv
+    import json
+
+    import httpx
+
+    from src.broker.b1_v2 import DISPATCH_COLUMNS
+    from src.broker.domain_broker import STAGE_COLUMNS as COLS
+
+    class Step:  # every read advances the clock, so causally ordered events get distinct times
+        def __init__(self, t):
+            self.t = t
+
+        def __call__(self):
+            self.t += 1e-3
+            return self.t
+
+    step = Step(T0)
+    fed = Fed(tmp_path, now=step)
+    fed.clock = step
+    seg_start = {}
+    start = fed.brokers["C"].start_segment
+
+    async def start_c(msg):
+        seg_start.setdefault(msg["req_id"], step.t)
+        await start(msg)
+
+    fed.brokers["C"].start_segment = start_c
+    handle = fed.router.handle_async_request
+
+    async def inject(request):  # a booked server interval on every result, as an endpoint worker reports it
+        if request.url.path == "/result":
+            body = json.loads(request.content)
+            body.update(server_t0=7.0, server_t1=8.5)
+            request = httpx.Request(request.method, request.url, json=body)
+        return await handle(request)
+
+    fed.router.handle_async_request = inject
+
+    async def go():
+        await fed.start()
+        await fed.tick(0)
+        a = await fed.submit(offered("r1"))
+        b = await fed.submit(offered("r2", template="anomaly_sp", origin="E2"))
+        await fed.drain()
+        await fed.close()
+        return {"r1": a["t_admit"], "r2": b["t_admit"]}
+
+    t_admit = asyncio.run(go())
+    rows = {}
+    for d in ("E1", "E2", "C"):
+        with open(tmp_path / f"stages-{d}.csv") as f:
+            r = csv.DictReader(f)
+            assert tuple(r.fieldnames) == (*COLS, *DISPATCH_COLUMNS)
+            rows.update({(x["pipeline"], x["stage"]): x for x in r if x["backend"] != "device"})
+    assert {p for p, _ in rows} == {"r1", "r2"}
+    preds = {t: {s: {a for a, b in [(e.source_id, e.target_id) for e in routes.TEMPLATES[t]().edges] if b == s}
+                 for s in routes.TEMPLATES[t]().stages} for t in ("cqi_chain", "anomaly_sp")}
+    for (p, s), x in rows.items():
+        ready, send = float(x["t_ready"]), float(x["t_send"])
+        assert t_admit[p] <= ready < send and (float(x["server_t0"]), float(x["server_t1"])) == (7.0, 8.5)
+        pre = preds["cqi_chain" if p == "r1" else "anomaly_sp"][s]
+        if not pre:
+            assert ready == t_admit[p]  # a root stage is ready at admission
+        for q in pre:
+            if (p, q) in rows:  # done after it was sent
+                assert ready > float(rows[(p, q)]["t_send"])
+    # the first cloud stage is ready when its edge predecessor finished, before the segment reached C
+    assert float(rows[("r1", "nrt_aggregate")]["t_ready"]) < seg_start["r1"]
+    assert float(rows[("r1", "nrt_aggregate")]["t_ready"]) > float(rows[("r1", "ric_validate")]["t_send"])
