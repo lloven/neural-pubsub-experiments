@@ -1097,7 +1097,7 @@ def _build_edge_generator_cmd(
     """docker run of the per-edge v2 generator (src.workload.edge_generator) on *origin*'s VM.
 
     ``workload_env``: LAM_STAR and KAPPA are required (asserted, never
-    defaulted); WORKLOAD (W0), RHO (1) and DYNAMIC_F (0) are optional.
+    defaulted); WORKLOAD (W0), RHO (1), DYNAMIC_F (0) and DEADLINE (tight) are optional.
     """
     env = dict(workload_env or {})
     for k in ("LAM_STAR", "KAPPA"):
@@ -1110,7 +1110,7 @@ def _build_edge_generator_cmd(
         f"neural-pubsub:latest -m src.workload.edge_generator "
         f"--origin {origin} --broker-url {broker_url} --seed {seed} "
         f"--workload {env.get('WORKLOAD', 'W0')} --lam-star {env['LAM_STAR']} --rho {env.get('RHO', '1.0')} "
-        f"--dynamic-f {env.get('DYNAMIC_F', '0.0')} --kappa {env['KAPPA']} "
+        f"--dynamic-f {env.get('DYNAMIC_F', '0.0')} --kappa {env['KAPPA']} --deadline {env.get('DEADLINE', 'tight')} "
         f"--warmup {warmup_s} --duration {measurement_s} --t0 {t0} --epoch-t0 {epoch_t0} --epoch-s {epoch_s} "
         f"--tokens-per-demand {tokens_per_demand or TOKENS_PER_DEMAND} "
         f"--deploy-dir /app/deploy --out-dir /results/{results_subdir}/{run_id}"
@@ -1297,6 +1297,8 @@ def run_single(
     outside = flags.arm in ("SL", "SL2")
     if outside and "outside-region" not in run_id:
         run_id += "_outside-region"
+    # The deadline level is a workload property shared by every arm (E-A factor, 12-PLAN ruling 2).
+    deadline = (workload_env or {}).get("DEADLINE", "tight")
     # One epoch origin for every broker and server (F-1), recorded in the manifest.
     extra_env.setdefault("EPOCH_T0", str(int(time.time())))
     run_dir = RESULTS_BASE / results_subdir / run_id
@@ -1306,7 +1308,8 @@ def run_single(
                 "measurement_s": measurement_s, "commit": _git_commit(),
                 "epoch_t0": float(extra_env["EPOCH_T0"]),
                 "epoch_s": float(extra_env.get("EPOCH_S", EPOCH_S)),
-                "outside_proved_region": outside, "status": "started", "t_start": time.time()}
+                "outside_proved_region": outside, "deadline": deadline, "status": "started",
+                "t_start": time.time()}
     record_run_inference(
         manifest, tokens_per_demand=float(extra_env.get(
             "WORKER_INFERENCE_TOKENS_PER_DEMAND", TOKENS_PER_DEMAND)),
@@ -1315,7 +1318,7 @@ def run_single(
     write_manifest(run_dir, manifest)
     write_flags(run_dir, {**flags.record(), "arm": arm, "config": config, "seed": seed,
                           "wan_emulation": wan_emulation, "outside_proved_region": outside,
-                          "failure_injection": failure_fn is not None, **knobs})
+                          "failure_injection": failure_fn is not None, "deadline": deadline, **knobs})
 
     def _finish(status: str) -> None:
         manifest.update(status=status, t_end=time.time())
@@ -1496,6 +1499,8 @@ def main() -> None:
     v2.add_argument("--workload", default="W0", choices=["W0", "W1", "W2", "W3", "W4", "W5"])
     v2.add_argument("--rho", default="1.0")
     v2.add_argument("--dynamic-f", default="0.0")
+    v2.add_argument("--deadline", default="tight", choices=["tight", "relaxed"],
+                    help="workload deadline level: tight = 2 x critical path (M-3), relaxed adds 2 epochs (E-A)")
     v2.add_argument("--hba-seed", default=None, help="HBA consensus-disturbance seed (default: the run's --seed)")
     v2.add_argument("--cbba-parallelism", default=None, help="CBBA load-term servers (default 1.0)")
     v2.add_argument("--cbba-max-rounds", default=None, help="CBBA round cap (default src.market.cbba)")
@@ -1523,7 +1528,7 @@ def main() -> None:
     workload_env = None
     if cfg.get("v2"):
         workload_env = {k: v for k, v in (("LAM_STAR", args.lam_star), ("KAPPA", args.kappa)) if v is not None}
-        workload_env.update(WORKLOAD=args.workload, RHO=args.rho, DYNAMIC_F=args.dynamic_f)
+        workload_env.update(WORKLOAD=args.workload, RHO=args.rho, DYNAMIC_F=args.dynamic_f, DEADLINE=args.deadline)
     run_single(
         config=args.config,
         seed=args.seed,

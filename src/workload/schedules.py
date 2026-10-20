@@ -197,6 +197,15 @@ def deadline_s(request, topology, service_s: ServiceTable, rtt_min_s: Mapping) -
     )
 
 
+#: E-A deadline factor (12-PLAN ruling 2), in epochs added to M-3: relaxed leaves room for one batch wait.
+DEADLINE_SLACK_EPOCHS = {"tight": 0, "relaxed": 2}
+
+
+def deadline_slack_s(level: str, delta_s: float) -> float:
+    """Seconds added to every M-3 deadline at deadline level *level* (KeyError if unknown)."""
+    return DEADLINE_SLACK_EPOCHS[level] * delta_s
+
+
 # ---------------------------------------------------------------------------
 # Offered sequence
 # ---------------------------------------------------------------------------
@@ -235,7 +244,7 @@ class DynamicEvent:
     fragment: Optional[OfferedRequest] = None
 
 
-def _event(parent: OfferedRequest, dag, draws, kappa, topology, service_s) -> Optional[DynamicEvent]:
+def _event(parent: OfferedRequest, dag, draws, kappa, topology, service_s, slack_s=0.0) -> Optional[DynamicEvent]:
     u_kind, u_stage, u_delay = draws
     seg = routes.tier_segments(dag)
     market = [s for t in ("edge", "cloud") for s in seg[t] if routes.stage_class(dag.get_stage(s)) == "model"]
@@ -252,7 +261,7 @@ def _event(parent: OfferedRequest, dag, draws, kappa, topology, service_s) -> Op
         req_id=f"{parent.req_id}.a",
         t=None,
         value=kappa * new.computational_demand * parent.u_value,
-        deadline_ms=1000 * 2 * min(service_s(h, new) for h in hosts),
+        deadline_ms=1000 * (2 * min(service_s(h, new) for h in hosts) + slack_s),
         event=None,
         parent_id=parent.req_id,
     )
@@ -272,8 +281,9 @@ def offered_sequence(
     substreams: Substreams,
     p_sov: float = 0.3,
     dynamic_f: float = 0.0,
+    deadline_slack_s: float = 0.0,
 ) -> list[OfferedRequest]:
-    """The run's offered requests in arrival order (v = kappa a_tau U[1, 2], d per M-3)."""
+    """The run's offered requests in arrival order (v = kappa a_tau U[1, 2], d per M-3 plus ``deadline_slack_s``)."""
     rng = {s: substreams.rng(s) for s in STREAMS}
     deadlines: dict = {}
     out = []
@@ -287,9 +297,9 @@ def offered_sequence(
         if (template, origin) not in deadlines:
             deadlines[(template, origin)] = deadline_s(routes.RouteRequest(template, origin), topology, service_s, rtt_min_s)
         rid = f"r{i:06d}"
-        req = OfferedRequest(rid, rid, t, template, origin, sovereign, u, kappa * market_demand(dag) * u, 1000 * deadlines[(template, origin)])
+        req = OfferedRequest(rid, rid, t, template, origin, sovereign, u, kappa * market_demand(dag) * u, 1000 * (deadlines[(template, origin)] + deadline_slack_s))
         if dyn[0] < dynamic_f:
-            req = dataclasses.replace(req, event=_event(req, dag, dyn[1:], kappa, topology, service_s))
+            req = dataclasses.replace(req, event=_event(req, dag, dyn[1:], kappa, topology, service_s, deadline_slack_s))
         out.append(req)
     return out
 

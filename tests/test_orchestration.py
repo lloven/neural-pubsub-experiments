@@ -226,22 +226,43 @@ class TestBashDispatcher:
         for cmd in ["baseline", "slicing", "federation", "resilience", "single", "smoke", "status", "stop"]:
             assert cmd in output, f"Help should mention '{cmd}'"
 
-    def test_single_calls_python_script(self):
-        """Test 21: 'single' command invokes scripts/run_single.py."""
+    #: The compose projects `single random low 3 42` starts (scripts._common.run_single names them).
+    SINGLE_PROJECTS = tuple(f"npubsub-random-{t}-rate-medium-stages-3-seed-42" for t in ("http", "kafka"))
+
+    @pytest.fixture
+    def single_stack_teardown(self):
+        """Remove every container, network and volume the 'single' run created, even on failure: killing the
+        dispatcher does not stop a compose stack that has already started."""
         import subprocess
-        # Use bash -x to trace which commands are invoked.
-        # The Python script will try to run Docker (which may fail/timeout),
-        # so we capture what we need from the trace and accept timeout.
+        yield
+        for p in self.SINGLE_PROJECTS:
+            label = f"label=com.docker.compose.project={p}"
+            for ls, rm in ((["ps", "-aq"], ["rm", "-f"]), (["network", "ls", "-q"], ["network", "rm"]),
+                           (["volume", "ls", "-q"], ["volume", "rm", "-f"])):
+                ids = subprocess.run(["docker", *ls, "--filter", label], capture_output=True, text=True).stdout.split()
+                if ids:
+                    subprocess.run(["docker", *rm, *ids], capture_output=True)
+
+    @pytest.mark.integration
+    def test_single_calls_python_script(self, single_stack_teardown):
+        """Test 21: 'single' command invokes scripts/run_single.py.
+
+        It starts a real Docker stack, so it is integration-only; the fixture tears the stack down."""
+        import os
+        import signal
+        import subprocess
+        # Use bash -x to trace which commands are invoked. The run itself starts Docker, so the dispatcher is
+        # stopped after 10 s: its whole process group, or the orphaned runner keeps launching containers.
+        proc = subprocess.Popen(
+            ["bash", "-x", self.SCRIPT, "single", "random", "low", "3", "42"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            cwd=str(PROJECT_ROOT), start_new_session=True,
+        )
         try:
-            result = subprocess.run(
-                ["bash", "-x", self.SCRIPT, "single", "random", "low", "3", "42"],
-                capture_output=True, text=True, timeout=10,
-                cwd=str(PROJECT_ROOT),
-            )
-            trace = result.stderr
-        except subprocess.TimeoutExpired as e:
-            # Timeout is fine -- we just need the trace showing delegation
-            trace = (e.stderr or "") if isinstance(e.stderr, str) else (e.stderr or b"").decode()
+            _, trace = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            _, trace = proc.communicate()
         # The new dispatcher should invoke python3 -m scripts.run_single
         assert "run_single" in trace, (
             f"'single' command should delegate to run_single.\n"
