@@ -1111,6 +1111,7 @@ def _build_edge_generator_cmd(
         f"--origin {origin} --broker-url {broker_url} --seed {seed} "
         f"--workload {env.get('WORKLOAD', 'W0')} --lam-star {env['LAM_STAR']} --rho {env.get('RHO', '1.0')} "
         f"--dynamic-f {env.get('DYNAMIC_F', '0.0')} --kappa {env['KAPPA']} --deadline {env.get('DEADLINE', 'tight')} "
+        + (f"--template {env['TEMPLATE']} " if env.get("TEMPLATE") else "") +
         f"--warmup {warmup_s} --duration {measurement_s} --t0 {t0} --epoch-t0 {epoch_t0} --epoch-s {epoch_s} "
         f"--tokens-per-demand {tokens_per_demand or TOKENS_PER_DEMAND} "
         f"--deploy-dir /app/deploy --out-dir /results/{results_subdir}/{run_id}"
@@ -1475,6 +1476,104 @@ CONFIG_MAP = {
 }
 
 # ---------------------------------------------------------------------------
+# Campaign rows (scripts.experiment_matrix_v2, V15)
+# ---------------------------------------------------------------------------
+
+MATRIX_SUBDIR = "v2"
+#: Matrix arm -> CONFIG_MAP name. B1 and RR are mapped but refused below (see matrix_refusal).
+MATRIX_CONFIG = {**{a: a for a in ("DEP", "EXA", "CBBA", "HBA", "SL2", "MKT0", "FED0", "LED0", "GOV0", "PX0")},
+                 "B1": "B1-v2", "RR": "rr-global"}
+MATRIX_FAULTS = ("none", "broker_kill", "partition_e1_c", "kill_quarter", "kill_half")
+#: Measurement second at which E-E's broker kill and E1-C cut start (08b E-E: the cut at second 240, 120 s long).
+FAULT_AT_S, PARTITION_S = 240, 120
+
+
+def matrix_refusal(row: dict, wan: bool = True) -> str | None:
+    """Why the runner cannot apply *row*'s treatment as specified (None: it can). Never run a row approximately."""
+    if row["fault"].startswith("partition") and not wan:
+        return "a real partition needs the tc agents (no --no-wan)"
+    if row["venue"] != "testbed":
+        return "off-testbed row (E-S scale-out, local smoke): not a 4-VM run"
+    if row["arm"] not in MATRIX_CONFIG:
+        return f"arm {row['arm']} is not built on the v2 layout"
+    if row["arm"] in ("B1", "RR"):
+        return ("centralised arms run on the v1 broker and generator, so they cannot receive the v2 offered "
+                "sequence (V-9); needs the v2 generators posting to vm1 with their origin")
+    if row["refresh"] != "default":
+        return "no peer-price refresh-interval knob on the DomainBroker"
+    if row["fault"] not in MATRIX_FAULTS:
+        return f"fault {row['fault']} is not wired"
+    if row["knob"] == "posted_cap_onset":
+        return "the DomainBroker CLI reads no price cap or onset from the environment (stream A)"
+    return None
+
+
+def completed_run_ids(results: Path) -> set[str]:
+    import json
+    from src.measurement.epoch_log import MANIFEST
+    done = set()
+    for p in results.glob(f"*/{MANIFEST}"):
+        try:
+            if json.loads(p.read_text()).get("status") == "completed":
+                done.add(p.parent.name)
+        except (OSError, ValueError):
+            pass
+    return done
+
+
+def _matrix_failure_fn(row: dict, run_id: str):
+    from functools import partial
+    delay = row["warmup_s"] + FAULT_AT_S
+    if row["fault"] == "broker_kill":   # E2's broker (vm2), restart policy "no" (docker run without --restart)
+        return partial(inject_remote_kill, VMS[1], V2_BROKER_CONTAINER, delay_s=delay)
+    if row["fault"] == "partition_e1_c":
+        return partial(inject_partition, side_a=[VMS[0]], side_b=[VMS[2], VMS[3]], delay_s=delay,
+                       duration_s=PARTITION_S)
+    if row["fault"] in ("kill_quarter", "kill_half"):
+        from scripts import run_ablation as ra
+        scen = {**ra.SCENARIOS[row["fault"].replace("_", "-")], "failure_delay_s": row["warmup_s"] + 300}
+        for i, names in ra.kill_targets(scen):  # the treatment must be applicable before the run starts
+            assert_containers_exist(VMS[i], names)
+        return partial(ra.kill_and_verify, scen, run_dir=RESULTS_BASE / MATRIX_SUBDIR / run_id)
+    return None
+
+
+def run_matrix(args) -> None:
+    """Run the selected rows of an experiment_matrix_v2 CSV in order; refuse the whole selection up front if
+    any row cannot be run as specified; with --resume skip run ids already completed."""
+    from scripts.experiment_matrix_v2 import read_matrix
+    rows = read_matrix(args.matrix)
+    if args.select:
+        code = compile(args.select, "--select", "eval")
+        rows = [r for r in rows if eval(code, {"__builtins__": {}}, dict(r))]  # noqa: S307 (the PI's own CLI)
+    bad = {r["run_id"]: why for r in rows if (why := matrix_refusal(r, wan=not args.no_wan))}
+    if bad:
+        reasons = sorted(set(bad.values()))
+        raise SystemExit(f"matrix: cannot run {len(bad)} selected rows (e.g. {next(iter(bad))}): " + "; ".join(reasons))
+    if rows and (args.lam_star is None or args.kappa is None):
+        raise SystemExit("matrix: --lam-star and --kappa are required for v2 rows")
+    done = completed_run_ids(RESULTS_BASE / MATRIX_SUBDIR) if args.resume else set()
+    todo = [r for r in rows if r["run_id"] not in done]
+    logger.info("matrix: %d selected, %d completed, %d to run", len(rows), len(rows) - len(todo), len(todo))
+    for r in todo:
+        cfg = CONFIG_MAP[MATRIX_CONFIG[r["arm"]]]
+        workload_env = {"LAM_STAR": args.lam_star, "KAPPA": args.kappa, "WORKLOAD": r["workload"],
+                        "RHO": str(r["rho"]), "DYNAMIC_F": str(r["dynamic_f"]), "DEADLINE": r["deadline"]}
+        if r["mix"] != "uniform":
+            workload_env["TEMPLATE"] = r["mix"]
+        extra_env = {}
+        if r["knob"] == "parallelism":
+            extra_env["CBBA_PARALLELISM"] = str(r["parallelism"])
+        run_single(config=MATRIX_CONFIG[r["arm"]], seed=r["seed"], run_id=r["run_id"],
+                   placement_mode=cfg["placement"], governance_config=cfg["governance"],
+                   oracle_mode=cfg.get("oracle_mode", False), arm=cfg.get("arm"), v2=cfg.get("v2", False),
+                   workload_env=workload_env, extra_env=extra_env, results_subdir=MATRIX_SUBDIR,
+                   warmup_s=r["warmup_s"], measurement_s=r["measurement_s"],
+                   failure_fn=_matrix_failure_fn(r, r["run_id"]), wan_emulation=not args.no_wan,
+                   dry_run=args.dry_run)
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -1504,6 +1603,12 @@ def main() -> None:
     v2.add_argument("--hba-seed", default=None, help="HBA consensus-disturbance seed (default: the run's --seed)")
     v2.add_argument("--cbba-parallelism", default=None, help="CBBA load-term servers (default 1.0)")
     v2.add_argument("--cbba-max-rounds", default=None, help="CBBA round cap (default src.market.cbba)")
+    mx = parser.add_argument_group("campaign rows (scripts.experiment_matrix_v2)")
+    mx.add_argument("--matrix", type=Path, default=None, help="CSV from scripts.experiment_matrix_v2; runs its rows")
+    mx.add_argument("--select", default=None,
+                    help="Python expression over a row's columns, e.g. \"experiment == 'E-A' and seed <= 105\"")
+    mx.add_argument("--resume", action="store_true", help="skip run ids whose manifest says completed")
+    mx.add_argument("--no-wan", action="store_true", help="matrix runs without tc WAN emulation (local development)")
     args = parser.parse_args()
 
     logging.basicConfig(level=getattr(logging, args.log_level), format="%(asctime)s %(levelname)s %(message)s")
@@ -1516,6 +1621,10 @@ def main() -> None:
     if args.fetch_capacity:
         for vm in VMS:
             fetch_capacity(vm, dry_run=args.dry_run)
+        return
+
+    if args.matrix:
+        run_matrix(args)
         return
 
     if not args.config or args.seed is None:

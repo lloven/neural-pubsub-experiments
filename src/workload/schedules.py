@@ -118,8 +118,10 @@ def arrival_times(rate, duration_s: float, rng: np.random.Generator) -> list[flo
     return out
 
 
-def workload(name: str, lam_star: float, *, rho: float = 1.0, f: float = 0.0, warmup_s: float = 0.0) -> dict:
-    """08b section 1.2 workloads; times are measurement seconds (shifted by ``warmup_s``).
+def workload(name: str, lam_star: float, *, rho: float = 1.0, f: float = 0.0, warmup_s: float = 0.0,
+             template: str | None = None) -> dict:
+    """08b section 1.2 workloads; times are measurement seconds (shifted by ``warmup_s``). ``template`` replaces
+    the mix by that one template (E-D's single-template cells, where V-5 is exercised).
 
     Returns the ``rate``, ``mix``, ``origin_share`` and ``dynamic_f`` keywords of
     ``offered_sequence``. W2's mix tuples are in ``routes.TEMPLATES`` order.
@@ -141,6 +143,10 @@ def workload(name: str, lam_star: float, *, rho: float = 1.0, f: float = 0.0, wa
         dyn = f
     elif name != "W0":
         raise KeyError(name)
+    if template is not None:
+        if template not in routes.TEMPLATES:
+            raise KeyError(template)
+        mix = const({template: 1.0})
     return {"rate": rate, "mix": mix, "origin_share": orig, "dynamic_f": dyn}
 
 
