@@ -83,7 +83,7 @@ def test_decide_returns_pinned_sha256(tmp_path):
     out = asyncio.run(_post(server.app, {"model": "tiny", "n_tokens": 32,
                                          "seed": 7}))
     assert out["model_sha256"] == real
-    assert set(out) == {"label", "probs", "n_tokens", "model_sha256", "service_ms"}
+    assert set(out) == {"label", "probs", "n_tokens", "model_sha256", "service_ms", "t_start", "t_end"}
     assert out["n_tokens"] == 32 and len(out["probs"]) == CLASSES
     assert sum(out["probs"]) == pytest.approx(1.0, abs=1e-5)
     # same seed, same decision: inputs are built from the seed alone
@@ -95,6 +95,19 @@ def test_decide_returns_pinned_sha256(tmp_path):
     bad, _ = tiny_spec(tmp_path, sha="0" * 64)
     with pytest.raises(ValueError, match="sha256"):
         srv.OnnxModel(bad)
+
+
+def test_decide_reports_its_busy_interval(tmp_path):
+    """G-e: the call's busy interval on the server's wall clock, as the server books it (``book(t0, t1)``)."""
+    spec, _ = tiny_spec(tmp_path)
+    server = srv.InferenceServer({"tiny": srv.OnnxModel(spec)}, p=1, epoch_s=3600.0)
+    before = time.time()
+    out = asyncio.run(_post(server.app, {"model": "tiny", "n_tokens": 32, "seed": 7}))
+    after = time.time()
+    assert before <= out["t_start"] <= out["t_end"] <= after
+    assert out["t_end"] - out["t_start"] >= out["service_ms"] / 1000.0 - 1e-6
+    busy = sum(e["busy_s"] for e in server.metrics()["epochs"])
+    assert busy == pytest.approx(out["t_end"] - out["t_start"])
 
 
 def test_session_runs_single_threaded(tmp_path):

@@ -775,6 +775,7 @@ class NeuralBroker:
                 ps.all_stages.discard(sid)
                 ps.placement.pop(sid, None)
                 self.central.done(pid, sid, op="revoke")
+                self._central_log.done_at(pid, sid, time.time())
             await self._dispatch_ready_stages(ps)
             return {"status": "applied", "revoked": True}
         frag, t = ev.fragment, time.time()
@@ -1450,6 +1451,8 @@ class NeuralBroker:
             self._update_worker_load(node_id, stage.computational_demand)
 
         try:
+            if self.central_log is not None:   # G-e: the end of the stage's dispatch lag
+                self.central_log.sent(pipeline_state.pipeline_id, stage_id, time.time())
             await self._send_to_worker(
                 worker.url, payload,
                 worker_id=node_id, topic=pipeline_state.pipeline_type,
@@ -1603,7 +1606,8 @@ class NeuralBroker:
             pipeline_state.dispatched_stages.update(ready)
         if self.central_log is not None:   # the stage row's epoch is its dispatch epoch (as the DomainBroker's)
             for sid in ready:
-                self.central_log.dispatched(pipeline_state.pipeline_id, sid, time.time())
+                self.central_log.dispatched(pipeline_state.pipeline_id, sid, time.time(),
+                                            pipeline_state.dag.predecessors(sid))
 
         tasks = [
             self._dispatch_stage(pipeline_state, sid, self._http_client)
@@ -2005,6 +2009,7 @@ class NeuralBroker:
             Returns a brief acknowledgement dict.
             """
             # Record the moment the broker receives the stage result
+            t_received = time.time()
             await self._metrics.record(
                 TimestampRecord(
                     pipeline_id=req.pipeline_id,
@@ -2027,9 +2032,11 @@ class NeuralBroker:
                 if self.central is not None:   # a failed stage leaves O_v with its pipeline's release
                     if req.success:
                         self.central.done(req.pipeline_id, req.stage_id)
+                    self._central_log.done_at(req.pipeline_id, req.stage_id, t_received)
                     self._central_log.stage_result(req.pipeline_id, req.stage_id, {
                         "backend": req.compute_backend, "model_sha256": req.model_sha256,
-                        "ms": req.processing_time_ms, "server_ms": req.server_ms, "success": req.success})
+                        "ms": req.processing_time_ms, "server_ms": req.server_ms, "success": req.success,
+                        "server_t0": req.server_t0, "server_t1": req.server_t1})
                 if req.success:
                     ps.completed_stages.add(req.stage_id)
                 else:

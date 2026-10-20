@@ -285,6 +285,8 @@ class StageResult:
     model_sha256: str = ""
     # the inference server's own service time of an endpoint stage (None otherwise)
     server_ms: Optional[float] = None
+    server_t0: Optional[float] = None  # the server's busy interval of an endpoint stage (G-e)
+    server_t1: Optional[float] = None
 
 
 # ---------------------------------------------------------------------------
@@ -584,7 +586,7 @@ class Worker:
         error: Optional[str] = None
         success = True
         backend_used = self.config.compute_backend
-        model_sha256, server_ms = "", None
+        model_sha256, server_ms, server_t = "", None, (None, None)
 
         try:
             if self.config.compute_backend == "endpoint":
@@ -600,6 +602,7 @@ class Worker:
                 if backend_used == "endpoint":
                     res = await self._run_endpoint(assignment)
                     model_sha256, server_ms = res.model_sha256, res.server_ms
+                    server_t = (res.server_t0, res.server_t1)
                 else:
                     await backends.run(assignment, self.config, self._http_client)
             else:
@@ -640,6 +643,8 @@ class Worker:
             compute_backend=backend_used,
             model_sha256=model_sha256,
             server_ms=server_ms,
+            server_t0=server_t[0],
+            server_t1=server_t[1],
         )
 
         # Sharded-oracle: if the dispatcher specified an explicit
@@ -680,6 +685,8 @@ class Worker:
             "compute_backend": result.compute_backend,
             "model_sha256": result.model_sha256,
             "server_ms": result.server_ms,
+            "server_t0": result.server_t0,
+            "server_t1": result.server_t1,
         }
         if self._http_client is None:
             logger.warning(

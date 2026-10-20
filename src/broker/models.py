@@ -77,6 +77,9 @@ class StageResultRequest(BaseModel):
     model_sha256: str = ""
     # the inference server's own service time of an endpoint stage (v2 stage CSV: service vs queue)
     server_ms: Optional[float] = None
+    # its busy interval on the server's wall clock (G-e)
+    server_t0: Optional[float] = None
+    server_t1: Optional[float] = None
 
 
 class HealthResponse(BaseModel):

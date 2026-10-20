@@ -238,13 +238,14 @@ class InferenceServer:
         t0 = time.time()
         self._change(t0, running=+1, queued=-1)
         try:
-            return model.decide(n_tokens, seed)
+            out = model.decide(n_tokens, seed)
         finally:
             t1 = time.time()
             self._running(-1, t1)
             with self._lock:
                 self._calls += 1
             self.book(t0, t1)
+        return {**out, "t_start": t0, "t_end": t1}  # the busy interval as booked (G-e)
 
     async def decide(self, req: DecideRequest) -> dict:
         model = self.models.get(req.model)
