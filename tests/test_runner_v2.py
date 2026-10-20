@@ -221,3 +221,110 @@ def test_edge_generator_takes_the_deadline_level():
     assert eg._parse_args(base + ["--deadline", "relaxed"]).deadline == "relaxed"
     with pytest.raises(SystemExit):
         eg._parse_args(base + ["--deadline", "loose"])
+
+
+def _matrix(tmp_path, rows):
+    from scripts import experiment_matrix_v2 as mx
+    path = tmp_path / "matrix.csv"
+    mx.write_csv(rows, path)
+    return path
+
+
+def _matrix_main(monkeypatch, argv):
+    got = []
+    monkeypatch.setattr(m, "run_single", lambda **k: got.append(k) or {"status": "completed"})
+    monkeypatch.setattr("sys.argv", ["x", "--lam-star", "6", "--kappa", "1"] + argv)
+    m.main()
+    return got
+
+
+def test_resume_skips_completed(tmp_path, monkeypatch):
+    """--matrix runs the selected rows in order with the row's run id and factors; --resume skips a run id whose
+    manifest says completed, and re-runs an aborted or failed one."""
+    import json
+    from scripts import experiment_matrix_v2 as mx
+    rows = [r for r in mx.build("right-sized") if r["experiment"] == "E-G" and r["seed"] in (101, 102)]
+    path = _matrix(tmp_path, rows)
+    monkeypatch.setattr(m, "RESULTS_BASE", tmp_path / "results")
+    done, aborted = rows[0]["run_id"], rows[1]["run_id"]
+    for rid, status in ((done, "completed"), (aborted, "aborted")):
+        (tmp_path / "results" / "v2" / rid).mkdir(parents=True)
+        (tmp_path / "results" / "v2" / rid / "manifest.json").write_text(json.dumps({"status": status}))
+
+    got = _matrix_main(monkeypatch, ["--matrix", str(path), "--resume"])
+    assert [k["run_id"] for k in got] == [r["run_id"] for r in rows if r["run_id"] != done]
+    k, r = got[0], rows[1]
+    assert (k["config"], k["arm"], k["seed"], k["v2"], k["results_subdir"]) == (r["arm"], r["arm"], r["seed"], True, "v2")
+    assert k["workload_env"] == {"LAM_STAR": "6", "KAPPA": "1", "WORKLOAD": "W5", "RHO": str(r["rho"]),
+                                 "DYNAMIC_F": str(r["dynamic_f"]), "DEADLINE": "tight"}
+    assert (k["warmup_s"], k["measurement_s"]) == (r["warmup_s"], r["measurement_s"])
+
+    assert len(_matrix_main(monkeypatch, ["--matrix", str(path)])) == len(rows)  # without --resume: every row
+
+
+def test_matrix_select_expression(tmp_path, monkeypatch):
+    from scripts import experiment_matrix_v2 as mx
+    path = _matrix(tmp_path, mx.build("right-sized"))
+    monkeypatch.setattr(m, "RESULTS_BASE", tmp_path / "results")
+    got = _matrix_main(monkeypatch, ["--matrix", str(path), "--select",
+                                     "experiment == 'E-G' and dynamic_f == 0.3 and seed <= 102"])
+    assert len(got) == 2 * 2 and {k["workload_env"]["DYNAMIC_F"] for k in got} == {"0.3"}
+
+
+def test_matrix_refuses_rows_it_cannot_run_before_starting(tmp_path, monkeypatch):
+    """A row whose treatment the runner cannot apply fails the whole selection up front, never silently."""
+    from scripts import experiment_matrix_v2 as mx
+    rows = mx.build("full")
+    for expr in ("arm == 'LOC'", "refresh == '4x'", "experiment == 'E-S'", "fault == 'kill_half_cloud'",
+                 "arm == 'B1'", "arm == 'RR'"):
+        path = _matrix(tmp_path, rows)
+        with pytest.raises(SystemExit, match="cannot run"):
+            _matrix_main(monkeypatch, ["--matrix", str(path), "--select", f"({expr}) or experiment == 'E-G'"])
+    with pytest.raises(SystemExit, match="cannot run"):  # a real partition needs the tc agents
+        _matrix_main(monkeypatch, ["--matrix", str(path), "--no-wan", "--select", "fault == 'partition_e1_c' and arm == 'DEP'"])
+
+
+def test_matrix_wires_faults_and_template(tmp_path, monkeypatch):
+    from scripts import experiment_matrix_v2 as mx
+    rows = mx.build("right-sized")
+    path = _matrix(tmp_path, rows)
+    monkeypatch.setattr(m, "RESULTS_BASE", tmp_path / "results")
+    monkeypatch.setattr(m, "assert_containers_exist", lambda *a, **k: None)
+    monkeypatch.setattr(m, "worker_containers", lambda vm: [f"w{i}" for i in range(4)])
+    got = _matrix_main(monkeypatch, ["--matrix", str(path), "--select", "seed == 101 and arm == 'DEP' and "
+                                     "experiment in ('E-E', 'E-F', 'E-D')"])
+    faults = [k for k in got if k["failure_fn"] is not None]
+    assert len(faults) == 4 and all(k["wan_emulation"] for k in got)  # broker kill, partition, two kill levels
+    cqi = [k for k in got if k["workload_env"].get("TEMPLATE")]
+    assert len(cqi) == 1 and cqi[0]["workload_env"]["TEMPLATE"] == "cqi_chain"
+
+
+def test_edge_generator_takes_a_single_template():
+    from src.workload import edge_generator as eg
+    from src.workload import schedules as ws
+    base = ["--origin", "E1", "--seed", "1", "--lam-star", "6", "--kappa", "1", "--duration", "1", "--t0", "0",
+            "--epoch-t0", "0", "--out-dir", "x"]
+    assert eg._parse_args(base).template is None
+    assert eg._parse_args(base + ["--template", "cqi_chain"]).template == "cqi_chain"
+    assert ws.workload("W0", 6.0, template="cqi_chain")["mix"].at(100.0) == {"cqi_chain": 1.0}
+    with pytest.raises(KeyError):
+        ws.workload("W0", 6.0, template="nope")
+    cmd = m._build_edge_generator_cmd(run_id="r", results_subdir="v2", seed=5, warmup_s=10, measurement_s=60,
+                                      origin="E2", t0=1.0, epoch_t0=0.0, epoch_s=2.0,
+                                      workload_env={**W, "TEMPLATE": "cqi_chain"})
+    assert "--template cqi_chain" in cmd
+    assert "--template" not in m._build_edge_generator_cmd(run_id="r", results_subdir="v2", seed=5, warmup_s=10,
+                                                           measurement_s=60, origin="E2", t0=1.0, epoch_t0=0.0,
+                                                           epoch_s=2.0, workload_env=W)
+
+
+def test_matrix_tuning_rows_refused_until_the_broker_reads_cap_and_onset(tmp_path, monkeypatch):
+    from scripts import experiment_matrix_v2 as mx
+    rows = mx.build_tuning()
+    path = _matrix(tmp_path, rows)
+    monkeypatch.setattr(m, "RESULTS_BASE", tmp_path / "results")
+    got = _matrix_main(monkeypatch, ["--matrix", str(path), "--select", "knob == 'parallelism'"])
+    assert [k["extra_env"]["CBBA_PARALLELISM"] for k in got] == [str(r["parallelism"]) for r in rows
+                                                                  if r["knob"] == "parallelism"]
+    with pytest.raises(SystemExit, match="cannot run"):
+        _matrix_main(monkeypatch, ["--matrix", str(path)])

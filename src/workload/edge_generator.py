@@ -119,7 +119,8 @@ def offered_from_deploy(args) -> list:
     service = EpochView.snapshot(0, {}, {}, topo, table, rtt, args.tokens_per_demand,
                                  light_s_per_demand=args.light_ms_per_demand / 1000,
                                  device_s_per_demand=DEFAULT_LIGHT_S_PER_DEMAND).stage_s
-    w = ws.workload(args.workload, args.lam_star, rho=args.rho, f=args.dynamic_f, warmup_s=args.warmup)
+    w = ws.workload(args.workload, args.lam_star, rho=args.rho, f=args.dynamic_f, warmup_s=args.warmup,
+                    template=getattr(args, "template", None))
     return ws.offered_sequence(duration_s=args.warmup + args.duration, topology=topo, service_s=service,
                                rtt_min_s=rtt, kappa=args.kappa, substreams=ws.Substreams(args.seed),
                                deadline_slack_s=ws.deadline_slack_s(args.deadline, args.epoch_s), **w)
@@ -137,6 +138,7 @@ def _parse_args(argv=None):
     p.add_argument("--kappa", type=float, required=True, help="value scale (G-4)")
     p.add_argument("--deadline", default="tight", choices=list(ws.DEADLINE_SLACK_EPOCHS),
                    help="tight = 2 x critical path (M-3); relaxed adds 2 epochs (E-A)")
+    p.add_argument("--template", default=None, help="one template instead of the mix (E-D single-template cells)")
     p.add_argument("--warmup", type=float, default=0.0)
     p.add_argument("--duration", type=float, required=True, help="measurement seconds after the warm-up")
     p.add_argument("--t0", type=float, required=True, help="absolute start of the offered clock (both edges)")
