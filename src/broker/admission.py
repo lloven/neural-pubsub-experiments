@@ -89,6 +89,7 @@ class Fragment:
     route: Route
     stages: tuple
     epoch: int  # the event's epoch + 1
+    after: tuple = ()  # the parent's stage ids the appended stages follow (R-1 condition 4: dispatched after them)
 
 
 def append_fragment(event, parent_route: Route, epoch: int, topology: Topology) -> Fragment:
@@ -101,7 +102,7 @@ def append_fragment(event, parent_route: Route, epoch: int, topology: Topology) 
     if off:
         raise ValueError(f"stages {off} are not in the {tier} tier of leaf {route.blocks[0]}: "
                          "no edge-only parent becomes cloud-bound")
-    return Fragment(event.fragment, parent_route, route, tuple(event.stages), epoch + 1)
+    return Fragment(event.fragment, parent_route, route, tuple(event.stages), epoch + 1, tuple(event.after))
 
 
 def skip_stage(dag: PipelineDAG, stage_id: str) -> PipelineDAG:

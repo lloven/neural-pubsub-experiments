@@ -147,7 +147,7 @@ def enc_item(item) -> dict:
     if isinstance(item, adm.Fragment):
         return {"fragment": {"request": enc_request(item.request), "parent_route": enc_route(item.parent_route),
                              "route": enc_route(item.route), "stages": [dataclasses.asdict(s) for s in item.stages],
-                             "epoch": item.epoch}}
+                             "epoch": item.epoch, "after": list(item.after)}}
     return {"request": enc_request(item)}
 
 
@@ -155,7 +155,7 @@ def dec_item(d: Mapping):
     if "fragment" in d:
         f = d["fragment"]
         return adm.Fragment(dec_request(f["request"]), dec_route(f["parent_route"]), dec_route(f["route"]),
-                            tuple(dec_stage(s) for s in f["stages"]), f["epoch"])
+                            tuple(dec_stage(s) for s in f["stages"]), f["epoch"], tuple(f.get("after") or ()))
     return dec_request(d["request"])
 
 
@@ -377,6 +377,10 @@ class DomainBroker:
         self.segs: dict[str, SegmentRun] = {}
         self._skip: dict[str, set] = defaultdict(set)  # revocations that arrived before their segment
         self._fragments: list[tuple[int, Route, tuple]] = []  # (tick, leaf route, stages) for this host's recipes
+        # fragment precedence (V4b ruling 3): a fragment's segment waits for its parent's ``after`` stages here
+        self._done: dict[str, set] = defaultdict(set)  # ponytail: kept for the run; prune at parent release if big
+        self._failed: set = set()  # parents released after a failure
+        self._waiting: dict[str, list] = defaultdict(list)  # parent id -> [(SegmentRun, after stage ids)]
         # clearer
         self._bids: dict[int, dict[str, list]] = defaultdict(dict)
         self._clearing: dict[int, asyncio.Future] = {}
@@ -637,6 +641,8 @@ class DomainBroker:
                 await asyncio.sleep(s.computational_demand * self.config.device_s_per_demand)
         msg = {"req_id": req_id, "origin": self.domain, "edges": p.edges, "stage_vms": stage_vms,
                "segments": [[d, [dataclasses.asdict(s) for s in st]] for d, st in segs]}
+        if isinstance(p.item, adm.Fragment):
+            msg["after"] = {"req_id": p.item.request.parent_id, "stages": list(p.item.after)}
         await self._forward(msg)
 
     async def _forward(self, msg: dict) -> None:
@@ -670,7 +676,31 @@ class DomainBroker:
         run = SegmentRun(msg["req_id"], msg["origin"], st, preds, dict(msg["stage_vms"]), rest, msg["edges"],
                          self.now(), skipped=set(self._skip.pop(msg["req_id"], set())) & set(st))
         self.segs[run.req_id] = run
+        dep = msg.get("after")
+        if dep and not set(dep["stages"]) <= self._done[dep["req_id"]]:
+            if dep["req_id"] in self._failed:
+                await self._stage_failed(run, next(iter(run.stages)), f"parent {dep['req_id']} failed")
+            else:
+                self._waiting[dep["req_id"]].append((run, set(dep["stages"])))
+            return
         await self._advance(run)
+
+    def _mark_done(self, req_id: str, sid: str) -> None:
+        """A stage finished here: wake every fragment segment that waited only for it."""
+        self._done[req_id].add(sid)
+        ready = [x for x in self._waiting.get(req_id, ()) if x[1] <= self._done[req_id]]
+        for x in ready:
+            self._waiting[req_id].remove(x)
+            self._spawn(self._advance(x[0]))
+        if not self._waiting.get(req_id):
+            self._waiting.pop(req_id, None)
+
+    async def release_failed(self, req_id: str) -> None:
+        """A pipeline failed: release it here; fragment segments waiting for it fail without dispatch."""
+        await self._thread(self.host.release, req_id)
+        self._failed.add(req_id)
+        for run, _ in self._waiting.pop(req_id, []):
+            await self._stage_failed(run, next(iter(run.stages)), f"parent {req_id} failed")
 
     async def _advance(self, run: SegmentRun) -> None:
         if run.over:
@@ -685,6 +715,7 @@ class DomainBroker:
                 changed = True
                 if sid in run.skipped:
                     run.finished.add(sid)
+                    self._mark_done(run.req_id, sid)
                 else:
                     self._spawn(self._dispatch(run, sid))
         if len(run.finished) == len(run.stages):
@@ -738,6 +769,7 @@ class DomainBroker:
                 await self._stage_failed(run, req.stage_id, req.error or "stage failed")
             return {"status": "ok"}
         run.finished.add(req.stage_id)
+        self._mark_done(run.req_id, req.stage_id)
         await self._thread(self._complete_stage, run.req_id, req.stage_id)
         await self._advance(run)
         return {"status": "ok"}
@@ -782,7 +814,7 @@ class DomainBroker:
         if not body["success"]:
             for d in p.route.domains:
                 if d == self.domain:
-                    await self._thread(self.host.release, req_id)
+                    await self.release_failed(req_id)
                 else:
                     with contextlib.suppress(httpx.HTTPError):
                         await self._post(self.url_of(d), "/v2/release", {"req_id": req_id})
@@ -1033,7 +1065,7 @@ class DomainBroker:
 
         @app.post("/v2/release")
         async def release(body: dict) -> dict:
-            await broker._thread(broker.host.release, body["req_id"])
+            await broker.release_failed(body["req_id"])
             return {"status": "ok"}
 
         @app.post("/v2/revoke")
