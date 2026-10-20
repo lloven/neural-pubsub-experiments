@@ -59,7 +59,7 @@ def _decide_server(seen: list, sha: str = SHA) -> httpx.AsyncClient:
         seen.append((request.url.path, body))
         return httpx.Response(200, json={
             "label": 1, "probs": [0.2, 0.8], "n_tokens": body["n_tokens"],
-            "model_sha256": sha, "service_ms": 3.0})
+            "model_sha256": sha, "service_ms": 3.0, "t_start": 100.0, "t_end": 100.004})
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
 
@@ -318,3 +318,33 @@ def test_server_service_ms_reaches_the_report():
     w._http_client = _Client()
     asyncio.run(w._report_result(model))
     assert sent["server_ms"] == 3.0 and StageResultRequest(**sent).server_ms == 3.0
+
+
+def test_server_busy_interval_reaches_the_report():
+    """G-e: the server's [t_start, t_end] of a model stage travels with the result as server_t0, server_t1."""
+    from unittest.mock import patch
+
+    from src.broker.models import StageResultRequest
+
+    w = Worker(_cfg())
+    w._http_client = _decide_server([])
+
+    async def report(self, result, *, result_url=""):
+        pass
+
+    with patch.object(Worker, "_report_result", new=report):
+        model = asyncio.run(w.execute_stage(_stage()))
+        light = asyncio.run(w.execute_stage(_stage("data_collect", 0.01, "cu_collect", "CU")))
+    assert (model.server_t0, model.server_t1) == (100.0, 100.004)
+    assert (light.server_t0, light.server_t1) == (None, None)
+    sent = {}
+
+    class _Client:
+        async def post(self, url, json, timeout):
+            sent.update(json)
+            return httpx.Response(200, request=httpx.Request("POST", url))
+
+    w._http_client = _Client()
+    asyncio.run(w._report_result(model))
+    req = StageResultRequest(**sent)
+    assert (req.server_t0, req.server_t1) == (100.0, 100.004)

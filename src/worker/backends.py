@@ -35,6 +35,8 @@ class BackendResult:
     model_sha256: str     # "" when the backend does not report one
     service_ms: float
     server_ms: Optional[float] = None  # the inference server's own service time (decide calls only)
+    server_t0: Optional[float] = None  # its busy interval on the server's wall clock (decide calls only; G-e)
+    server_t1: Optional[float] = None
 
 
 def backend_for(stage_type: str, tier: str) -> str:
@@ -124,7 +126,7 @@ def expected_service_s(assignment, cfg) -> float:
 async def run(assignment, cfg, client) -> BackendResult:
     backend = backend_for(assignment.stage_type, assignment.metadata.get("tier", ""))
     t0 = time.perf_counter()
-    sha, server_ms = "", None
+    sha, server_ms, t_srv = "", None, (None, None)
     if backend == "light":
         await asyncio.sleep(
             assignment.computational_demand * cfg.light_ms_per_demand / 1000.0)
@@ -133,8 +135,8 @@ async def run(assignment, cfg, client) -> BackendResult:
     elif cfg.inference_api == "completions":
         await _completions(assignment, cfg, client)
     else:
-        sha, server_ms = await _decide(assignment, cfg, client)
-    return BackendResult(backend, sha, (time.perf_counter() - t0) * 1000.0, server_ms)
+        sha, server_ms, *t_srv = await _decide(assignment, cfg, client)
+    return BackendResult(backend, sha, (time.perf_counter() - t0) * 1000.0, server_ms, *t_srv)
 
 
 def endpoint_for_worker(cfg) -> str:
@@ -160,8 +162,9 @@ async def _post(cfg, client, path: str, payload: dict) -> httpx.Response:
     return response
 
 
-async def _decide(assignment, cfg, client) -> tuple[str, Optional[float]]:
-    """The stage as one ``decide`` call; returns the server's model sha256 and its own service_ms.
+async def _decide(assignment, cfg, client) -> tuple:
+    """The stage as one ``decide`` call; returns the server's model sha256, its own service_ms and its busy
+    interval (t_start, t_end).
 
     The seed is a function of the stage, so a rerun sends the same inputs.
     A sha256 that differs from the pin fails the stage.
@@ -179,7 +182,7 @@ async def _decide(assignment, cfg, client) -> tuple[str, Optional[float]]:
     if pinned and sha != pinned:
         raise RuntimeError(f"model {model!r} answered with sha256 {sha!r}, "
                            f"pinned {pinned}")
-    return sha, body.get("service_ms")
+    return sha, body.get("service_ms"), body.get("t_start"), body.get("t_end")
 
 
 async def _completions(assignment, cfg, client) -> None:

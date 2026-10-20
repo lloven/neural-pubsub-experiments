@@ -301,6 +301,11 @@ class CentralisedPlacer:
         self.events.append({"op": op, "req_id": self.alias.get(key, key), "t": time.time(), **kw})
 
 
+#: G-e's inputs beside the DomainBroker's stage columns: ready at the broker, sent to the worker, the server's
+#: busy interval (wall clock; empty where the stage never reaches the inference server).
+DISPATCH_COLUMNS = ("t_ready", "t_send", "server_t0", "server_t1")
+
+
 def append_key(pipeline_id: str) -> str:
     return f"{pipeline_id}+append"
 
@@ -339,7 +344,8 @@ class CentralEpochLog:
         self.k: int | None = None
         self.lines: dict = {}
         self.view = None
-        self.stage_info: dict[str, dict[str, list]] = {}   # pipeline -> stage -> [logged req id, vm, t_dispatch]
+        self.stage_info: dict[str, dict[str, dict]] = {}   # pipeline -> stage -> req id, vm and its times (G-e)
+        self.finished: dict[str, dict[str, float]] = {}    # pipeline -> stage -> its result's (or revoke's) arrival
 
     def tick(self, k: int) -> None:
         """Close the open epoch's lines and snapshot epoch ``k`` (a no-op unless ``k`` is later)."""
@@ -402,32 +408,47 @@ class CentralEpochLog:
 
     def plan(self, pipeline_id: str, vm_plan: Mapping[str, str], req_id: str) -> None:
         """The admitted stages' VMs; their rows carry ``req_id`` (the arrival's or the fragment's)."""
-        info = self.stage_info.setdefault(pipeline_id, {})
-        info.update({sid: [req_id, vm, None] for sid, vm in vm_plan.items()})
+        info, t = self.stage_info.setdefault(pipeline_id, {}), time.time()
+        info.update({sid: {"req": req_id, "vm": vm, "t_admit": t} for sid, vm in vm_plan.items()})
 
-    def dispatched(self, pipeline_id: str, stage_id: str, t: float) -> None:
+    def done_at(self, pipeline_id: str, stage_id: str, t: float) -> None:
+        """A stage's result (or its revocation) reached the broker at ``t``: its successors may be ready."""
+        self.finished.setdefault(pipeline_id, {})[stage_id] = t
+
+    def dispatched(self, pipeline_id: str, stage_id: str, t: float, preds=()) -> None:
+        """The stage found ready at ``t``; ready since its admission or its last predecessor's ``done_at``."""
         info = self.stage_info.get(pipeline_id, {}).get(stage_id)
         if info is not None:
-            info[2] = t
+            done = self.finished.get(pipeline_id, {})
+            info.update(t_dispatch=t, t_ready=max([info["t_admit"], *(done[p] for p in preds if p in done)]))
+
+    def sent(self, pipeline_id: str, stage_id: str, t: float) -> None:
+        info = self.stage_info.get(pipeline_id, {}).get(stage_id)
+        if info is not None:
+            info["t_send"] = t
 
     def drop(self, pipeline_id: str) -> None:
         self.stage_info.pop(pipeline_id, None)
+        self.finished.pop(pipeline_id, None)
 
     def stage_result(self, pipeline_id: str, stage_id: str, row: Mapping, req_id: str | None = None) -> None:
         """One ``stages-<domain>.csv`` row (``domain_broker.stage_row``), the domain that of the stage's VM;
-        ``row``: vm, backend, model_sha256, ms, server_ms, success and t_dispatch (the dispatch epoch's time)."""
+        ``row``: vm, backend, model_sha256, ms, server_ms, success, t_dispatch (the dispatch epoch's time) and
+        server_t0, server_t1; G-e's columns follow the DomainBroker's (``DISPATCH_COLUMNS``)."""
         import csv
 
         from src.broker.domain_broker import STAGE_COLUMNS, stage_row
 
         if self.run_dir is None:
             return
-        info = self.stage_info.get(pipeline_id, {}).get(stage_id) or [req_id or pipeline_id, row.get("vm"), None]
-        row = {**row, "vm": row.get("vm") or info[1]}
-        t = row.get("t_dispatch") if row.get("t_dispatch") is not None else info[2]
+        info = self.stage_info.get(pipeline_id, {}).get(stage_id) or {"req": req_id or pipeline_id, "vm": row.get("vm")}
+        row = {**row, "vm": row.get("vm") or info["vm"]}
+        t = row.get("t_dispatch") if row.get("t_dispatch") is not None else info.get("t_dispatch")
         d = self.placer.domain_of[row["vm"]]
-        out = stage_row(req_id or info[0], stage_id, d, row, self.clock.index(self.now() if t is None else t))
-        cols = STAGE_COLUMNS
+        out = stage_row(req_id or info["req"], stage_id, d, row, self.clock.index(self.now() if t is None else t))
+        out.update(t_ready=info.get("t_ready"), t_send=info.get("t_send"), server_t0=row.get("server_t0"),
+                   server_t1=row.get("server_t1"))
+        cols = (*STAGE_COLUMNS, *DISPATCH_COLUMNS)
         if self.placer.mode == "sl":  # every SL record is labelled (15 section 3.3)
             cols, out = (*cols, "outside_proved_region"), {**out, "outside_proved_region": True}
         path = self.run_dir / f"stages-{d}.csv"

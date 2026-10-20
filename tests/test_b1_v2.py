@@ -324,6 +324,7 @@ def test_stage_rows_follow_v2_schema(tmp_path, mode):
     import csv
 
     from scripts.replay import gates
+    from src.broker.b1_v2 import DISPATCH_COLUMNS
     from src.broker.domain_broker import STAGE_COLUMNS
     from src.inference.server import load_models_yaml
     from src.market.routes import stage_class
@@ -352,7 +353,7 @@ def test_stage_rows_follow_v2_schema(tmp_path, mode):
     for path in sorted(tmp_path.glob("stages-*.csv")):
         with path.open() as f:
             rd = csv.DictReader(f)
-            assert tuple(rd.fieldnames) == STAGE_COLUMNS
+            assert tuple(rd.fieldnames) == (*STAGE_COLUMNS, *DISPATCH_COLUMNS)
             got_rows = list(rd)
         assert {r["domain"] for r in got_rows} == {path.stem.split("-", 1)[1]}
         rows += got_rows
@@ -419,3 +420,44 @@ def test_ledger_changes_logged_on_tick_line(tmp_path, mode):
     assert not any(rid == "r2" and op != "revoke" for o in ops.values() for op, rid in o)
     gc = gates.g_c(tmp_path, TPD)
     assert gc["failures"] == [] and gc["checks"] == 3 * 4  # G-c runs on the centralised arms (no skip)
+
+
+@pytest.mark.parametrize("mode", ["b1_v2", "rr_global"])
+def test_stage_rows_carry_dispatch_timestamps(tmp_path, mode):
+    """G-e's inputs on the v1 path: t_ready (admitted, every predecessor's result received), t_send (the POST to
+    the worker) and the server's busy interval [server_t0, server_t1] as the worker reports it."""
+    import csv
+    import time
+
+    from tests.test_centralised_offered_sequence import _central, _offered, _submit
+
+    b, c = _central(tmp_path, mode)
+    sent = {}
+    b._send_to_worker = AsyncMock(side_effect=lambda url, payload, **kw: sent.setdefault(
+        payload["stage_id"], time.time()))
+    t_before = time.time()
+    _submit(c, _offered(1, origin="E1"))
+    pid, _ = b._v2_runs["r000001"]
+    ps = b._active_pipelines[pid]
+    dag = ps.dag
+    posted = {}
+    for i, sid in enumerate(dag.topological_sort()):
+        posted[sid] = time.time()
+        r = c.post("/result", json={
+            "pipeline_id": pid, "stage_id": sid, "node_id": ps.placement[sid], "start_time": 0.0, "end_time": 0.1,
+            "processing_time_ms": 60.0, "compute_backend": "endpoint", "server_ms": 50.0,
+            "server_t0": 1000.0 + i, "server_t1": 1000.05 + i})
+        assert r.status_code == 200, r.text
+    b.central_log.flush()
+    rows = {}
+    for path in tmp_path.glob("stages-*.csv"):
+        with path.open() as f:
+            rows.update({r["stage"]: r for r in csv.DictReader(f)})
+    assert set(rows) == set(dag.stages)
+    for i, sid in enumerate(dag.topological_sort()):
+        r = rows[sid]
+        ready, send = float(r["t_ready"]), float(r["t_send"])
+        preds = dag.predecessors(sid)
+        assert ready >= max([t_before] + [posted[p] for p in preds])
+        assert ready <= send <= sent[sid] < send + 0.5
+        assert (float(r["server_t0"]), float(r["server_t1"])) == (1000.0 + i, 1000.05 + i)
