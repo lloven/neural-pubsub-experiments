@@ -1007,8 +1007,13 @@ def _build_workload_cmd(
     warmup_s: int,
     measurement_s: int,
     workload_env: dict[str, str] | None,
+    broker_url: str = "http://localhost:8080",
+    origin_domain: str | None = None,
 ) -> str:
     """Build the docker-run command for the workload generator.
+
+    ``broker_url`` and ``origin_domain`` come from ``ingress_plan``: a
+    centralised arm's edge generators post to vm1's broker with their origin.
 
     ARRIVAL_RATE MUST be present in ``workload_env``; it is extracted and
     passed as ``--arrival-rate`` on the generator CLI. The workload generator
@@ -1038,7 +1043,8 @@ def _build_workload_cmd(
         f"-v $PWD/results:/results "
         f"neural-pubsub:latest "
         f"-m src.workload.generator "
-        f"--broker-url http://localhost:8080 "
+        f"--broker-url {broker_url} "
+        + (f"--origin-domain {origin_domain} " if origin_domain else "") +
         f"--seed {seed} "
         f"--warmup {warmup_s} "
         f"--duration {warmup_s + measurement_s} "
@@ -1097,6 +1103,24 @@ def verify_host_flags(expected: dict[str, str], oracle_mode: bool = False,
                                                   for k, (g, w) in diff.items()))
     if bad:
         raise RuntimeError("host switches disagree with flags.json: " + "; ".join(bad))
+
+
+def ingress_plan(oracle_mode: bool = False) -> list[tuple[VMConfig, str, str]]:
+    """(generator VM, broker URL, origin edge) per edge site of deploy/topology.yaml.
+
+    Market arms: each edge's generator posts to its own broker. Centralised
+    arms (oracle mode, one broker on vm1): every edge's generator posts to
+    vm1's broker and names its origin (11 G-5).
+    """
+    from src.market.routes import load_topology
+    by_name = {v.name: v for v in VMS}
+    plan = []
+    for edge, site in load_topology(TOPOLOGY_FILE).edges.items():
+        vm = by_name[site.vm]
+        url = ("http://localhost:8080" if not oracle_mode or vm == VMS[0]
+               else f"http://{VMS[0].ip}:8080")
+        plan.append((vm, url, edge))
+    return plan
 
 
 def _git_commit() -> str:
@@ -1324,6 +1348,9 @@ CONFIG_MAP = {
                         "broker_module": "src.broker.static_broker",
                         "static_placement": "random"},
     "neural":          {"placement": "neural", "governance": "none"},
+    # --- Centralised arms on the v2 layout (V11): one broker on vm1, every worker ---
+    "B1-v2":           {"placement": "b1_v2", "governance": "all", "oracle_mode": True},
+    "rr-global":       {"placement": "rr_global", "governance": "all", "oracle_mode": True},
     # --- Market/allocation strategies ---
     "oracle-global":   {"placement": "oracle",        "governance": "all"},
     "oracle-sharded":  {"placement": "sharded_oracle", "governance": "all",
@@ -1386,6 +1413,7 @@ def main() -> None:
         governance_config=cfg["governance"],
         broker_module=cfg.get("broker_module"),
         placement=cfg.get("static_placement"),
+        oracle_mode=cfg.get("oracle_mode", False),
         oracle_sharded_mode=cfg.get("oracle_sharded_mode", False),
         warmup_s=args.warmup,
         measurement_s=args.measurement,

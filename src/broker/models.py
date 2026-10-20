@@ -137,6 +137,7 @@ class PipelineState:
     completed_stages: set[str] = field(default_factory=set)
     dispatched_stages: set[str] = field(default_factory=set)
     failed: bool = False
+    origin: str = ""  # ingress edge of a centralised arm's request (B1-v2, rr-global)
     error: Optional[str] = None
     all_stages: set[str] = field(default_factory=set, init=False, repr=False)
     # Funnel resilience fields (Section 4.4.3)
