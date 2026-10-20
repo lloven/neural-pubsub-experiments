@@ -183,3 +183,29 @@ def test_centralised_arms_are_vm1s_v1_broker_fed_by_both_generators(tmp_path, ar
                               t0=1010.0, epoch_t0=T0, epoch_s=DELTA, arm=arm)
         assert a[a.index("--broker-url") + 1] == "http://127.0.0.1:8080" and a[a.index("--origin") + 1] == o
     assert ls.broker_ports(arm) == [8080] and ls.broker_ports("DEP") == [8080, 8081, 8082]
+
+
+def test_summary_reports_g_e_where_the_stage_rows_carry_its_timestamps(tmp_path):
+    """G-e per run: mean dispatch lag per model stage and the largest per-VM, per-epoch idle share while a stage
+    lagged; n/a where the stage rows lack t_ready (the DomainBroker's, until stream A adds it)."""
+    import csv
+
+    _gen_rows(tmp_path, "E1", [])
+    _gen_rows(tmp_path, "E2", [])
+    metrics = {"vm1": {"p": 1, "epoch_s": DELTA, "epoch_t0": T0, "max_concurrency": 1, "epochs": []}}
+    path = tmp_path / "stages-E1.csv"
+    with path.open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=("stage", "vm", "backend"))
+        w.writeheader()
+        w.writerow({"stage": "a", "vm": "vm1", "backend": "endpoint"})
+    row = ls.summarize(tmp_path, metrics, t_measure=T0, epoch_t0=T0, epoch_s=DELTA, replayed=[])
+    assert row["G-e"] == "n/a"
+    t = T0 + 0.1
+    with path.open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=("stage", "vm", "backend", "t_ready", "t_send", "server_t0", "server_t1"))
+        w.writeheader()
+        w.writerow({"stage": "a", "vm": "vm1", "backend": "endpoint", "t_ready": t, "t_send": t + 0.01 * DELTA,
+                    "server_t0": t + 0.01 * DELTA, "server_t1": t + 0.02 * DELTA})
+    row = ls.summarize(tmp_path, metrics, t_measure=T0, epoch_t0=T0, epoch_s=DELTA, replayed=[])
+    assert row["G-e"]["mean_lag_ms"] == pytest.approx(10 * DELTA)
+    assert row["G-e"]["max_share"] == pytest.approx(0.01) and row["G-e"]["stages"] == 1

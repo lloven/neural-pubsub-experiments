@@ -179,6 +179,16 @@ def summarize(run_dir, metrics: dict, *, t_measure: float, epoch_t0: float, epoc
             if e["busy_s"] > e["capacity_thread_s"] * (1 + 1e-9):
                 bad.append(f"{vm} epoch {e['k']} busy {e['busy_s']:.3f} s > {e['capacity_thread_s']:.3f} s")
     row.update(inference_gate="FAIL " + "; ".join(bad) if bad else "pass", max_busy_share=share)
+    from scripts.replay.gate_dispatch import g_e
+    from scripts.replay.gates import _stage_rows
+
+    rows = _stage_rows(run_dir)  # G-e needs t_ready on every row (the DomainBroker's lack it until stream A adds it)
+    if rows and all(r.get("t_ready") is not None for r in rows):
+        ge = g_e(rows, {vm: m["p"] for vm, m in metrics.items()}, epoch_t0, epoch_s, k0)
+        row["G-e"] = {"mean_lag_ms": 1000 * ge["mean_lag_s"], "max_share": ge["max_share"], "stages": ge["stages"],
+                      "mean_share": {vm: sum(e.values()) / len(e) for vm, e in ge["share"].items() if e}}
+    else:
+        row["G-e"] = "n/a"
     return row
 
 
