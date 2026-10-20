@@ -188,7 +188,9 @@ def test_server_concurrency_never_exceeds_P():
     assert m["calls"] == 12
     # G-a: busy thread-seconds in an epoch stay within P x epoch_s
     (epoch,) = m["epochs"]
-    assert epoch["busy_s"] == pytest.approx(12 * 0.02, rel=0.5)
+    # time.sleep(0.02) is a floor, not a duration: load stretches it without bound, so only the floor is asserted
+    # (a server that under-books busy time fails it); the upper bound is the capacity line below.
+    assert epoch["busy_s"] >= 12 * 0.02 * 0.95
     assert epoch["busy_s"] <= epoch["capacity_thread_s"]
     assert epoch["capacity_thread_s"] == pytest.approx(3 * 1000.0)
 
