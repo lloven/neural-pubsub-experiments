@@ -90,11 +90,17 @@ from src.worker import backends  # noqa: E402
 from src.worker.worker import StageAssignment, Worker, WorkerConfig  # noqa: E402
 
 
+#: what ``Worker._infer`` returns: the backend seam's result
+_OK = backends.BackendResult("endpoint", "", 0.0)
+
+
 def _worker(**kw) -> Worker:
     base = dict(node_id="w0", domain_id="d1", slice_id="edge", capacity=1.0,
                 broker_url="http://broker:8080", compute_backend="endpoint",
                 inference_endpoint="http://localhost:18080", server_slots=1,
-                epoch_s=100.0)
+                epoch_s=100.0, inference_model="m",
+                # endpoint mode needs the bench's curve; 1 s per demand unit
+                service_curve=backends.ServiceCurve({"m": [(256, 1.0)]}))
     base.update(kw)
     return Worker(WorkerConfig(**base))
 
@@ -129,7 +135,7 @@ class TestWorkerCapacity:
             seen["in_use"] = w._slots.in_use
 
         with patch("asyncio.sleep", new=fake_sleep), \
-             patch.object(Worker, "_infer", new=AsyncMock()) as infer:
+             patch.object(Worker, "_infer", new=AsyncMock(return_value=_OK)) as infer:
             res = asyncio.run(w.execute_stage(_stage("data_collect", 0.1)))
         infer.assert_not_awaited()
         assert seen["in_use"] == 0
@@ -142,6 +148,7 @@ class TestWorkerCapacity:
 
         async def fake_infer(self, assignment):
             seen["in_use"] = w._slots.in_use
+            return _OK
 
         with patch.object(Worker, "_infer", new=fake_infer):
             res = asyncio.run(w.execute_stage(_stage()))
@@ -159,6 +166,7 @@ class TestWorkerCapacity:
             peak = max(peak, live)
             await asyncio.sleep(0.01)
             live -= 1
+            return _OK
 
         async def main():
             await asyncio.gather(*(w.execute_stage(_stage(sid=f"s{i}"))
@@ -173,6 +181,7 @@ class TestWorkerCapacity:
 
         async def fake_infer(self, assignment):
             await asyncio.sleep(0.02)
+            return _OK
 
         async def main():
             await asyncio.gather(*(w.execute_stage(_stage(sid=f"s{i}"))
@@ -186,7 +195,7 @@ class TestWorkerCapacity:
     def test_admission_refuses_beyond_epoch_residual(self):
         # P = 1, epoch 0.5 s: residual 0.5 thread-s; prior = demand x speed
         w = _worker(epoch_s=0.5, processing_speed=1.0)
-        with patch.object(Worker, "_infer", new=AsyncMock()) as infer:
+        with patch.object(Worker, "_infer", new=AsyncMock(return_value=_OK)) as infer:
             res = asyncio.run(w.execute_stage(_stage(demand=0.8)))
         infer.assert_not_awaited()
         assert res.success is False
@@ -194,7 +203,7 @@ class TestWorkerCapacity:
 
     def test_endpoint_stage_charges_the_work_account(self):
         w = _worker()
-        with patch.object(Worker, "_infer", new=AsyncMock()):
+        with patch.object(Worker, "_infer", new=AsyncMock(return_value=_OK)):
             asyncio.run(w.execute_stage(_stage()))
         assert w._work.busy_s > 0.0
         assert w._service.get("predict") is not None
@@ -210,7 +219,7 @@ class TestWorkerCapacity:
         from httpx import ASGITransport, AsyncClient
 
         w = _worker(server_slots=3, epoch_s=2.0)
-        with patch.object(Worker, "_infer", new=AsyncMock()):
+        with patch.object(Worker, "_infer", new=AsyncMock(return_value=_OK)):
             await w.execute_stage(_stage())
         async with AsyncClient(transport=ASGITransport(app=w._app),
                                base_url="http://test") as client:

@@ -1,0 +1,7 @@
+# Inference server image (src/inference/server.py). The export tools
+# (torch, transformers; scripts/export_onnx_int8.py) stay on the laptop.
+numpy>=1.24
+pyyaml>=6.0
+fastapi>=0.100
+uvicorn>=0.20
+onnxruntime==1.24.3

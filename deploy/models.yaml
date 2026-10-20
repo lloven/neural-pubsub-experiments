@@ -1,0 +1,21 @@
+# Model per decision stage type, with the sha256 each model file is pinned to.
+# Read by the inference server (src/inference/server.py: loads every model and
+# refuses a file whose sha256 differs) and by the workers (stage type -> model,
+# and the sha256 every decide response must carry).
+#
+# Filled from the attended bench (scripts/calibrate_inference.py); empty until
+# then, so a server started on this file exits instead of serving nothing.
+#
+# schema: nps.models/1
+# models:
+#   <name>:
+#     path: <file>.onnx         # int8 ONNX, relative to this file
+#     sha256: <64 hex>          # scripts/export_onnx_int8.py writes <file>.sha256
+#     max_length: 512           # longer inputs run as sequential passes
+#     vocab_size: 30522         # input ids are drawn in [0, vocab_size)
+#     source: <model card URL>  # licence checked per model card before release
+# stage_types:                  # every stage type except data_collect
+#   <stage_type>: <name>
+schema: nps.models/1
+models: {}
+stage_types: {}

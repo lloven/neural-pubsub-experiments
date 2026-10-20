@@ -11,6 +11,7 @@ Usage:
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import logging
 import math
@@ -24,6 +25,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
+from src.inference.server import ModelsConfig, load_models_yaml
 from src.worker import backends
 from src.worker.capacity import EpochWorkAccount, ServerSlots, ServiceEwma
 
@@ -181,6 +183,15 @@ class WorkerConfig:
     # max_tokens = ceil(demand x this). The registration pins the constant;
     # the default is deliberately not a calibrated value.
     inference_tokens_per_demand: float = 256.0
+    # "decide": the encoder server's POST /v1/decide, sized by input tokens;
+    # "completions": the OpenAI-compatible path, sized by max_tokens.
+    inference_api: str = "decide"
+    # Stage type -> model and the sha256 pinned per model (deploy/models.yaml);
+    # without it every stage uses inference_model and no sha256 is checked.
+    inference_models: Optional[ModelsConfig] = None
+    # The bench's service curve for this VM (deploy/capacity/<vm>.json): the
+    # expected service time of a model stage. Endpoint mode requires it.
+    service_curve: Optional[backends.ServiceCurve] = None
 
     # --- capacity: thread-seconds per epoch -----------------------------
     # P concurrent model calls (set from the bench); the epoch offers
@@ -203,6 +214,15 @@ class WorkerConfig:
                 "compute_backend='endpoint' requires inference_endpoint; "
                 "without it the worker would report instant stages."
             )
+        if self.inference_api not in ("decide", "completions"):
+            raise ValueError(
+                f"inference_api must be 'decide' or 'completions', "
+                f"got {self.inference_api!r}")
+        if self.compute_backend == "endpoint" and self.service_curve is None:
+            raise ValueError(
+                "compute_backend='endpoint' requires the bench's service curve "
+                "(WORKER_INFERENCE_SERVICE_CURVE); expected service times come "
+                "from it and there is no fallback.")
 
 
 @dataclass
@@ -264,6 +284,9 @@ class StageResult:
     # back to sleep", and a silent fallback would otherwise look like a fast
     # tier and read as a placement finding.
     compute_backend: str = "sleep"
+    # sha256 of the model that served an endpoint stage, as the server reports
+    # it; "" for light, device and sleep stages.
+    model_sha256: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -292,6 +315,7 @@ class StageResultModel(BaseModel):
     success: bool = True
     error: Optional[str] = None
     compute_backend: str = "sleep"
+    model_sha256: str = ""
 
 
 class HealthModel(BaseModel):
@@ -542,12 +566,14 @@ class Worker:
             self._work.start_epoch()
             self._epoch = k
 
-    async def _run_endpoint(self, assignment: StageAssignment) -> None:
-        """Admit against the epoch residual, then hold a slot for the call."""
+    async def _run_endpoint(self, assignment: StageAssignment) -> str:
+        """Admit against the epoch residual, then hold a slot for the call.
+
+        The expected service time is the bench's curve at the stage's size.
+        Returns the model sha256 the server reported.
+        """
         self._tick_epoch()
-        expected_s = self._service.get(assignment.stage_type)
-        if expected_s is None:   # prior until the first measurement
-            expected_s = assignment.computational_demand * self.config.processing_speed
+        expected_s = backends.expected_service_s(assignment, self.config)
         if not self._work.admit(expected_s):
             raise RuntimeError(
                 f"epoch_capacity: expected {expected_s:.3f} thread-s exceeds "
@@ -558,13 +584,14 @@ class Worker:
             async with self._slots:
                 t0 = time.perf_counter()
                 try:
-                    await self._infer(assignment)
+                    res = await self._infer(assignment)
                 finally:
                     service_s = time.perf_counter() - t0
             self._service.update(assignment.stage_type, service_s)
         finally:
             self._tick_epoch()
             self._work.record(service_s, expected_service_s=expected_s)
+        return res.model_sha256
 
     async def execute_stage(self, assignment: StageAssignment) -> StageResult:
         """Simulate execution of a pipeline stage.
@@ -596,6 +623,7 @@ class Worker:
         error: Optional[str] = None
         success = True
         backend_used = self.config.compute_backend
+        model_sha256 = ""
 
         try:
             if self.config.compute_backend == "endpoint":
@@ -609,7 +637,7 @@ class Worker:
                     backend_used,
                 )
                 if backend_used == "endpoint":
-                    await self._run_endpoint(assignment)
+                    model_sha256 = await self._run_endpoint(assignment)
                 else:
                     await backends.run(assignment, self.config, self._http_client)
             else:
@@ -648,6 +676,7 @@ class Worker:
             success=success,
             error=error,
             compute_backend=backend_used,
+            model_sha256=model_sha256,
         )
 
         # Sharded-oracle: if the dispatcher specified an explicit
@@ -686,6 +715,7 @@ class Worker:
             # admissibility gate failed a window whose service-time medians
             # prove real inference ran.
             "compute_backend": result.compute_backend,
+            "model_sha256": result.model_sha256,
         }
         if self._http_client is None:
             logger.warning(
@@ -870,6 +900,25 @@ def _parse_args():
         help="Per-call inference timeout in seconds, or $WORKER_INFERENCE_TIMEOUT_S.",
     )
     parser.add_argument(
+        "--inference-api",
+        default=os.environ.get("WORKER_INFERENCE_API", "decide"),
+        dest="inference_api",
+        help="'decide' (encoder server) or 'completions', or $WORKER_INFERENCE_API.",
+    )
+    parser.add_argument(
+        "--inference-model-map",
+        default=os.environ.get("WORKER_INFERENCE_MODEL_MAP", ""),
+        dest="inference_model_map",
+        help="Path to deploy/models.yaml, or $WORKER_INFERENCE_MODEL_MAP.",
+    )
+    parser.add_argument(
+        "--inference-service-curve",
+        default=os.environ.get("WORKER_INFERENCE_SERVICE_CURVE", ""),
+        dest="inference_service_curve",
+        help="Path to the bench's service-curve file for this VM, or "
+             "$WORKER_INFERENCE_SERVICE_CURVE.",
+    )
+    parser.add_argument(
         "--epoch-s", type=float,
         default=float(os.environ.get("EPOCH_S", "2.0")), dest="epoch_s",
         help="Epoch length in seconds, or $EPOCH_S.",
@@ -889,11 +938,9 @@ def _parse_args():
     return parser.parse_args()
 
 
-def main() -> None:
-    """CLI entry point for the worker process."""
-    logging.basicConfig(level=logging.INFO)
-    args = _parse_args()
-    config = WorkerConfig(
+def config_from_args(args: argparse.Namespace) -> WorkerConfig:
+    """Build the worker config, loading the model map and the service curve."""
+    return WorkerConfig(
         node_id=args.node_id,
         domain_id=args.domain_id,
         slice_id=args.slice_id,
@@ -911,7 +958,18 @@ def main() -> None:
         epoch_s=args.epoch_s,
         epoch_t0=args.epoch_t0,
         light_ms_per_demand=args.light_ms_per_demand,
+        inference_api=args.inference_api,
+        inference_models=(load_models_yaml(args.inference_model_map)
+                          if args.inference_model_map else None),
+        service_curve=(backends.load_service_curve(args.inference_service_curve)
+                       if args.inference_service_curve else None),
     )
+
+
+def main() -> None:
+    """CLI entry point for the worker process."""
+    logging.basicConfig(level=logging.INFO)
+    config = config_from_args(_parse_args())
     worker = Worker(config)
     asyncio.run(worker.run())
 
