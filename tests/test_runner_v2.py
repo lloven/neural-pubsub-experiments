@@ -8,7 +8,7 @@ import pytest
 from scripts import multi_vm_runner as m
 from tests.capacity_fixture import write_capacity_files
 
-V2_ARMS = ("DEP", "EXA", "CBBA", "HBA", "SL-v2", "MKT0", "FED0", "LED0", "GOV0", "PX0")
+V2_ARMS = ("DEP", "EXA", "CBBA", "HBA", "SL2", "MKT0", "FED0", "LED0", "GOV0", "PX0")
 W = {"LAM_STAR": "6", "KAPPA": "1.0"}
 
 
@@ -29,19 +29,27 @@ def test_config_map_has_every_v2_arm_on_the_domain_broker(name):
     assert cfg["v2"] is True and not cfg.get("oracle_mode")
     assert cfg["arm"] in m.ARMS
     assert m.ARMS[cfg["arm"]] == {"DEP": {}, "EXA": {"ALLOCATOR": "exact"}, "CBBA": {"ALLOCATOR": "cbba"},
-                                  "HBA": {"ALLOCATOR": "hormone"}, "SL-v2": {"ARM": "SL"},
+                                  "HBA": {"ALLOCATOR": "hormone"}, "SL2": {"ARM": "SL2"},
                                   "MKT0": {"ALLOCATOR": "capacity_first_fit"}, "FED0": {"FEDERATION": "off"},
                                   "LED0": {"RESERVATION_LEDGER": "off"}, "GOV0": {"GOVERNANCE": "off"},
                                   "PX0": {"PRICES": "fixed"}}[name]
 
 
+def test_v2_broker_cmd_is_the_broker_cli():
+    assert m.v2_broker_cmd("vm2", "DEP_seed-3", "v2") == (
+        "python -m src.broker.domain_broker --vm vm2 --run-dir /results/v2/DEP_seed-3 --run-id DEP_seed-3")
+
+
 def test_v2_broker_on_vm1_vm2_vm3_only_and_workers_from_compose(n_w, monkeypatch):
     calls = _calls(monkeypatch)
-    m.start_cluster(placement_mode="v2", v2=True, extra_env={"EPOCH_T0": "123"}, dry_run=True)
-    brokers = {vm: c for vm, c in calls if m.v2_broker_cmd(vm) in c}
+    m.start_cluster(placement_mode="v2", v2=True, extra_env={"EPOCH_T0": "123"}, run_id="r", results_subdir="v2",
+                    dry_run=True)
+    brokers = {vm: c for vm, c in calls if m.v2_broker_cmd(vm, "r", "v2") in c}
     assert set(brokers) == {"vm1", "vm2", "vm3"}
     for vm, c in brokers.items():
         assert f"--name {m.V2_BROKER_CONTAINER}" in c and "--network=host" in c
+        env_file = {v.name: v.env_file for v in m.VMS}[vm]
+        assert f"--env-file deploy/{env_file}" in c  # VMn_IP and BROKER_PORT: the peers' addresses
         assert "-e EPOCH_T0=123" in c and "/app/deploy" in c  # the run's env and the deploy files reach it
     ups = {vm: c.split(" up -d ", 1)[1].split() for vm, c in calls if " up -d " in c}
     assert set(ups) == {"vm1", "vm2", "vm3", "vm4"}
@@ -51,10 +59,11 @@ def test_v2_broker_on_vm1_vm2_vm3_only_and_workers_from_compose(n_w, monkeypatch
 
 def test_the_broker_command_is_one_function(n_w, monkeypatch):
     calls = _calls(monkeypatch)
-    monkeypatch.setattr(m, "v2_broker_cmd", lambda vm: f"python -m stream_a_cli --where {vm}")
-    m.start_cluster(placement_mode="v2", v2=True, dry_run=True)
-    assert sum("python -m stream_a_cli --where vm" in c for _, c in calls) == 3
-    assert m.v2_broker_cmd.__module__  # placeholder until stream A's CLI lands
+    monkeypatch.setattr(m, "v2_broker_cmd", lambda vm, run_id, sub: f"python -m stream_a_cli --where {vm} {run_id}")
+    m.start_cluster(placement_mode="v2", v2=True, run_id="r", dry_run=True)
+    assert sum("python -m stream_a_cli --where vm" in c and c.endswith(" r") for _, c in calls) == 3
+    with pytest.raises(ValueError, match="run_id"):  # a v2 broker without its run directory logs nowhere
+        m.start_cluster(placement_mode="v2", v2=True, dry_run=True)
 
 
 def test_stop_cluster_removes_the_v2_broker_everywhere(monkeypatch):
@@ -91,6 +100,7 @@ def test_run_single_v2_starts_one_generator_per_edge_on_its_vm(tmp_path, monkeyp
     m.run_single(config="DEP", seed=7, placement_mode="v2", governance_config="all", warmup_s=0, measurement_s=5,
                  workload_env=W, results_subdir="v2", wan_emulation=False, session="NPS-test", arm="DEP", v2=True)
     assert starts[0]["v2"] is True
+    assert (starts[0]["run_id"], starts[0]["results_subdir"]) == ("DEP_seed-7", "v2")  # brokers log to the run dir
     gens = [(vm, c) for vm, c in calls if "src.workload.edge_generator" in c]
     assert sorted((vm, c.split("--origin ")[1].split()[0]) for vm, c in gens) == [("vm1", "E1"), ("vm2", "E2")]
     for flag in ("--seed", "--t0", "--epoch-t0"):  # one offered clock and one sequence for both generators
@@ -108,3 +118,67 @@ def test_cli_passes_v2_and_the_generator_knobs(monkeypatch):
     assert got["v2"] is True and got["arm"] == "EXA"
     assert got["workload_env"] == {"LAM_STAR": "6", "KAPPA": "1.5", "WORKLOAD": "W5", "RHO": "1.0",
                                    "DYNAMIC_F": "0.1"}
+
+
+def test_sl2_is_the_v2_stage_level_arm_and_labelled_outside_the_region(tmp_path, monkeypatch, n_w):
+    assert m.CONFIG_MAP["SL2"]["arm"] == "SL2" and "SL-v2" not in m.CONFIG_MAP
+    _calls(monkeypatch)
+    monkeypatch.setattr(m, "RESULTS_BASE", tmp_path / "results")
+    for f in ("start_cluster", "stop_cluster", "collect_results", "verify_host_flags", "_run_edge_generators"):
+        monkeypatch.setattr(m, f, lambda *a, **k: None)
+    monkeypatch.setattr(m, "wait_for_federation", lambda **k: True)
+    m.run_single(config="SL2", seed=1, placement_mode="v2", governance_config="all", warmup_s=0, measurement_s=1,
+                 workload_env=W, results_subdir="v2", wan_emulation=False, session="NPS-test", arm="SL2", v2=True)
+    import json
+    [run] = (tmp_path / "results" / "v2").iterdir()
+    assert run.name == "SL2_seed-1_outside-region"
+    assert json.loads((run / "flags.json").read_text())["outside_proved_region"] is True
+
+
+def _flags_of_run(tmp_path, monkeypatch, extra_env, arm="HBA", seed=4):
+    import json
+    _calls(monkeypatch)
+    monkeypatch.setattr(m, "RESULTS_BASE", tmp_path / "results")
+    starts = []
+    monkeypatch.setattr(m, "start_cluster", lambda *a, **k: starts.append(k))
+    for f in ("stop_cluster", "collect_results", "verify_host_flags", "_run_edge_generators"):
+        monkeypatch.setattr(m, f, lambda *a, **k: None)
+    monkeypatch.setattr(m, "wait_for_federation", lambda **k: True)
+    m.run_single(config=arm, seed=seed, placement_mode="v2", governance_config="all", warmup_s=0, measurement_s=1,
+                 workload_env=W, results_subdir="v2", wan_emulation=False, session="NPS-test", arm=arm, v2=True,
+                 extra_env=extra_env)
+    [run] = (tmp_path / "results" / "v2").iterdir()
+    return json.loads((run / "flags.json").read_text()), starts[0]["extra_env"]
+
+
+def test_hba_seed_and_cbba_knobs_reach_the_brokers_and_flags_json(tmp_path, monkeypatch, n_w):
+    from src.market.cbba import DEFAULT_MAX_ROUNDS
+    flags, env = _flags_of_run(tmp_path, monkeypatch, {"HBA_SEED": "9", "CBBA_PARALLELISM": "2.5",
+                                                       "CBBA_MAX_ROUNDS": "40"})
+    for k, v in (("HBA_SEED", "9"), ("CBBA_PARALLELISM", "2.5"), ("CBBA_MAX_ROUNDS", "40")):
+        assert flags[k] == env[k] == v, k
+
+
+def test_hba_seed_defaults_to_the_run_seed_and_cbba_knobs_to_the_broker_defaults(tmp_path, monkeypatch, n_w):
+    from src.market.cbba import DEFAULT_MAX_ROUNDS
+    flags, env = _flags_of_run(tmp_path, monkeypatch, None, seed=4)
+    assert {k: flags[k] for k in ("HBA_SEED", "CBBA_PARALLELISM", "CBBA_MAX_ROUNDS")} == {
+        "HBA_SEED": "4", "CBBA_PARALLELISM": "1.0", "CBBA_MAX_ROUNDS": str(DEFAULT_MAX_ROUNDS)}
+    assert {k: env[k] for k in flags if k in ("HBA_SEED", "CBBA_PARALLELISM", "CBBA_MAX_ROUNDS")} == {
+        k: flags[k] for k in ("HBA_SEED", "CBBA_PARALLELISM", "CBBA_MAX_ROUNDS")}
+
+
+def test_cli_passes_the_hba_seed_and_cbba_knobs(monkeypatch):
+    got = {}
+    monkeypatch.setattr(m, "run_single", lambda **k: got.update(k))
+    monkeypatch.setattr("sys.argv", ["x", "--config", "CBBA", "--seed", "3", "--lam-star", "6", "--kappa", "1",
+                                     "--hba-seed", "11", "--cbba-parallelism", "2", "--cbba-max-rounds", "50"])
+    m.main()
+    assert got["extra_env"] == {"HBA_SEED": "11", "CBBA_PARALLELISM": "2", "CBBA_MAX_ROUNDS": "50"}
+    monkeypatch.setattr("sys.argv", ["x", "--config", "CBBA", "--seed", "3", "--lam-star", "6", "--kappa", "1"])
+    m.main()
+    assert got["extra_env"] == {}  # unset knobs take run_single's defaults (recorded in flags.json)
+
+
+def test_local_capacity_fixtures_are_never_shipped_to_the_vms():
+    assert "deploy/local/capacity" in m._RSYNC_EXCLUDES
