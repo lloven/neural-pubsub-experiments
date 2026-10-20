@@ -339,6 +339,7 @@ def test_stage_row_splits_server_service_from_queue():
 # ------------------------------------------------------------------ V4c item 5: the real-time run() loop
 
 
+@pytest.mark.slow  # real time: a loaded machine can make any broker skip (12-PLAN ruling 2, after 52d8e76)
 def test_run_loop_ticks_on_the_shared_epoch_clock(tmp_path):
     """Three served loops on one EPOCH_T0 (real time, Delta = 0.2 s, ~1.4 s wall): every tick line's epoch is the
     shared clock's index at its tick time. A tick that overruns skips the epochs it missed instead of ticking
