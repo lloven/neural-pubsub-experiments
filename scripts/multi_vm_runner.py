@@ -178,6 +178,11 @@ TC_AGENT_PORT = 8092      # src.measurement.tc_agent.AGENT_PORT (stdlib, VM side
 TC_HEARTBEAT_TIMEOUT_S = 180
 TC_HEARTBEAT_EVERY_S = 30.0
 TC_SESSION = "nps-tc"     # tmux session running the agent on each VM
+TC_TOKEN_FILE = "~/.nps-tc-token"   # 0600, one token per run (V13 ruling 2)
+TC_TOKEN_HEADER = "X-NPS-Token"     # src.measurement.tc_agent.TOKEN_HEADER
+#: The current run's agent token; never logged, never on a command line.
+#: ponytail: module state, one run per process (the 5GTN lock allows one).
+_tc_token: str | None = None
 
 
 def _vm_domains() -> dict[str, str]:
@@ -230,7 +235,7 @@ def _agent_post(vm: VMConfig, path: str, body: dict | None = None,
     req = urllib.request.Request(
         f"http://{vm.ip}:{TC_AGENT_PORT}{path}", method="POST",
         data=json.dumps(body or {}).encode(),
-        headers={"Content-Type": "application/json"})
+        headers={"Content-Type": "application/json", TC_TOKEN_HEADER: _tc_token or ""})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read() or b"{}")
@@ -254,16 +259,37 @@ def _wait_for_agents(dry_run: bool = False, timeout_s: float = 15.0) -> None:
                 time.sleep(0.5)
 
 
+def _put_secret(vm: VMConfig, path: str, text: str) -> None:
+    """Write *text* to *path* (mode 0600) on *vm* through stdin, so it is on
+    no command line and in no log line."""
+    if is_local_vm(vm):
+        p = Path(os.path.expanduser(path))
+        p.touch(mode=0o600)
+        p.chmod(0o600)
+        p.write_text(text)
+        return
+    subprocess.run(["ssh", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10",
+                    vm.ssh_host, f"umask 077 && cat > {path}"],
+                   input=text, text=True, capture_output=True, timeout=30, check=True)
+
+
 def start_tc_agents(dry_run: bool = False) -> None:
     """(Re)start the agent on every VM in tmux, peers = the other VMs only.
-    The agent itself runs tc through ``sudo -n`` on its host."""
+    The agent itself runs tc through ``sudo -n`` on its host. A fresh token
+    per run goes to each VM's TC_TOKEN_FILE; every agent call carries it."""
+    import secrets
+    global _tc_token
+    _tc_token = secrets.token_hex(16)
     for vm in VMS:
         peers = ",".join(p.ip for p in VMS if p is not vm)
+        if not dry_run:
+            _put_secret(vm, TC_TOKEN_FILE, _tc_token)
         _exec(vm, (
             f"cd {REMOTE_PROJECT_DIR} && "
             f"(tmux kill-session -t {TC_SESSION} 2>/dev/null; true) && "
             f"tmux new-session -d -s {TC_SESSION} "
             f"'NPS_TC_PEERS={peers} NPS_TC_IFACE={WAN_INTERFACE} "
+            f"NPS_TC_TOKEN_FILE={TC_TOKEN_FILE} "
             f"NPS_TC_TIMEOUT={TC_HEARTBEAT_TIMEOUT_S} "
             f"python3 -m src.measurement.tc_agent >> tc-agent.log 2>&1'"),
             dry_run=dry_run, check=True)
@@ -273,6 +299,7 @@ def start_tc_agents(dry_run: bool = False) -> None:
 def stop_tc_agents(dry_run: bool = False) -> None:
     """Remove every tree (read back by the agent), then stop the agents.
     Every VM is attempted; the first failure is raised after the loop."""
+    global _tc_token
     err = None
     for vm in VMS:
         try:
@@ -282,8 +309,9 @@ def stop_tc_agents(dry_run: bool = False) -> None:
             err = err or e
             logger.error("tc heal on %s failed: %s (by hand: sudo tc qdisc del "
                          "dev %s root)", vm.name, e, WAN_INTERFACE)
-        _exec(vm, f"tmux kill-session -t {TC_SESSION} 2>/dev/null || true",
-              dry_run=dry_run)
+        _exec(vm, f"tmux kill-session -t {TC_SESSION} 2>/dev/null || true; "
+                  f"rm -f {TC_TOKEN_FILE}", dry_run=dry_run)
+    _tc_token = None
     if err:
         raise err
 
@@ -574,11 +602,12 @@ _RSYNC_EXCLUDES = [
     # deploy replaced the remote log with an April snapshot and silently
     # destroyed entries that had been verified present hours earlier.
     "OPERATIONS_LOG.md",
-    # The S-2 bench writes deploy/capacity/<vm>.json ON the VM; --delete from a
-    # tree without it would erase the result. fetch_capacity copies it back
-    # for commit (V1p ruling 3); the VM keeps its own file.
-    "deploy/capacity/",
 ]
+#: The S-2 bench writes deploy/capacity/<vm>.json ON the VM. Protected, not
+#: excluded (V13 ruling 1): --delete never removes the VM's files, and the
+#: committed laptop copies (the source of truth after fetch_capacity) are
+#: still delivered.
+_RSYNC_FILTERS = ["P deploy/capacity/***"]
 
 
 def _write_deploy_marker(dry_run: bool = False) -> str:
@@ -658,6 +687,8 @@ def deploy_code(dry_run: bool = False) -> None:
         exclude_flags = []
         for pattern in _RSYNC_EXCLUDES:
             exclude_flags.extend(["--exclude", pattern])
+        for rule in _RSYNC_FILTERS:
+            exclude_flags.extend(["--filter", rule])
         full_cmd = [
             "rsync", "-az", "--delete", "-e", _RSYNC_SSH,
         ] + exclude_flags + [src, dst]

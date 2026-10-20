@@ -333,19 +333,26 @@ class TestDeployPreservesHostLocalRecords:
 class TestCapacityFilesSurviveDeploys:
     """deploy/capacity/<vm>.json is written ON a VM by the S-2 bench (V1p ruling
     3): ``rsync --delete`` from a tree without it would erase the bench result,
-    so the directory is excluded, and ``fetch_capacity`` copies it back."""
+    so the directory is protected, and ``fetch_capacity`` copies it back."""
 
     @patch("subprocess.run")
     @patch("socket.gethostname", return_value=VMS[0].name)
-    def test_deploy_excludes_capacity_dir_from_delete(self, _hostname, mock_run):
+    def test_deploy_protects_capacity_dir_and_still_delivers_it(self, _hostname, mock_run):
+        """V13 ruling 1: ``P deploy/capacity/***`` (the dir and every file in it; a bare ``dir/`` pattern protects the dir only under GNU rsync) keeps the VM's files from
+        --delete while the committed laptop copies (the source of truth after
+        fetch_capacity) are still delivered: no --exclude of the directory."""
         from scripts.multi_vm_runner import deploy_code
         mock_run.return_value = subprocess.CompletedProcess("rsync", 0)
         deploy_code(dry_run=False)
-        for c in [c for c in mock_run.call_args_list if "rsync" in str(c)]:
+        calls = [c for c in mock_run.call_args_list if "rsync" in str(c)]
+        assert calls
+        for c in calls:
             argv = c.args[0]
             assert "--delete" in argv
-            i = argv.index("deploy/capacity/")
-            assert argv[i - 1] == "--exclude"
+            i = argv.index("P deploy/capacity/***")
+            assert argv[i - 1] == "--filter"
+            excluded = [argv[j + 1] for j, a in enumerate(argv) if a == "--exclude"]
+            assert not any("capacity" in e for e in excluded), excluded
 
     @patch("subprocess.run")
     @patch("socket.gethostname", return_value=VMS[0].name)
