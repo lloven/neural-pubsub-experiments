@@ -1,9 +1,9 @@
-"""Worker capacity in thread-seconds per epoch.
+"""Capacity in thread-seconds per epoch, and the worker's side of it.
 
-C_v = P x epoch_s: P concurrent model calls (server slots) over one epoch.
-A stage's demand is its measured service time for its stage type; admission
-refuses work beyond the epoch's residual thread-seconds; committed work
-spanning epochs is carried by the broker's ledger O_v, not by the worker.
+C_v = P x epoch_s: P concurrent model calls over one epoch. ``ServerSlots``
+and ``EpochWorkAccount`` are the VM inference server's library (the limiter
+is per VM); the worker keeps only ``ServiceEwma`` and forwards model stages.
+Committed work spanning epochs is carried by the broker's ledger O_v.
 """
 
 from __future__ import annotations
@@ -97,8 +97,7 @@ _OK = backends.BackendResult("endpoint", "", 0.0)
 def _worker(**kw) -> Worker:
     base = dict(node_id="w0", domain_id="d1", slice_id="edge", capacity=1.0,
                 broker_url="http://broker:8080", compute_backend="endpoint",
-                inference_endpoint="http://localhost:18080", server_slots=1,
-                epoch_s=100.0, inference_model="m",
+                inference_endpoint="http://localhost:18080", inference_model="m",
                 # endpoint mode needs the bench's curve; 1 s per demand unit
                 service_curve=backends.ServiceCurve({"m": [(256, 1.0)]}))
     base.update(kw)
@@ -127,37 +126,26 @@ class TestBackendSeam:
 
 
 class TestWorkerCapacity:
-    def test_light_stage_takes_no_slot(self):
+    """The VM's inference server limiter is authoritative (per-VM ruling):
+    the worker forwards model stages with no per-worker slot cap and no
+    per-worker epoch account (work conservation, planning/16 section 2.1)."""
+
+    def test_worker_has_no_per_worker_limiter(self):
         w = _worker()
-        seen = {}
+        assert not hasattr(w, "_slots") and not hasattr(w, "_work")
+        for f in ("server_slots", "epoch_s", "epoch_t0"):
+            assert f not in WorkerConfig.__dataclass_fields__
 
-        async def fake_sleep(_delay):
-            seen["in_use"] = w._slots.in_use
-
-        with patch("asyncio.sleep", new=fake_sleep), \
+    def test_light_stage_makes_no_model_call(self):
+        w = _worker()
+        with patch("asyncio.sleep", new=AsyncMock()), \
              patch.object(Worker, "_infer", new=AsyncMock(return_value=_OK)) as infer:
             res = asyncio.run(w.execute_stage(_stage("data_collect", 0.1)))
         infer.assert_not_awaited()
-        assert seen["in_use"] == 0
         assert res.success and res.compute_backend == "light"
-        assert w._work.residual_s == pytest.approx(w._work.capacity_thread_s)
 
-    def test_endpoint_stage_holds_a_slot_for_its_call(self):
+    def test_concurrent_model_stages_are_all_forwarded(self):
         w = _worker()
-        seen = {}
-
-        async def fake_infer(self, assignment):
-            seen["in_use"] = w._slots.in_use
-            return _OK
-
-        with patch.object(Worker, "_infer", new=fake_infer):
-            res = asyncio.run(w.execute_stage(_stage()))
-        assert seen["in_use"] == 1
-        assert w._slots.in_use == 0
-        assert res.success and res.compute_backend == "endpoint"
-
-    def test_concurrency_never_exceeds_P(self):
-        w = _worker(server_slots=2)
         live, peak = 0, 0
 
         async def fake_infer(self, assignment):
@@ -174,74 +162,46 @@ class TestWorkerCapacity:
 
         with patch.object(Worker, "_infer", new=fake_infer):
             asyncio.run(main())
-        assert peak == 2
+        assert peak == 6
 
-    def test_service_ewma_excludes_slot_wait(self):
-        w = _worker(server_slots=1)
-
-        async def fake_infer(self, assignment):
-            await asyncio.sleep(0.02)
-            return _OK
-
-        async def main():
-            await asyncio.gather(*(w.execute_stage(_stage(sid=f"s{i}"))
-                                   for i in range(3)))
-
-        with patch.object(Worker, "_infer", new=fake_infer):
-            asyncio.run(main())
-        # the third stage waited ~0.04 s for the slot; the estimate must not
-        assert w._service.get("predict") < 0.035
-
-    def test_admission_refuses_beyond_epoch_residual(self):
-        # P = 1, epoch 0.5 s: residual 0.5 thread-s; prior = demand x speed
-        w = _worker(epoch_s=0.5, processing_speed=1.0)
+    def test_stage_beyond_one_epoch_is_forwarded_not_refused(self):
+        # the server's limiter, not the worker, bounds thread-seconds
+        w = _worker()
         with patch.object(Worker, "_infer", new=AsyncMock(return_value=_OK)) as infer:
-            res = asyncio.run(w.execute_stage(_stage(demand=0.8)))
-        infer.assert_not_awaited()
-        assert res.success is False
-        assert "epoch_capacity" in res.error
+            res = asyncio.run(w.execute_stage(_stage(demand=500.0)))
+        infer.assert_awaited_once()
+        assert res.success and res.compute_backend == "endpoint"
 
-    def test_endpoint_stage_charges_the_work_account(self):
+    def test_service_ewma_records_the_call(self):
         w = _worker()
         with patch.object(Worker, "_infer", new=AsyncMock(return_value=_OK)):
             asyncio.run(w.execute_stage(_stage()))
-        assert w._work.busy_s > 0.0
         assert w._service.get("predict") is not None
 
-    def test_sleep_backend_takes_no_slot_and_no_charge(self):
-        w = _worker(compute_backend="sleep", inference_endpoint="")
-        with patch("asyncio.sleep", new=AsyncMock()):
-            asyncio.run(w.execute_stage(_stage()))
-        assert w._work.busy_s == 0.0
-
     @pytest.mark.asyncio
-    async def test_health_reports_residuals(self):
+    async def test_health_reports_service_estimates_only(self):
         from httpx import ASGITransport, AsyncClient
 
-        w = _worker(server_slots=3, epoch_s=2.0)
+        w = _worker()
         with patch.object(Worker, "_infer", new=AsyncMock(return_value=_OK)):
             await w.execute_stage(_stage())
         async with AsyncClient(transport=ASGITransport(app=w._app),
                                base_url="http://test") as client:
             data = (await client.get("/health")).json()
-        assert data["server_slots"] == 3
-        assert data["slots_in_use"] == 0
-        assert data["epoch_capacity_thread_s"] == pytest.approx(6.0)
-        assert data["busy_s"] == pytest.approx(w._work.busy_s)
-        assert data["residual_s"] == pytest.approx(w._work.residual_s)
+        for f in ("server_slots", "slots_in_use", "epoch_capacity_thread_s",
+                  "busy_s", "residual_s"):
+            assert f not in data
         assert set(data["service_ewma_s"]) == {"predict"}
 
 
 class TestCapacityEnvPlumbing:
-    def test_epoch_and_light_flags_come_from_the_environment(self):
+    def test_light_flag_comes_from_the_environment(self):
         import sys
         from src.worker.worker import _parse_args
-        env = {"EPOCH_S": "1.5", "EPOCH_T0": "1700000000.0",
-               "WORKER_LIGHT_MS_PER_DEMAND": "50"}
+        env = {"WORKER_LIGHT_MS_PER_DEMAND": "50"}
         argv = ["worker", "--node-id", "w0", "--domain", "d1", "--slice", "s",
                 "--broker-url", "http://b:8080"]
         with patch.dict("os.environ", env), patch.object(sys, "argv", argv):
             args = _parse_args()
-        assert args.epoch_s == 1.5
-        assert args.epoch_t0 == 1700000000.0
         assert args.light_ms_per_demand == 50.0
+        assert not hasattr(args, "epoch_s")

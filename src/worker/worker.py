@@ -14,7 +14,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
-import math
 import os
 import time
 from dataclasses import dataclass, field
@@ -27,7 +26,7 @@ from pydantic import BaseModel
 
 from src.inference.server import ModelsConfig, load_models_yaml
 from src.worker import backends
-from src.worker.capacity import EpochWorkAccount, ServerSlots, ServiceEwma
+from src.worker.capacity import ServiceEwma
 
 logger = logging.getLogger(__name__)
 
@@ -193,13 +192,10 @@ class WorkerConfig:
     # expected service time of a model stage. Endpoint mode requires it.
     service_curve: Optional[backends.ServiceCurve] = None
 
-    # --- capacity: thread-seconds per epoch -----------------------------
-    # P concurrent model calls (set from the bench); the epoch offers
-    # P x epoch_s thread-seconds to endpoint stages. Light stages
-    # (data_collect) sleep demand x light_ms_per_demand and take no slot.
-    server_slots: int = 1
-    epoch_s: float = 2.0
-    epoch_t0: float = 0.0
+    # --- capacity -------------------------------------------------------
+    # The VM's inference server owns the P-slot limiter and the per-VM
+    # thread-seconds account; the worker forwards model stages uncapped.
+    # Light stages (data_collect) sleep demand x light_ms_per_demand.
     light_ms_per_demand: float = 100.0
 
     def __post_init__(self) -> None:
@@ -325,11 +321,6 @@ class HealthModel(BaseModel):
     capacity: float
     current_load: float
     registered: bool
-    server_slots: int = 0
-    slots_in_use: int = 0
-    epoch_capacity_thread_s: float = 0.0
-    busy_s: float = 0.0
-    residual_s: float = 0.0
     service_ewma_s: dict[str, float] = {}
 
 
@@ -359,10 +350,7 @@ class Worker:
         self._registered: bool = False
         self._shutdown_event = asyncio.Event()
         self._http_client: Optional[httpx.AsyncClient] = None
-        self._slots = ServerSlots(config.server_slots)
-        self._work = EpochWorkAccount(config.server_slots * config.epoch_s)
         self._service = ServiceEwma()
-        self._epoch: Optional[int] = None
         self._app = self._build_app()
 
     @property
@@ -434,7 +422,6 @@ class Worker:
 
         @app.get("/health", response_model=HealthModel)
         async def health() -> HealthModel:
-            self._tick_epoch()
             return HealthModel(
                 node_id=self.config.node_id,
                 domain_id=self.config.domain_id,
@@ -442,11 +429,6 @@ class Worker:
                 capacity=self.config.capacity,
                 current_load=self._current_load,
                 registered=self._registered,
-                server_slots=self._slots.p,
-                slots_in_use=self._slots.in_use,
-                epoch_capacity_thread_s=self._work.capacity_thread_s,
-                busy_s=self._work.busy_s,
-                residual_s=self._work.residual_s,
                 service_ewma_s=self._service.as_dict(),
             )
 
@@ -559,38 +541,15 @@ class Worker:
         """
         return await backends.run(assignment, self.config, self._http_client)
 
-    def _tick_epoch(self) -> None:
-        """Start a fresh epoch account when the epoch index has advanced."""
-        k = math.floor((time.time() - self.config.epoch_t0) / self.config.epoch_s)
-        if k != self._epoch:
-            self._work.start_epoch()
-            self._epoch = k
-
     async def _run_endpoint(self, assignment: StageAssignment) -> str:
-        """Admit against the epoch residual, then hold a slot for the call.
+        """Forward a model stage to the VM's inference server.
 
-        The expected service time is the bench's curve at the stage's size.
-        Returns the model sha256 the server reported.
+        The server's limiter bounds concurrency and thread-seconds per VM;
+        the worker only measures the call. Returns the server's model sha256.
         """
-        self._tick_epoch()
-        expected_s = backends.expected_service_s(assignment, self.config)
-        if not self._work.admit(expected_s):
-            raise RuntimeError(
-                f"epoch_capacity: expected {expected_s:.3f} thread-s exceeds "
-                f"residual {self._work.residual_s:.3f}"
-            )
-        service_s = 0.0
-        try:
-            async with self._slots:
-                t0 = time.perf_counter()
-                try:
-                    res = await self._infer(assignment)
-                finally:
-                    service_s = time.perf_counter() - t0
-            self._service.update(assignment.stage_type, service_s)
-        finally:
-            self._tick_epoch()
-            self._work.record(service_s, expected_service_s=expected_s)
+        t0 = time.perf_counter()
+        res = await self._infer(assignment)
+        self._service.update(assignment.stage_type, time.perf_counter() - t0)
         return res.model_sha256
 
     async def execute_stage(self, assignment: StageAssignment) -> StageResult:
@@ -919,16 +878,6 @@ def _parse_args():
              "$WORKER_INFERENCE_SERVICE_CURVE.",
     )
     parser.add_argument(
-        "--epoch-s", type=float,
-        default=float(os.environ.get("EPOCH_S", "2.0")), dest="epoch_s",
-        help="Epoch length in seconds, or $EPOCH_S.",
-    )
-    parser.add_argument(
-        "--epoch-t0", type=float,
-        default=float(os.environ.get("EPOCH_T0", "0.0")), dest="epoch_t0",
-        help="Epoch origin (unix seconds), or $EPOCH_T0.",
-    )
-    parser.add_argument(
         "--light-ms-per-demand", type=float,
         default=float(os.environ.get("WORKER_LIGHT_MS_PER_DEMAND", "100.0")),
         dest="light_ms_per_demand",
@@ -955,8 +904,6 @@ def config_from_args(args: argparse.Namespace) -> WorkerConfig:
         inference_model=args.inference_model,
         inference_tokens_per_demand=args.inference_tokens_per_demand,
         inference_timeout_s=args.inference_timeout_s,
-        epoch_s=args.epoch_s,
-        epoch_t0=args.epoch_t0,
         light_ms_per_demand=args.light_ms_per_demand,
         inference_api=args.inference_api,
         inference_models=(load_models_yaml(args.inference_model_map)
