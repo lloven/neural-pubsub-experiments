@@ -459,7 +459,8 @@ class CentralEpochLog:
         t = row.get("t_dispatch") if row.get("t_dispatch") is not None else info.get("t_dispatch")
         d = self.placer.domain_of[row["vm"]]
         out = stage_row(req_id or info["req"], stage_id, d, row, self.clock.index(self.now() if t is None else t))
-        out.update(t_ready=info.get("t_ready"), t_send=info.get("t_send"), server_t0=row.get("server_t0"),
+        out.update(t_ready=row.get("t_ready", info.get("t_ready")), t_send=row.get("t_send", info.get("t_send")),
+                   server_t0=row.get("server_t0"),
                    server_t1=row.get("server_t1"))
         cols = (*STAGE_COLUMNS, *DISPATCH_COLUMNS)
         if self.placer.mode == "sl":  # every SL record is labelled (15 section 3.3)

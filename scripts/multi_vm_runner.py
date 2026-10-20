@@ -1301,12 +1301,7 @@ def run_single(
     from src.measurement.epoch_log import record_run_inference, write_flags, write_manifest
     extra_env = dict(extra_env or {})
     # An arm fixes all six switches (DEP = every default), so nothing leaks in. DATA_PLANE is a run switch, not an
-    # arm's (12-PLAN section 13 package 1): any arm runs on either plane. The v1 path (centralised arms) relays
-    # every stage through its broker: it runs and records ``broker`` until it offers a direct plane.
-    v1_path = placement_mode in ("b1_v2", "rr_global", "b1_continuous")
-    if v1_path and extra_env.setdefault("DATA_PLANE", "broker") != "broker":
-        raise ValueError(f"DATA_PLANE={extra_env['DATA_PLANE']!r}: the v1 broker path ({placement_mode}) has no "
-                         f"direct data plane")
+    # arm's (12-PLAN section 13 package 1): any arm, centralised ones included, runs on either plane.
     for k, v in (Flags.from_env(ARMS[arm]).record() if arm else {}).items():
         if k == "DATA_PLANE":
             extra_env.setdefault(k, v)

@@ -374,12 +374,6 @@ def test_b1_rr_rows_no_longer_refused(tmp_path, monkeypatch, n_w):
     assert not any("src.workload.generator " in c for _, c in calls)
     assert starts[0]["oracle_mode"] and starts[0]["extra_env"]["EPOCH_LOG_DIR"] == "/results/v2/B1-v2_seed-7"
     assert starts[0]["extra_env"]["RUN_ID"] == "B1-v2_seed-7"
-    # the v1 path relays every stage through its broker: DATA_PLANE=broker, sent and recorded; direct is refused
-    assert starts[0]["extra_env"]["DATA_PLANE"] == "broker"
-    with pytest.raises(ValueError, match="DATA_PLANE"):
-        run_single(config="RR", seed=7, placement_mode="rr_global", governance_config="all", warmup_s=0,
-                   measurement_s=5, workload_env=W, results_subdir="v2", wan_emulation=False, session="NPS-test",
-                   oracle_mode=True, extra_env={"DATA_PLANE": "direct"})
     import json
     flags = json.loads((tmp_path / "results" / "v2" / "B1-v2_seed-7" / "flags.json").read_text())
     assert (flags["placement_mode"], flags["capacity_semantics"]) == ("b1_v2", "epoch")
@@ -389,6 +383,35 @@ def test_b1_rr_rows_no_longer_refused(tmp_path, monkeypatch, n_w):
     flags = json.loads((tmp_path / "results" / "v2" / "B1-continuous_seed-7" / "flags.json").read_text())
     assert (flags["config"], flags["capacity_semantics"]) == ("B1-continuous", "continuous")
     assert starts[1]["extra_env"]["EPOCH_LOG_DIR"] == "/results/v2/B1-continuous_seed-7"   # a centralised arm
+
+
+@pytest.mark.parametrize("mode", ["b1_v2", "rr_global", "b1_continuous"])
+def test_centralised_arms_accept_direct(tmp_path, monkeypatch, n_w, mode):
+    """12-PLAN section 13 package 1: the centralised arms run on either data plane like the v2 arms (default
+    direct), the value sent to the VMs, recorded in flags.json and in the broker's epoch-log flags."""
+    import json
+
+    from src.broker.neural_broker import BrokerConfig, NeuralBroker
+    from tests.b1_fixture import placer
+
+    _calls(monkeypatch)
+    monkeypatch.setattr(m, "RESULTS_BASE", tmp_path / "results")
+    starts = []
+    monkeypatch.setattr(m, "start_cluster", lambda *a, **k: starts.append(k))
+    for f in ("stop_cluster", "collect_results", "verify_host_flags", "_run_edge_generators"):
+        monkeypatch.setattr(m, f, lambda *a, **k: None)
+    monkeypatch.setattr(m, "wait_for_federation", lambda **k: True)
+    for i, plane in enumerate(("direct", "broker", None)):
+        m.run_single(config=f"C{i}", seed=7, placement_mode=mode, governance_config="all", warmup_s=0,
+                     measurement_s=5, workload_env=W, results_subdir="v2", wan_emulation=False, session="NPS-test",
+                     oracle_mode=True, extra_env={"DATA_PLANE": plane} if plane else None)
+        flags = json.loads((tmp_path / "results" / "v2" / f"C{i}_seed-7" / "flags.json").read_text())
+        assert flags["DATA_PLANE"] == starts[-1]["extra_env"]["DATA_PLANE"] == (plane or "direct")
+    for plane in ("direct", "broker"):  # the broker records the run's plane, not a fixed one
+        monkeypatch.setenv("DATA_PLANE", plane)
+        b = NeuralBroker(BrokerConfig(domain_id="E1", broker_id="b-vm1", placement_mode=mode))
+        b.central = placer(mode)
+        assert b._central_log.flags["DATA_PLANE"] == plane and b.data_plane == plane
 
 
 def test_compose_broker_takes_the_epoch_log_dir_and_the_deploy_files():

@@ -29,7 +29,7 @@ def _broker(central, speeds=None):
     from src.broker.neural_broker import BrokerConfig, NeuralBroker
 
     b = NeuralBroker(BrokerConfig(domain_id="E1", broker_id="b-vm1", placement_mode=central.mode))
-    b.central = central
+    b.central, b.data_plane = central, "broker"  # the broker-dispatched path (dispatch mocked); _direct: direct
     for d, vm in VM_OF_DOMAIN.items():
         for i in range(2):
             nid = f"{vm}-worker-{i}"
@@ -461,3 +461,234 @@ def test_stage_rows_carry_dispatch_timestamps(tmp_path, mode):
         assert ready >= max([t_before] + [posted[p] for p in preds])
         assert ready <= send <= sent[sid] < send + 0.5
         assert (float(r["server_t0"]), float(r["server_t1"])) == (1000.0 + i, 1000.05 + i)
+
+
+# ------------------------------------------------------------------ the direct data plane on the v1 path
+
+BROKER_URL = "http://b-vm1"
+
+
+def _direct(tmp_path, mode="b1_v2", speed=0.0005, server=None):
+    """vm1's central broker on DATA_PLANE=direct with real workers (one per placer worker) behind one ASGI router.
+    Returns (broker, router, the broker's client, workers, seen): ``seen`` logs every request as (sender, host,
+    path, body), a worker's sender its node id, the broker's None; ``server`` puts that busy interval on every
+    stage report, as an endpoint worker reports it."""
+    import json
+
+    import httpx
+
+    from src.broker.b1_v2 import CentralEpochLog
+    from src.market.ablation import Flags
+    from src.measurement.epoch_clock import EpochClock
+    from src.worker.worker import Worker, WorkerConfig
+    from tests.federation_http import Router
+
+    b, _ = _broker(placer(mode))
+    b.data_plane, b.config.self_url = "direct", BROKER_URL
+    b.central_log = CentralEpochLog(b.central, tmp_path, mode, EpochClock(0.0, 3600.0), Flags().record())
+    router, seen = Router(), []
+    handle = router.handle_async_request
+
+    async def rec(request):
+        body = json.loads(request.content) if request.content else None
+        if server and request.url.path == "/result":
+            body.update(server_t0=server[0], server_t1=server[1])
+            request = httpx.Request(request.method, request.url, json=body, headers=request.headers)
+        seen.append((request.headers.get("x-src"), request.url.host, request.url.path, body))
+        return await handle(request)
+
+    router.handle_async_request = rec
+    client = b._http_client = httpx.AsyncClient(transport=router, timeout=30.0)
+    router.mount(BROKER_URL[len("http://"):], b.build_app())
+    workers = {}
+    for nid, info in b._workers.items():
+        w = workers[nid] = Worker(WorkerConfig(node_id=nid, domain_id=info.domain_id, slice_id="URLLC", capacity=1.0,
+                                               broker_url=BROKER_URL, processing_speed=speed,
+                                               callback_url=f"http://{nid}:8081"))
+        w._http_client = httpx.AsyncClient(transport=router, headers={"x-src": nid}, timeout=30.0)
+        router.mount(nid, w._app)
+    return b, router, client, workers, seen
+
+
+async def _post(client, path, body):
+    r = await client.post(f"{BROKER_URL}{path}", json=body)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+async def _drained(b, timeout_s=10.0):
+    import asyncio
+    import time
+
+    end = time.time() + timeout_s
+    while b._active_pipelines and time.time() < end:
+        await asyncio.sleep(0.01)
+    assert not b._active_pipelines
+
+
+def _run(coro):
+    import asyncio
+
+    return asyncio.new_event_loop().run_until_complete(coro)
+
+
+def _offer(i=1, origin="E1"):
+    from src.broker.domain_broker import enc_request
+    from tests.test_centralised_offered_sequence import _offered
+
+    return {"request": enc_request(_offered(i, origin=origin))}
+
+
+def test_direct_plane_forwards_worker_to_worker(tmp_path):
+    """DATA_PLANE=direct on a centralised arm: the broker sends the route plan (route_dispatch.stage_assignment,
+    ``broker`` = its own URL) to the source stages' workers only; every later stage arrives from its predecessor's
+    worker, and the broker never dispatches a stage itself."""
+    b, router, client, workers, seen = _direct(tmp_path)
+
+    async def go():
+        got = await _post(client, "/v2/submit", _offer())
+        pid, _ = b._v2_runs["r000001"]
+        placement = dict(b._active_pipelines[pid].placement)
+        await _drained(b)
+        return got, pid, placement
+
+    got, pid, placement = _run(go())
+    assert got["decision"]["route_id"]
+    dag = TEMPLATES["cqi_chain"]()
+    ex = {body["stage_id"]: (src, host, body) for src, host, path, body in seen
+          if path == "/execute" and body["pipeline_id"] == pid}
+    assert set(ex) == set(dag.stages)
+    for sid, (src, host, body) in ex.items():
+        assert host == placement[sid]  # each stage at its planned worker
+        plan = body["route_plan"]
+        assert {s: st["node"] for s, st in plan["stages"].items()} == placement
+        assert all(st["broker"] == BROKER_URL for st in plan["stages"].values())
+        preds = dag.predecessors(sid)
+        assert src == (placement[preds[0]] if preds else None), sid  # roots from the broker, the rest worker-to-worker
+    b._send_to_worker.assert_not_called()
+    reports = [body for _, host, path, body in seen if path == "/result"]
+    assert {r["stage_id"] for r in reports} == set(dag.stages) and all(r["route_plan"] for r in reports)
+    assert all(b.central.outstanding(vm) == 0 for vm in P_STAR)
+
+
+def test_direct_plane_ledger_and_csv_from_reports(tmp_path):
+    """The workers' reports keep the books: each completion leaves O_v (complete events on the tick line), and each
+    stage row takes t_ready, t_send, server_t0 and server_t1 from its report (G-e's inputs)."""
+    import csv
+
+    from src.measurement.epoch_log import read_run
+
+    b, router, client, workers, seen = _direct(tmp_path, server=(1000.0, 1000.05))
+
+    async def go():
+        await _post(client, "/v2/submit", _offer())
+        await _drained(b)
+
+    _run(go())
+    b.central_log.tick(b.central_log.k + 1)
+    b.central_log.flush()
+    reports = {body["stage_id"]: body for _, _, path, body in seen if path == "/result"}
+    rows = {}
+    for path in tmp_path.glob("stages-*.csv"):
+        with path.open() as f:
+            rows.update({r["stage"]: r for r in csv.DictReader(f)})
+    assert set(rows) == set(reports) == set(TEMPLATES["cqi_chain"]().stages)
+    for sid, r in rows.items():
+        rep = reports[sid]
+        assert rep["t_ready"] is not None and rep["t_ready"] <= rep["t_send"]
+        assert (float(r["t_ready"]), float(r["t_send"])) == pytest.approx((rep["t_ready"], rep["t_send"]))
+        assert (float(r["server_t0"]), float(r["server_t1"])) == (1000.0, 1000.05)
+        assert r["pipeline"] == "r000001" and r["success"] == "True"
+    ops = [(e["op"], e["req_id"]) for rec in read_run(tmp_path) for e in rec.ledger]
+    assert ops.count(("commit", "r000001")) >= 1 and ("complete", "r000001") in ops
+    assert all(b.central.outstanding(vm) == 0 for vm in P_STAR)
+
+
+def test_direct_plane_revoke_uses_skip(tmp_path):
+    """A revocation asks the stage's worker to skip it (``/v2/skip``) before it leaves O_v: refused, nothing is
+    revoked; accepted, the worker passes its input through, the skipped report writes no stage row and the
+    pipeline completes."""
+    import csv
+
+    from src.workload import edge_generator as eg
+    from src.workload import schedules as ws
+    from tests.test_centralised_offered_sequence import _revocable
+
+    dag = TEMPLATES["cqi_chain"]()
+    sid = _revocable(dag)
+    b, router, client, workers, seen = _direct(tmp_path, speed=0.3)  # the DU stages take ~0.1 s
+
+    def revoke(i):
+        return {"req_id": f"r{i:06d}", "event": eg.enc_event(ws.DynamicEvent("revoke", 0.1, stage_id=sid))}
+
+    async def go():
+        await _post(client, "/v2/submit", _offer(1))
+        pid, _ = b._v2_runs["r000001"]
+        node = b._active_pipelines[pid].placement[sid]
+        refuse = workers[node].skip_direct
+        workers[node].skip_direct = lambda *a: False  # as if the stage had started
+        before = {vm: b.central.outstanding(vm) for vm in P_STAR}
+        no = await _post(client, "/v2/submit", revoke(1))
+        assert {vm: b.central.outstanding(vm) for vm in P_STAR} == before
+        workers[node].skip_direct = refuse
+        await _post(client, "/v2/submit", _offer(2))
+        pid2, _ = b._v2_runs["r000002"]
+        node2 = b._active_pipelines[pid2].placement[sid]
+        yes = await _post(client, "/v2/submit", revoke(2))
+        await _drained(b)
+        return no, yes, pid2, node2
+
+    no, yes, pid2, node2 = _run(go())
+    assert no == {"status": "applied", "revoked": False} and yes == {"status": "applied", "revoked": True}
+    skips = [(host, body) for _, host, path, body in seen if path == "/v2/skip"]
+    assert skips[-1] == (node2, {"pipeline_id": pid2, "stage_id": sid})
+    (rep,) = [body for _, _, path, body in seen if path == "/result" and body["pipeline_id"] == pid2
+              and body["stage_id"] == sid]
+    assert rep["skipped"] is True
+    b.central_log.flush()
+    rows = [r for p in tmp_path.glob("stages-*.csv") for r in csv.DictReader(p.open()) if r["pipeline"] == "r000002"]
+    assert {r["stage"] for r in rows} == set(dag.stages) - {sid}  # every other stage ran, the skipped one has no row
+    assert all(b.central.outstanding(vm) == 0 for vm in P_STAR)
+
+
+def test_direct_plane_next_hop_error_releases(tmp_path):
+    """A worker that cannot reach the next hop reports it; the broker releases the pipeline (O_v empties) and
+    dispatches nothing itself."""
+    b, router, client, workers, seen = _direct(tmp_path)
+    router.down |= {n for n in workers if _vm(n) in ("vm3", "vm4")}  # the cloud stages' workers
+
+    async def go():
+        await _post(client, "/v2/submit", _offer())
+        await _drained(b)
+
+    _run(go())
+    errs = [body for _, _, path, body in seen if path == "/result" and body.get("next_hop_error")]
+    assert [e["stage_id"] for e in errs] == ["ric_validate"] and errs[0]["success"] is True
+    assert all(b.central.outstanding(vm) == 0 for vm in P_STAR)
+    assert all(w.current_load == pytest.approx(0, abs=1e-9) for w in b._workers.values())  # the stages that never ran hold no load
+    b._send_to_worker.assert_not_called()
+
+
+def test_direct_plane_fragment_gets_its_own_plan(tmp_path):
+    """An appended fragment's stages are not in the running plan: once its ``after`` stage reports, the broker sends
+    the fragment's plan to its first stage's worker, which runs after the parent's stage and reports here."""
+    from src.workload import edge_generator as eg
+    from tests.test_centralised_offered_sequence import _append_event, _offered
+
+    b, router, client, workers, seen = _direct(tmp_path, speed=0.3)
+    ev = _append_event(_offered(1))
+    new, after = ev.stages[0].id, ev.after[0]
+
+    async def go():
+        await _post(client, "/v2/submit", _offer(1))
+        ap = await _post(client, "/v2/submit", {"req_id": "r000001", "event": eg.enc_event(ev)})
+        await _drained(b)
+        return ap
+
+    assert _run(go())["decision"]["route_id"]
+    (src, _, body), = [(s, h, bd) for s, h, p, bd in seen if p == "/execute" and bd["stage_id"] == new]
+    assert src is None and set(body["route_plan"]["stages"]) == {new} and after in body["t_done_in"]
+    reports = {bd["stage_id"]: bd for _, _, p, bd in seen if p == "/result"}
+    assert reports[new]["t_ready"] >= reports[after]["end_time"] and reports[new]["success"]
+    assert all(b.central.outstanding(vm) == 0 for vm in P_STAR)
+    b._send_to_worker.assert_not_called()

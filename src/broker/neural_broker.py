@@ -302,6 +302,11 @@ class NeuralBroker:
         self.central_log = None                      # its v2 epoch log (b1_v2.CentralEpochLog)
         self._v2_runs: dict[str, tuple] = {}         # v2 req_id -> (pipeline_id, route) for W5 events
         self._central_tick: asyncio.Task | None = None
+        # 12-PLAN section 13 package 1: a centralised arm on ``direct`` sends each pipeline's route plan to its
+        # source stages' workers, which forward stage outputs worker to worker and report here; ``broker`` relays
+        # every stage through this broker
+        from src.market.ablation import Flags
+        self.data_plane = Flags.from_env(os.environ).data_plane
         self._pipelines_lock = asyncio.Lock()
 
         # Measurement harness
@@ -721,8 +726,7 @@ class NeuralBroker:
             self.central_log = b1_v2.CentralEpochLog(
                 self.central, env.get("EPOCH_LOG_DIR") or None, env.get("RUN_ID") or self.central.mode,
                 EpochClock(float(env.get("EPOCH_T0") or 0.0), float(env.get("EPOCH_S") or 2.0)),
-                # this v1 path dispatches every stage itself: its data plane is the broker's whatever the env says
-                {**Flags.from_env(env).record(), "DATA_PLANE": "broker"})
+                {**Flags.from_env(env).record(), "DATA_PLANE": self.data_plane})
         return self.central_log
 
     async def _central_tick_loop(self) -> None:
@@ -769,7 +773,24 @@ class NeuralBroker:
             return {"status": "not_running", "req_id": req_id}
         if ev.kind == "revoke":
             sid = ev.stage_id
-            if sid not in ps.dag.stages or sid in ps.dispatched_stages or sid in ps.completed_stages:
+            if sid not in ps.dag.stages or sid in ps.completed_stages:
+                return {"status": "applied", "revoked": False}
+            if self._direct and sid in ps.dispatched_stages:  # planned: its worker skips it unless it started
+                w, ok = self._workers.get(ps.placement[sid]), False
+                if w is not None:
+                    try:
+                        r = await self._http_client.post(f"{w.url.rstrip('/')}/v2/skip", timeout=30.0,
+                                                         json={"pipeline_id": pid, "stage_id": sid})
+                        r.raise_for_status()
+                        ok = bool(r.json()["skipped"])
+                    except httpx.HTTPError as exc:
+                        logger.warning("skip of %s/%s failed: %s", pid, sid, exc)
+                if ok:  # the skipped stage's report passes its input on; its work leaves O_v now
+                    async with self._pipelines_lock:
+                        self.central.done(pid, sid, op="revoke")
+                        self._central_log.done_at(pid, sid, time.time())
+                return {"status": "applied", "revoked": ok}
+            if sid in ps.dispatched_stages:
                 return {"status": "applied", "revoked": False}
             async with self._pipelines_lock:
                 ps.dag = skip_stage(ps.dag, sid)
@@ -1600,6 +1621,9 @@ class NeuralBroker:
 
         if not ready:
             return
+        if self._direct:
+            await self._send_route_plan(pipeline_state, ready)
+            return
 
         # Track dispatched stages BEFORE dispatch (prevents re-dispatch
         # if a result callback arrives while dispatch is in-flight).
@@ -1615,6 +1639,56 @@ class NeuralBroker:
             for sid in ready
         ]
         await asyncio.gather(*tasks)
+
+    @property
+    def _direct(self) -> bool:
+        return self.central is not None and self.data_plane == "direct"
+
+    async def _send_route_plan(self, ps: PipelineState, ready) -> None:
+        """Direct data plane: the stages not yet planned (the pipeline, or an appended fragment once its ``after``
+        stages are done) go into one route plan (``route_dispatch.stage_assignment``), sent to its first stages'
+        workers; the workers forward the rest and report each stage here."""
+        from src.broker.route_dispatch import stage_assignment
+
+        todo = [s for s in ps.dag.topological_sort() if s not in ps.dispatched_stages]
+        roots = [s for s in todo if not any(p in todo for p in ps.dag.predecessors(s))]
+        if not set(roots) <= set(ready):
+            return
+        log = self._central_log
+        info, done = log.stage_info.get(ps.pipeline_id, {}), log.finished.get(ps.pipeline_id, {})
+        broker = self.config.self_url or os.environ.get("BROKER_SELF_URL", "")  # "": the worker's own broker (vm1's)
+        async with self._workers_lock:
+            stages = {}
+            for sid in todo:
+                w = self._workers[ps.placement[sid]]
+                vm = f"vm{w.domain_id[1:]}"
+                stages[sid] = {"stage": dataclasses.asdict(ps.dag.get_stage(sid)), "domain": self.central.domain_of[vm],
+                               "broker": broker, "vm": vm, "node": w.node_id, "url": w.url}
+                self._update_worker_load(w.node_id, ps.dag.get_stage(sid).computational_demand)
+        async with self._pipelines_lock:
+            ps.dispatched_stages.update(todo)
+        plan = {"req_id": ps.pipeline_id, "origin": ps.origin,
+                "t_admit": max([info[s]["t_admit"] for s in todo if s in info] or [time.time()]),
+                "edges": [[e.source_id, e.target_id] for e in ps.dag.edges],
+                "segments": [[self.config.domain_id, todo]], "stages": stages, "t_done": dict(done), "after": None}
+
+        async def send(sid: str) -> None:
+            t_in = {p: done[p] for p in ps.dag.predecessors(sid) if p in done}
+            r = await self._http_client.post(f"{stages[sid]['url'].rstrip('/')}/execute", timeout=30.0,
+                                             json={**stage_assignment(plan, sid, t_in), "t_send": time.time()})
+            r.raise_for_status()
+
+        try:
+            await asyncio.gather(*(send(s) for s in roots))
+        except httpx.HTTPError as exc:
+            logger.warning("route plan of %s not delivered: %s", ps.pipeline_id, exc)
+            async with self._workers_lock:
+                for sid in todo:
+                    self._update_worker_load(stages[sid]["node"], -ps.dag.get_stage(sid).computational_demand)
+            async with self._pipelines_lock:
+                ps.failed, ps.error = True, f"hand-off failed: {exc}"
+                self._drop_pipeline(ps.pipeline_id)
+            await self._metrics.complete_pipeline(ps.pipeline_id, success=False, error=ps.error)
 
     # ------------------------------------------------------------------
     # FastAPI application
@@ -2030,14 +2104,18 @@ class NeuralBroker:
                     )
                     return {"status": "unknown_pipeline", "pipeline_id": req.pipeline_id}
 
-                if self.central is not None:   # a failed stage leaves O_v with its pipeline's release
+                # a failed stage leaves O_v with its pipeline's release; a skipped one (direct) left it at its revoke
+                if self.central is not None and not req.skipped:
                     if req.success:
                         self.central.done(req.pipeline_id, req.stage_id)
                     self._central_log.done_at(req.pipeline_id, req.stage_id, t_received)
+                    # direct data plane: the stage's ready and dispatch times are the workers', from the report
+                    times = {} if req.route_plan is None else {"t_ready": req.t_ready, "t_send": req.t_send,
+                                                               "t_dispatch": req.t_send}
                     self._central_log.stage_result(req.pipeline_id, req.stage_id, {
                         "backend": req.compute_backend, "model_sha256": req.model_sha256,
                         "ms": req.processing_time_ms, "server_ms": req.server_ms, "success": req.success,
-                        "server_t0": req.server_t0, "server_t1": req.server_t1})
+                        "server_t0": req.server_t0, "server_t1": req.server_t1, **times})
                 if req.success:
                     ps.completed_stages.add(req.stage_id)
                 else:
@@ -2049,6 +2127,8 @@ class NeuralBroker:
                         req.pipeline_id,
                         req.error,
                     )
+                if req.next_hop_error:  # direct: the output never reached a successor; the pipeline is released
+                    ps.failed, ps.error = True, req.next_hop_error
 
             # Record stage timing
             await self._metrics.record(
@@ -2079,6 +2159,10 @@ class NeuralBroker:
 
             # Check pipeline completion or advance
             if ps.failed:
+                if self._direct:  # planned stages that will not report now (their reports are ignored) hold no load
+                    async with self._workers_lock:
+                        for sid in ps.dispatched_stages - ps.completed_stages - {req.stage_id}:
+                            self._update_worker_load(ps.placement[sid], -ps.dag.get_stage(sid).computational_demand)
                 await self._metrics.complete_pipeline(
                     req.pipeline_id, success=False, error=ps.error
                 )
