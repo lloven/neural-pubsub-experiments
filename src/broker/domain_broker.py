@@ -1342,11 +1342,12 @@ def config_from_args(argv=None, env: Mapping[str, str] = os.environ) -> tuple[Do
     from src.market.routes import load_topology
 
     ap = argparse.ArgumentParser(prog="python -m src.broker.domain_broker")
-    ap.add_argument("--domain", required=True)
+    ap.add_argument("--vm", required=True, help="this broker's VM; its domain is the one whose broker runs there")
     ap.add_argument("--host", default="0.0.0.0")
-    ap.add_argument("--port", type=int, default=8080)
-    ap.add_argument("--self-url", required=True, help="this broker's URL as peers and workers reach it")
-    ap.add_argument("--peers", nargs="+", default=[], metavar="DOMAIN=URL", help="every other domain's broker")
+    ap.add_argument("--port", type=int, default=int(env.get("BROKER_PORT") or 8080))
+    ap.add_argument("--address", nargs="+", default=[], metavar="VM=HOST",
+                    help="broker VM addresses (default: the env file's VMn_IP)")
+    ap.add_argument("--self-url", default=None, help="default http://<this VM's address>:<port>")
     ap.add_argument("--topology", default=env.get("TOPOLOGY_FILE", "deploy/topology.yaml"))
     ap.add_argument("--capacity-dir", default=env.get("CAPACITY_DIR", "deploy/capacity"))
     ap.add_argument("--models", default=env.get("WORKER_INFERENCE_MODEL_MAP", "deploy/models.yaml"))
@@ -1354,18 +1355,30 @@ def config_from_args(argv=None, env: Mapping[str, str] = os.environ) -> tuple[Do
     ap.add_argument("--run-id", default=env.get("RUN_ID", ""))
     a = ap.parse_args(argv)
     topo = load_topology(a.topology)
-    peers = dict(p.split("=", 1) for p in a.peers)
-    want = (set(topo.edges) | set(topo.clouds)) - {a.domain}
-    if set(peers) != want:
-        ap.error(f"--peers must name exactly {sorted(want)}, got {sorted(peers)}")
+    broker_vm = {e: site.vm for e, site in topo.edges.items()} | {c: cl.broker_vm for c, cl in topo.clouds.items()}
+    domain = next((d for d, v in broker_vm.items() if v == a.vm), None)
+    if domain is None:
+        ap.error(f"{a.vm} runs no broker in {a.topology} (broker VMs: {sorted(broker_vm.values())})")
+    given = dict(x.split("=", 1) for x in a.address)
+
+    def addr(vm: str) -> str:
+        host = given.get(vm) or env.get(f"{vm.upper()}_IP")
+        if not host:
+            ap.error(f"no address for {vm}: pass --address {vm}=HOST or set {vm.upper()}_IP")
+        return host
+
+    # peers: every other domain of the topology, at its broker VM (a workers-only VM is never a peer)
+    peer_port = int(env.get("BROKER_PORT") or 8080)
+    peers = {d: f"http://{addr(v)}:{peer_port}" for d, v in broker_vm.items() if d != domain}
+    self_url = a.self_url or f"http://{addr(a.vm)}:{a.port}"
     clock = EpochClock.from_env(env)
     vms = sorted({e.vm for e in topo.edges.values()} | {v for c in topo.clouds.values() for v in c.vms})
     paths = {vm: Path(a.capacity_dir) / f"{vm}.json" for vm in vms}
     p_star = {vm: float(json.loads(p.read_text())["p_star"]) for vm, p in paths.items()}
     tpd = float(env.get("WORKER_INFERENCE_TOKENS_PER_DEMAND") or 256.0)
     table = service_table_from_curves(paths, load_models_yaml(a.models).stage_types, tpd)
-    cfg = DomainConfig(domain=a.domain, topology=topo, capacity_s=capacities(p_star, clock.delta_s), table=table,
-                       tokens_per_demand=tpd, peers=peers, self_url=a.self_url, clock=clock,
+    cfg = DomainConfig(domain=domain, topology=topo, capacity_s=capacities(p_star, clock.delta_s), table=table,
+                       tokens_per_demand=tpd, peers=peers, self_url=self_url, clock=clock,
                        flags=Flags.from_env(env), run_dir=a.run_dir, run_id=a.run_id,
                        light_s_per_demand=float(env.get("WORKER_LIGHT_MS_PER_DEMAND") or 100.0) / 1000)
     return cfg, a.port, a.host
