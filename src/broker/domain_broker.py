@@ -433,6 +433,7 @@ class DomainBroker:
         # origin edge
         self.pipelines: dict[str, Pipeline] = {}
         self.completed: dict[str, dict] = {}
+        self._releasing: set[str] = set()  # failed pipelines whose release fan-out is still in flight (drain waits)
         self._due: list[adm.Fragment] = []  # appends waiting for their bid epoch
         self._offered: dict[int, list] = defaultdict(lambda: [0, 0])  # epoch -> [cloud-bound, edge-only] arrivals
         self._waiters: dict[str, asyncio.Future] = {}  # batched arms: submits waiting for their decision
@@ -1109,22 +1110,26 @@ class DomainBroker:
             return {"status": "unknown_pipeline"}
         self.completed[req_id] = {"success": bool(body["success"]), "t": self.now(), "error": body.get("error")}
         if not body["success"]:
-            for d in p.route.domains:
-                if d == self.domain:
-                    await self.release_failed(req_id)
-                else:
-                    with contextlib.suppress(httpx.HTTPError):
-                        await self._post(self.url_of(d), "/v2/release", {"req_id": req_id})
+            self._releasing.add(req_id)
+            try:
+                for d in p.route.domains:
+                    if d == self.domain:
+                        await self.release_failed(req_id)
+                    else:
+                        with contextlib.suppress(httpx.HTTPError):
+                            await self._post(self.url_of(d), "/v2/release", {"req_id": req_id})
+            finally:
+                self._releasing.discard(req_id)
         if self._rec is not None:
             self._rec.segments.append({"req_id": req_id, "domain": self.domain, "event": "complete",
                                        "success": bool(body["success"]), "t": self.now()})
         return {"status": "ok"}
 
     async def drain(self, timeout_s: float = 10.0) -> None:
-        """Wait until every pipeline this origin admitted has ended (tests, shutdown)."""
+        """Wait until every pipeline this origin admitted has ended, failure releases included (tests, shutdown)."""
         loop = asyncio.get_running_loop()
         end = loop.time() + timeout_s
-        while len(self.completed) < len(self.pipelines) or self.segs:
+        while len(self.completed) < len(self.pipelines) or self.segs or self._releasing:
             if loop.time() >= end:
                 raise TimeoutError(f"{self.domain}: {len(self.pipelines) - len(self.completed)} pipelines running")
             await asyncio.sleep(0.002)

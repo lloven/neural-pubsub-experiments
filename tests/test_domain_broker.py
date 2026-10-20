@@ -173,6 +173,32 @@ def test_two_phase_reservation_over_http_aborts_on_refusal():
     asyncio.run(go())
 
 
+def test_drain_waits_for_the_failure_release_fan_out():
+    """drain() returns only after the origin's /v2/release reached every host on the route: a slow release at
+    C (the last domain released) used to let drain return with C still holding the failed pipeline live."""
+    async def go():
+        fed = Fed(cap={"vm1": 1.5, "vm2": 0.01, "vm3": 0.25, "vm4": 0.25}, workers=())  # E2 ingress buys E1's slot
+        handle = fed.router.handle_async_request
+
+        async def slow_release_at_c(request):
+            if request.url.host == "c" and request.url.path == "/v2/release":
+                await asyncio.sleep(0.05)
+            return await handle(request)
+
+        fed.router.handle_async_request = slow_release_at_c
+        await fed.start()
+        await fed.tick(0)
+        d = (await fed.submit(offered("r1", origin="E2")))["decision"]
+        assert d["route_id"] == "cqi_chain/E2/E1/cb"
+        await fed.drain()  # no workers: the segment fails, the origin releases r1 at E1 then C
+        assert fed.brokers["E2"].completed["r1"]["success"] is False
+        e1, c = fed.brokers["E1"].domain_host, fed.brokers["C"].domain_host
+        assert "r1" not in e1.live[("E1", "cb")] and "r1" not in c.live[("C", "all")]
+        await fed.close()
+
+    asyncio.run(go())
+
+
 # ------------------------------------------------------------------ in-process federation over HTTP
 
 from src.broker.domain_broker import domain_of_vm, route_of  # noqa: E402
