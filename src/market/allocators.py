@@ -61,7 +61,13 @@ class EpochView:
         return self.stage_table[domain][stage_key(stage, self.tokens_per_demand)]
 
     def latency_ms(self, route: Route, request) -> float:
-        """Estimated critical path plus RTT minimum; an unprobed hop is infinite."""
+        """Estimated critical path plus RTT minimum; an unprobed hop is infinite.
+
+        A fragment route runs ``request.stages`` in its leaf's domain right after the
+        parent's last market stage there, so it has no hand-off RTT (V7 ruling 3).
+        """
+        if route.kind == "frag":
+            return 1000 * sum(self.stage_s(route.domains[-1], s) for s in request.stages)
         dag = TEMPLATES[request.template]()
         rtt = defaultdict(lambda: math.inf, self.rtt_min_s)
         return 1000 * (critical_path_s(dag, route, request.origin, self.stage_s) + route_rtt_s(route, request.origin, rtt))

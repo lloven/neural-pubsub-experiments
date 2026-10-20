@@ -87,9 +87,10 @@ def route_of(m: MenuEntry) -> Route:
 
 
 def route_recipes(route: Route, arrival: Arrival, tpd: float) -> dict[str, Counter]:
-    """Model-stage recipe per market domain on the route."""
+    """Model-stage recipe per market domain on the route; a fragment's comes from its logged stage list."""
     if route.kind == "frag":
-        raise NotImplementedError("fragment recipes need the appended stage list (V9)")
+        rec = Counter(stage_key(s, tpd) for s in arrival.stages if stage_class(s) == "model")
+        return {route.domains[0]: rec} if rec else {}
     dag = TEMPLATES[arrival.template]()
     out = {}
     for dom, ids in segments(dag, route):
