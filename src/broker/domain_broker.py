@@ -284,6 +284,8 @@ class PeerHost:
         self.prices: dict = {}
         self.reserve_prices: dict = {}
         self.rtt_min_ms: dict[str, float] = {}
+        self.stage_prices: dict[str, float] = {}  # SL
+        self.residual_at_tick: dict[str, float] = {}  # SL
 
     def update(self, msg: Mapping) -> None:
         if self.epoch is not None and msg["epoch"] < self.epoch:
@@ -295,6 +297,8 @@ class PeerHost:
         self.prices = {b: v["price"] for b, v in blocks.items()}
         self.reserve_prices = {b: v.get("reserve") for b, v in blocks.items()}
         self.rtt_min_ms = dict(msg.get("rtt_min_ms") or {})
+        self.stage_prices = dict(msg.get("stage_type_posted_price") or {})
+        self.residual_at_tick = dict(msg.get("residuals_s") or {})
 
     def call(self, path: str, body: dict) -> dict:
         return self._call(self.url, path, body)
@@ -303,6 +307,16 @@ class PeerHost:
         body = {"block": block_id(block), "req_id": req_id, "tag": tag,
                 "request": None if request is None else {"sovereign": bool(request.sovereign), "origin": request.origin},
                 "route": None if route is None else enc_route(route)}
+        try:
+            r = self.call("/v2/reserve", body)
+        except httpx.HTTPError as exc:
+            log.warning("Reserve %s at %s failed: %s", req_id, self.domain, exc)
+            return None, "capacity"
+        return r["hold"], r["reason"]
+
+    def reserve_stages(self, stages, req_id: str, tag: int, *, request=None):
+        body = {"stages": [dataclasses.asdict(s) for s in stages], "req_id": req_id, "tag": tag,
+                "request": None if request is None else {"sovereign": bool(request.sovereign), "origin": request.origin}}
         try:
             r = self.call("/v2/reserve", body)
         except httpx.HTTPError as exc:
@@ -474,6 +488,9 @@ class DomainBroker:
         self._rec = rec = dataclasses.replace(rec, rtt_min_ms=rtt_min, rtt_ewma_ms=rtt_ewma)
         msg = export_message(self.domain, k, rec.t_tick, rec.export, rec.full, rec.prices, rtt_min, rtt_ewma,
                              rec.reserve_prices)
+        if self.flags.sl:  # stage items: the posted stage-type prices and the residual thread-seconds per VM
+            msg.update(stage_type_posted_price=rec.stage_type_posted_price, residuals_s=rec.residuals_s,
+                       outside_proved_region=True)
         await asyncio.gather(*(self._push_export(u, msg) for u in self.config.peers.values()))
         if self.config.role == "edge":
             await self._run_arm(k)
@@ -613,6 +630,47 @@ class DomainBroker:
             self._launch(item, route, d.stage_vms)
         return d
 
+    def _admit_sl_sync(self, req):
+        from src.market import stage_level as sl
+
+        hosts, c = self._hosts(), self.config
+        view = self.view()
+        residual = {v: s for h in hosts.values() for v, s in h.residual_at_tick.items()}
+        plan = sl.plan(req, view, {d: h.stage_prices for d, h in hosts.items()}, residual, c.table, self.topology,
+                       gov0=self.flags.gov0)
+        probe = adm._probe(req, None, self.now())
+        age = view.price_age_ms(set(plan.stage_domain.values()) - {"local"}, self.now())
+        if plan.reason is not None:
+            return probe, adm.Decision(req.req_id, None, None, None, plan.reason, price_age_ms=age), plan
+        doms = tuple(dict.fromkeys(d for d in plan.stage_domain.values() if d != "local"))
+        dag = TEMPLATES[req.template]()
+        stages = {d: [dag.get_stage(s) for s, x in plan.stage_domain.items() if x == d] for d in doms}
+        arrival = dataclasses.replace(probe, menu=[adm.MenuEntry(plan.route_id, tuple((d, "sl") for d in doms))])
+        vms, why = adm.reserve_stage_items(doms, stages, req.req_id, view.epoch, hosts, req)
+        if why is not None:
+            return arrival, adm.Decision(req.req_id, None, None, None, why, price_age_ms=age), plan
+        return arrival, adm.Decision(req.req_id, plan.route_id, plan.price, None, None, vms, age), plan
+
+    async def _decide_sl(self, req):
+        """SL at the origin edge: plan stage items on the tick snapshot, reserve them atomically, launch."""
+        arrival, d, plan = await self._thread(self._admit_sl_sync, req)
+        d = dataclasses.replace(d, peer_export_age_ms=self.peer_ages_ms())
+        self._log_decision(arrival, d)
+        if d.route_id is not None:
+            dag = TEMPLATES[req.template]()
+            local = [dag.get_stage(s) for s, x in plan.stage_domain.items() if x == "local"]
+            segs = [("local", local)] if local else []
+            for s, x in plan.stage_domain.items():  # topological order: consecutive stages of one host, one segment
+                if x == "local":
+                    continue
+                if not segs or segs[-1][0] != x:
+                    segs.append((x, []))
+                segs[-1][1].append(dag.get_stage(s))
+            doms = tuple(dict.fromkeys(x for x, _ in segs if x != "local"))
+            route = Route(req.template, req.origin, req.origin, "sl", tuple((x, "sl") for x in doms))
+            self._launch(req, route, d.stage_vms, segs)
+        return d
+
     async def submit(self, body: Mapping) -> dict:
         if self.config.role != "edge":
             raise HTTPException(409, f"{self.domain} is not an ingress")
@@ -625,7 +683,7 @@ class DomainBroker:
         if self.flags.allocator in BATCHED:
             self.ingress.hold(req, self.now())
             return {"status": "held", "epoch": self.config.clock.index(self.now())}
-        d = await self._decide(req)
+        d = await (self._decide_sl(req) if self.flags.sl else self._decide(req))
         return {"status": "decided", "decision": dataclasses.asdict(d)}
 
     # -------------------------------------------------------------- W5 events (origin)
@@ -640,6 +698,8 @@ class DomainBroker:
                 return {"status": "refused", "revoked": False}
             r = await self._revoke_at(dom, req_id, ev.stage_id)
             return {"status": "applied", "revoked": r}
+        if self.flags.sl:
+            return {"status": "refused", "reason": "no appends under SL (it runs W0)"}
         frag = adm.append_fragment(ev, p.route, self.host.epoch, self.topology)
         tick = frag.epoch + (1 if self.flags.allocator in BATCHED else 0)  # the tag its Reserve will carry
         leaf = frag.route.domains[0]
@@ -675,9 +735,11 @@ class DomainBroker:
 
     # -------------------------------------------------------------- pipelines
 
-    def _launch(self, item, route: Route, stage_vms: Mapping[str, str]) -> None:
+    def _launch(self, item, route: Route, stage_vms: Mapping[str, str], segs=None) -> None:
         req = _req(item)
-        if isinstance(item, adm.Fragment):
+        if segs is not None:  # SL: the plan's segments
+            edges = [(e.source_id, e.target_id) for e in TEMPLATES[req.template]().edges]
+        elif isinstance(item, adm.Fragment):
             segs = [(route.domains[0], list(item.stages))]
             edges = list(zip([s.id for s in item.stages], [s.id for s in item.stages][1:]))
         else:
@@ -865,12 +927,16 @@ class DomainBroker:
             return
         rows = [stage_row(run.req_id, sid, self.domain, r, self.config.clock.index(r["t_dispatch"]))
                 for sid, r in run.rows.items() if "ms" in r]
+        cols = STAGE_COLUMNS
+        if self.flags.sl:  # every SL record is labelled (15 section 3.3)
+            cols = (*cols, "outside_proved_region")
+            rows = [{**r, "outside_proved_region": True} for r in rows]
         if not rows:
             return
         path = Path(self.config.run_dir) / f"stages-{self.domain}.csv"
         new = not path.exists()
         with path.open("a", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=STAGE_COLUMNS)
+            w = csv.DictWriter(f, fieldnames=cols)
             if new:
                 w.writeheader()
             w.writerows(rows)
@@ -1111,6 +1177,10 @@ class DomainBroker:
         @app.post("/v2/reserve")
         async def reserve(body: dict) -> dict:
             req = SimpleNamespace(**body["request"]) if body.get("request") else None
+            if "stages" in body:  # SL stage items
+                hid, why = await broker._thread(broker.host.reserve_stages, [dec_stage(s) for s in body["stages"]],
+                                                body["req_id"], body["tag"], request=req)
+                return {"hold": hid, "reason": why}
             route = dec_route(body["route"]) if body.get("route") else None
             hid, why = await broker._thread(broker.host.reserve, parse_block(body["block"]), body["req_id"],
                                             body["tag"], request=req, route=route)

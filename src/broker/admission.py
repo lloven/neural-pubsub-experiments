@@ -160,9 +160,10 @@ def _unwrap(item, epoch: int):
 
 @dataclass
 class _Hold:
-    block: Block
+    block: Block | None
     req_id: str
     expires: float
+    placed: dict | None = None  # SL: stage id -> (vm, seconds) held on the thread-seconds budget
 
 
 class DomainHost:
@@ -196,6 +197,9 @@ class DomainHost:
         self.prices: dict[Block, float] = {}
         self.reserve_prices: dict[Block, float] = {}
         self._px0: dict[Block, float] | None = None  # PX0: the first tick's reserve, held for the run
+        self.stage_prices: dict[str, float] = {}  # SL: posted price per stage type at the tick
+        self.residual_at_tick: dict[str, float] = {}  # SL: C_v - O_v at the tick (exported)
+        self.budget_s: dict[str, float] = {}  # SL: the epoch's thread-seconds budget per VM
         self._s: dict = {}
 
     # ------------------------------------------------------------------ tick
@@ -203,6 +207,8 @@ class DomainHost:
     def tick(self, epoch: int, weights: tuple[float, float] = (1.0, 1.0), fragments=()) -> EpochRecord:
         """``fragments``: the epoch's pending appends; those on this host's blocks join the recipe sets."""
         self._holds.clear()  # never restored into the new budget
+        if self.flags.sl:
+            return self._tick_sl(epoch)
         self._s = {v: dict(self.table[v]) for v in self.vms}
         recipes = {b: list(r) for b, r in self.recipes.items()}
         for b, rs in block_recipes(self.topology, {}, self.tpd, [(f.route, f.stages) for f in fragments]).items():
@@ -228,6 +234,47 @@ class DomainHost:
             residuals_s=residuals(self.capacity, self.work), service_s=self._s, recipes=recipes,
             export=counts, full=full, prices=prices, used=used, export_exact=exact, weights=tuple(weights),
             releases=released, flags=self.flags.record(), reserve_prices=dict(reserve))
+
+    def _tick_sl(self, epoch: int) -> EpochRecord:
+        """SL: post one price per stage type, export the residual thread-seconds; no block export."""
+        from src.market.stage_level import stage_type_prices
+
+        self._s = {v: dict(self.table[v]) for v in self.vms}
+        res = residuals(self.capacity, self.work)
+        used = sum(self.work.outstanding(v) for v in self.vms)
+        self.stage_prices = stage_type_prices(self.domain, self.topology, self._s, self.tpd, used,
+                                              sum(self.capacity.values()), self.onset, self.max_factor)
+        self.residual_at_tick, self.budget_s = dict(res), dict(res)
+        released, self._released = self._released, []
+        self.epoch, self.counts, self.budget, self.prices, self.reserve_prices = epoch, {}, {}, {}, {}
+        self.t_tick = self.now()
+        return EpochRecord(
+            run_id=self.run_id, domain=self.domain, epoch=epoch, t_tick=self.t_tick, epoch_s=self.epoch_s,
+            capacity_s=dict(self.capacity), outstanding_s={v: self.work.outstanding(v) for v in self.vms},
+            residuals_s=dict(res), service_s=self._s, releases=released, flags=self.flags.record(),
+            stage_type_posted_price=dict(self.stage_prices), outside_proved_region=True)
+
+    def reserve_stages(self, stages, req_id: str, tag: int, *, request=None) -> tuple[str | None, str | None]:
+        """SL: hold this domain's model stages of one pipeline on the epoch's thread-seconds budget (worst fit
+        per stage, largest first); ``request`` re-checks the residency cap at an edge host."""
+        if tag != self.epoch:
+            return None, EPOCH_SKEW
+        if (request is not None and not self.flags.gov0 and request.sovereign and self.domain in self.topology.edges
+                and self.domain != request.origin):
+            return None, "sovereignty"
+        self._expire()
+        left, placed = dict(self.budget_s), {}
+        keyed = [(s, stage_key(s, self.tpd)) for s in stages if stage_class(s) == "model"]
+        for s, k in sorted(keyed, key=lambda sk: -max(self._s[v][sk[1]] for v in self.vms)):
+            v = max(self.vms, key=lambda v: left[v] - self._s[v][k])
+            if left[v] < self._s[v][k] - 1e-12:
+                return None, "capacity"
+            left[v] -= self._s[v][k]
+            placed[s.id] = (v, self._s[v][k])
+        self.budget_s = left
+        hid = f"{self.domain}/{next(self._ids)}"
+        self._holds[hid] = _Hold(None, req_id, self.now() + self.ttl_s, placed)
+        return hid, None
 
     # ------------------------------------------------------------ two phase
 
@@ -267,7 +314,10 @@ class DomainHost:
     def abort(self, hid: str) -> None:
         """Restore the budget of an uncommitted hold; a no-op for a committed or dropped one."""
         h = self._holds.pop(hid, None)
-        if h is not None and not self.flags.led0:
+        if h is not None and h.placed is not None:
+            for v, sec in h.placed.values():
+                self.budget_s[v] += sec
+        elif h is not None and not self.flags.led0:
             self.budget[h.block] += 1
 
     def commit(self, hid: str, stages) -> dict[str, str] | None:
@@ -275,6 +325,9 @@ class DomainHost:
         if not self.alive(hid):
             return None
         h = self._holds.pop(hid)
+        if h.placed is not None:  # SL: the placement held at Reserve
+            self.work.commit(h.req_id, h.placed)
+            return {sid: vm for sid, (vm, _) in h.placed.items()}
         self.live[h.block].add(h.req_id)
         placed = self._assign(stages)
         self.work.commit(h.req_id, placed)
@@ -368,6 +421,28 @@ def reserve_route(route: Route, req_id: str, epoch: int, hosts: Mapping[str, Dom
             return vms, None
         why = "capacity"  # a hold lapsed before commit
     for h, x in held:
+        h.abort(x)
+    return None, why
+
+
+def reserve_stage_items(domains, stages: Mapping[str, list], req_id: str, epoch: int, hosts: Mapping[str, DomainHost],
+                        request=None) -> tuple[dict[str, str] | None, str | None]:
+    """SL: ``reserve_route`` with stage items: Reserve each domain's stages in hand-off order, then Commit all;
+    any refusal aborts every hold taken (the pipeline is still bought atomically)."""
+    held = []
+    for d in domains:
+        hid, why = hosts[d].reserve_stages(stages[d], req_id, epoch, request=request)
+        if hid is None:
+            break
+        held.append((hosts[d], hid, d))
+    else:
+        if all(h.alive(x) for h, x, _ in held):
+            vms: dict[str, str] = {}
+            for h, x, d in held:
+                vms.update(h.commit(x, stages[d]))
+            return vms, None
+        why = "capacity"
+    for h, x, _ in held:
         h.abort(x)
     return None, why
 

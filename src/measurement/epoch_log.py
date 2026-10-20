@@ -135,6 +135,9 @@ class EpochRecord:
     # which FED0 ingresses price C at and PX0 holds for the whole run. Empty on older logs.
     flags: dict[str, str] = field(default_factory=dict)
     reserve_prices: dict[Block, float] = field(default_factory=dict)
+    # SL (V10s ruling 3): the host's posted price per stage type; every SL line is outside the proved region.
+    stage_type_posted_price: dict[str, float] = field(default_factory=dict)
+    outside_proved_region: Optional[bool] = None
 
 
 REPLAY_FIELDS = ("epoch", "domain", "capacity_s", "outstanding_s", "residuals_s", "service_s", "recipes",
