@@ -422,6 +422,7 @@ class DomainBroker:
         self.completed: dict[str, dict] = {}
         self._due: list[adm.Fragment] = []  # appends waiting for their bid epoch
         self._offered: dict[int, list] = defaultdict(lambda: [0, 0])  # epoch -> [cloud-bound, edge-only] arrivals
+        self._waiters: dict[str, asyncio.Future] = {}  # batched arms: submits waiting for their decision
         self.ingress = adm.ExactIngress(c.clock.index)
         # every host
         self.segs: dict[str, SegmentRun] = {}
@@ -693,9 +694,22 @@ class DomainBroker:
         self._offered[self.config.clock.index(self.now())][0 if is_cloud_bound(TEMPLATES[req.template]()) else 1] += 1
         if self.flags.allocator in BATCHED:
             self.ingress.hold(req, self.now())
-            return {"status": "held", "epoch": self.config.clock.index(self.now())}
+            if not body.get("wait"):
+                return {"status": "held", "epoch": self.config.clock.index(self.now())}
+            fut = self._waiters[req.req_id] = asyncio.get_running_loop().create_future()
+            return await fut  # resolved when tick k + 1 decides it (_resolve)
         d = await (self._decide_sl(req) if self.flags.sl else self._decide(req))
-        return {"status": "decided", "decision": dataclasses.asdict(d)}
+        return self._reply(dataclasses.asdict(d))
+
+    def _reply(self, decision: dict) -> dict:
+        """The decision with the real admission time (launch at the origin), the W5 timer's anchor; None if rejected."""
+        p = self.pipelines.get(decision["req_id"]) if decision.get("route_id") else None
+        return {"status": "decided", "decision": decision, "t_admit": None if p is None else p.t_admit}
+
+    def _resolve(self, decision: dict) -> None:
+        fut = self._waiters.pop(decision["req_id"], None)
+        if fut is not None and not fut.done():
+            fut.set_result(self._reply(decision))
 
     # -------------------------------------------------------------- W5 events (origin)
 
@@ -995,12 +1009,15 @@ class DomainBroker:
                                    timeout=self.config.http_timeout_s + self.config.clock.delta_s)
         except httpx.HTTPError as exc:  # the bids are lost: nothing was reserved for them
             log.warning("%s: bids for epoch %d not cleared: %s", self.domain, k, exc)
+            for rid in items:
+                self._resolve({"req_id": rid, "route_id": None, "reject_reason": "capacity"})
             return
         for x in out["decisions"]:
             if x["route_id"] is not None:
                 item = items[x["req_id"]]
                 route = item.route if isinstance(item, adm.Fragment) else route_of(x["route_id"], self.topology)
                 self._launch(item, route, x["stage_vms"])
+            self._resolve(x)
 
     async def clear_bids(self, body: Mapping) -> dict:
         """The clearer: collect every edge's epoch-k bids (wait cap min(Delta / 4, 0.5 s)), clear once, answer each."""
@@ -1079,6 +1096,7 @@ class DomainBroker:
             self._log_decision(arrival, d)
             if d.route_id is not None:
                 self._launch(item, frag.route if frag else route_of(d.route_id, self.topology), d.stage_vms)
+            self._resolve(dataclasses.asdict(d))
 
     def _cbba_allocator(self):
         from src.market.cbba import CbbaAllocator

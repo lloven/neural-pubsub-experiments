@@ -385,3 +385,48 @@ def test_run_loop_ticks_on_the_shared_epoch_clock(tmp_path):
     ks = [r.epoch for r in read_epochs(tmp_path / "epochs-E1.jsonl")]
     assert ks[ks.index(k1) + 1] >= k1 + 2  # it ends inside epoch k1 + 2: epoch k1 + 1 is skipped, not ticked late
     assert e1.rtt.probes("C") >= 3 and e1.rtt.probes("E2") == 0
+
+
+# ------------------------------------------------------------------ V4c binding addition: real admission time
+
+
+def test_posted_reply_carries_the_admission_time():
+    async def go():
+        fed = Fed(workers=())
+        await fed.start()
+        await fed.tick(0)
+        fed.clock.t += 0.25
+        ok = await fed.submit(offered("r1"))
+        no = await fed.submit(offered("r2", value=1e-9))
+        await fed.close()
+        return ok, no
+
+    ok, no = asyncio.run(go())
+    assert ok["decision"]["route_id"] and ok["t_admit"] == pytest.approx(1000.25)
+    assert no["decision"]["route_id"] is None and no["t_admit"] is None
+
+
+@pytest.mark.parametrize("arm", ["EXA", "CBBA", "HBA"])
+def test_batched_reply_waits_for_the_decision_and_its_admission_time(arm):
+    """``"wait": true``: the reply comes when the request is decided at tick k + 1, with the time it was admitted
+    (the W5 timer's anchor); without it the reply is "held" at once, as before."""
+    from tests.federation_http import _enc
+
+    async def go():
+        fed = Fed(flags=ARMS[arm], workers=())
+        await fed.start()
+        await fed.tick(0)
+        held = await fed.submit(offered("r0"))
+        waiting = asyncio.create_task(fed.client.post("http://e1/v2/submit", json={"request": _enc(offered("r1")),
+                                                                                      "wait": True}))
+        await asyncio.sleep(0.05)
+        assert not waiting.done()
+        await fed.tick(1)
+        reply = (await asyncio.wait_for(waiting, 5)).json()
+        await fed.close()
+        return held, reply
+
+    held, reply = asyncio.run(go())
+    assert held["status"] == "held"
+    assert reply["status"] == "decided" and reply["decision"]["req_id"] == "r1"
+    assert reply["decision"]["route_id"] and reply["t_admit"] == pytest.approx(1002.0)  # tick 1 of the fake clock
