@@ -667,3 +667,28 @@ def test_direct_plane_next_hop_error_releases(tmp_path):
     assert all(b.central.outstanding(vm) == 0 for vm in P_STAR)
     assert all(w.current_load == pytest.approx(0, abs=1e-9) for w in b._workers.values())  # the stages that never ran hold no load
     b._send_to_worker.assert_not_called()
+
+
+def test_direct_plane_fragment_gets_its_own_plan(tmp_path):
+    """An appended fragment's stages are not in the running plan: once its ``after`` stage reports, the broker sends
+    the fragment's plan to its first stage's worker, which runs after the parent's stage and reports here."""
+    from src.workload import edge_generator as eg
+    from tests.test_centralised_offered_sequence import _append_event, _offered
+
+    b, router, client, workers, seen = _direct(tmp_path, speed=0.3)
+    ev = _append_event(_offered(1))
+    new, after = ev.stages[0].id, ev.after[0]
+
+    async def go():
+        await _post(client, "/v2/submit", _offer(1))
+        ap = await _post(client, "/v2/submit", {"req_id": "r000001", "event": eg.enc_event(ev)})
+        await _drained(b)
+        return ap
+
+    assert _run(go())["decision"]["route_id"]
+    (src, _, body), = [(s, h, bd) for s, h, p, bd in seen if p == "/execute" and bd["stage_id"] == new]
+    assert src is None and set(body["route_plan"]["stages"]) == {new} and after in body["t_done_in"]
+    reports = {bd["stage_id"]: bd for _, _, p, bd in seen if p == "/result"}
+    assert reports[new]["t_ready"] >= reports[after]["end_time"] and reports[new]["success"]
+    assert all(b.central.outstanding(vm) == 0 for vm in P_STAR)
+    b._send_to_worker.assert_not_called()
