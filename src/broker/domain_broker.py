@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import csv
 import dataclasses
 import itertools
 import logging
@@ -55,6 +56,7 @@ import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable, Mapping, Optional
 
@@ -168,6 +170,22 @@ def _remaining(item, waited_ms: float):
     req = _req(item)
     req = dataclasses.replace(req, deadline_ms=req.deadline_ms - waited_ms)
     return dataclasses.replace(item, request=req) if isinstance(item, adm.Fragment) else req
+
+
+# ------------------------------------------------------------------ stage CSV (V4c item 4)
+
+STAGE_COLUMNS = ("pipeline", "stage", "domain", "vm", "backend", "model_sha256", "service_ms", "queue_ms", "epoch",
+                 "success")
+
+
+def stage_row(req_id: str, sid: str, domain: str, row: Mapping, epoch: int) -> dict:
+    """service_ms is the inference server's own time where it reports one (endpoint stages); queue_ms is the rest of
+    the worker-measured call (server limiter wait plus loopback HTTP); light, device and sleep stages have no queue.
+    ``epoch`` is the dispatch epoch."""
+    server = row.get("server_ms")
+    return {"pipeline": req_id, "stage": sid, "domain": domain, "vm": row.get("vm", ""), "backend": row.get("backend", ""),
+            "model_sha256": row.get("model_sha256", ""), "service_ms": row["ms"] if server is None else server,
+            "queue_ms": 0.0 if server is None else row["ms"] - server, "epoch": epoch, "success": row.get("success")}
 
 
 # ------------------------------------------------------------------ config
@@ -776,7 +794,7 @@ class DomainBroker:
             return {"status": "unknown_pipeline", "pipeline_id": req.pipeline_id}
         run.rows.setdefault(req.stage_id, {}).update(
             node=req.node_id, ms=req.processing_time_ms, backend=req.compute_backend, model_sha256=req.model_sha256,
-            success=req.success)
+            server_ms=req.server_ms, success=req.success)
         if not req.success:
             if run.attempts[req.stage_id] < 2:  # re-placed once inside the host domain
                 self._spawn(self._dispatch(run, req.stage_id, exclude={req.node_id}))
@@ -807,6 +825,7 @@ class DomainBroker:
         if self._rec is not None:
             self._rec.segments.append({"req_id": run.req_id, "domain": self.domain, "stages": run.rows,
                                        "t_start": run.t_start, "t_end": self.now(), "success": not run.failed})
+        self._write_stages(run)
         msg = {"req_id": run.req_id, "origin": run.origin, "edges": run.edges, "stage_vms": run.stage_vms,
                "segments": run.rest}
         if run.failed:
@@ -818,6 +837,22 @@ class DomainBroker:
                     await self._post(self.url_of(run.origin), "/v2/complete", body)
             return
         await self._forward(msg)
+
+    def _write_stages(self, run: SegmentRun) -> None:
+        """One ``stages-<domain>.csv`` row per stage that reported a result (V4c item 4)."""
+        if self.config.run_dir is None:
+            return
+        rows = [stage_row(run.req_id, sid, self.domain, r, self.config.clock.index(r["t_dispatch"]))
+                for sid, r in run.rows.items() if "ms" in r]
+        if not rows:
+            return
+        path = Path(self.config.run_dir) / f"stages-{self.domain}.csv"
+        new = not path.exists()
+        with path.open("a", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=STAGE_COLUMNS)
+            if new:
+                w.writeheader()
+            w.writerows(rows)
 
     async def complete(self, body: Mapping) -> dict:
         """The origin learns its pipeline ended; on failure every host on the route releases it."""

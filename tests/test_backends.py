@@ -287,3 +287,34 @@ def test_cli_loads_model_map_and_curve(tmp_path, monkeypatch):
     monkeypatch.delenv("WORKER_INFERENCE_SERVICE_CURVE")
     with pytest.raises(ValueError, match="service curve"):
         config_from_args(_parse_args())
+
+
+def test_server_service_ms_reaches_the_report():
+    """V4c item 4: the server's own service time travels with the result, so the v2 stage CSV can split the
+    worker-measured call into service and queue (limiter wait plus loopback HTTP)."""
+    from src.broker.models import StageResultRequest
+
+    seen: list = []
+    w = Worker(_cfg())
+    w._http_client = _decide_server(seen)
+    captured = []
+
+    async def report(self, result, *, result_url=""):
+        captured.append(result)
+
+    from unittest.mock import patch
+    with patch.object(Worker, "_report_result", new=report):
+        model = asyncio.run(w.execute_stage(_stage()))
+        light = asyncio.run(w.execute_stage(_stage("data_collect", 0.01, "cu_collect", "CU")))
+    assert model.server_ms == 3.0 and light.server_ms is None
+
+    sent = {}
+
+    class _Client:
+        async def post(self, url, json, timeout):
+            sent.update(json)
+            return httpx.Response(200, request=httpx.Request("POST", url))
+
+    w._http_client = _Client()
+    asyncio.run(w._report_result(model))
+    assert sent["server_ms"] == 3.0 and StageResultRequest(**sent).server_ms == 3.0

@@ -75,6 +75,8 @@ class StageResultRequest(BaseModel):
     # sha256 of the model that served an endpoint stage ("" otherwise); the
     # V-7 gate checks it against deploy/models.yaml from the exported CSV.
     model_sha256: str = ""
+    # the inference server's own service time of an endpoint stage (v2 stage CSV: service vs queue)
+    server_ms: Optional[float] = None
 
 
 class HealthResponse(BaseModel):

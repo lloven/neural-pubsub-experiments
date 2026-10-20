@@ -271,3 +271,55 @@ def test_split_weights_are_the_previous_epochs_offered_shares(tmp_path, arm):
     eo = [recipe_seconds(x, r.service_s["vm1"]) for x in r.recipes[("E1", "eo")]]
     want = split_export(r.residuals_s["vm1"], cb, eo, (3.0, 1.0))
     assert (r.export[("E1", "cb")], r.export[("E1", "eo")]) == want != split_export(r.residuals_s["vm1"], cb, eo)
+
+
+# ------------------------------------------------------------------ V4c item 4: stage CSV (v2 path)
+
+STAGE_COLUMNS = ["pipeline", "stage", "domain", "vm", "backend", "model_sha256", "service_ms", "queue_ms", "epoch",
+                 "success"]
+
+
+def test_stage_csv_rows_per_host(tmp_path):
+    import csv
+
+    async def go():
+        fed = Fed(tmp_path)
+        await fed.start()
+        await fed.tick(0)
+        assert (await fed.submit(offered("r1")))["decision"]["route_id"] == "cqi_chain/E1/E1/cb"
+        await fed.drain()
+        await fed.tick(1)
+        await fed.submit(offered("r2", template="ran_entangled", origin="E2"))
+        await fed.drain()
+        await fed.close()
+        return fed
+
+    fed = asyncio.run(go())
+    rows = {}
+    for d in ("E1", "E2", "C"):
+        with open(tmp_path / f"stages-{d}.csv") as f:
+            r = csv.DictReader(f)
+            assert r.fieldnames == STAGE_COLUMNS
+            rows[d] = list(r)
+    seg = {t: routes.tier_segments(routes.TEMPLATES[t]()) for t in ("cqi_chain", "ran_entangled")}
+    assert sorted(x["stage"] for x in rows["E1"]) == sorted(seg["cqi_chain"]["edge"])
+    assert sorted(x["stage"] for x in rows["C"]) == sorted(seg["cqi_chain"]["cloud"])
+    assert sorted(x["stage"] for x in rows["E2"]) == sorted(seg["ran_entangled"]["edge"])
+    ran = {(e["pipeline_id"], e["stage_id"]): VM_OF_WORKER[w] for w in VM_OF_WORKER
+           for e in fed.router.calls(w, "/execute")}
+    for d, xs in rows.items():
+        for x in xs:
+            assert x["domain"] == d and x["vm"] == ran[(x["pipeline"], x["stage"])]
+            assert x["backend"] == "sleep" and x["model_sha256"] == "" and x["success"] == "True"
+            assert float(x["service_ms"]) > 0 and float(x["queue_ms"]) == 0.0  # no server: the sleep is the service
+            assert x["epoch"] == ("0" if x["pipeline"] == "r1" else "1")
+
+
+def test_stage_row_splits_server_service_from_queue():
+    from src.broker.domain_broker import stage_row
+
+    row = {"node": "w", "vm": "vm3", "t_dispatch": 1001.0, "ms": 40.0, "backend": "endpoint", "model_sha256": "a",
+           "server_ms": 15.0, "success": True}
+    got = stage_row("r1", "nrt_aggregate", "C", row, epoch=0)
+    assert got == {"pipeline": "r1", "stage": "nrt_aggregate", "domain": "C", "vm": "vm3", "backend": "endpoint",
+                   "model_sha256": "a", "service_ms": 15.0, "queue_ms": 25.0, "epoch": 0, "success": True}
