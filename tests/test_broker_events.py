@@ -136,7 +136,8 @@ def test_append_of_a_failed_parent_fails_without_dispatch(tmp_path, parked):
     """The parent's edge segment fails (no E1 worker reachable): the fragment ends unsuccessfully, never dispatched,
     whether it reached the leaf before the parent failed (parked) or after."""
     async def go():
-        fed = Fed(tmp_path, device_s=0.05)
+        # parked: r1's DU segment (~1 s) must outlast tick 1 even on a loaded machine (it flaked at ~0.1 s)
+        fed = Fed(tmp_path, device_s=0.5 if parked else 0.05)
         await fed.start()
         await fed.tick(0)
         await fed.submit(offered("r1"))
