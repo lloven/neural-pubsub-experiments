@@ -117,7 +117,7 @@ def test_cli_passes_v2_and_the_generator_knobs(monkeypatch):
     m.main()
     assert got["v2"] is True and got["arm"] == "EXA"
     assert got["workload_env"] == {"LAM_STAR": "6", "KAPPA": "1.5", "WORKLOAD": "W5", "RHO": "1.0",
-                                   "DYNAMIC_F": "0.1"}
+                                   "DYNAMIC_F": "0.1", "DEADLINE": "tight"}
 
 
 def test_sl2_is_the_v2_stage_level_arm_and_labelled_outside_the_region(tmp_path, monkeypatch, n_w):
@@ -182,3 +182,42 @@ def test_cli_passes_the_hba_seed_and_cbba_knobs(monkeypatch):
 
 def test_local_capacity_fixtures_are_never_shipped_to_the_vms():
     assert "deploy/local/capacity" in m._RSYNC_EXCLUDES
+
+
+@pytest.mark.parametrize("level", ["tight", "relaxed", None])
+def test_deadline_level_recorded(tmp_path, monkeypatch, n_w, level):
+    """The E-A deadline factor (12-PLAN ruling 2): --deadline reaches both generators, flags.json and the manifest;
+    unset is tight (M-3)."""
+    import json
+    got = {}
+    monkeypatch.setattr(m, "run_single", lambda **k: got.update(k))
+    monkeypatch.setattr("sys.argv", ["x", "--config", "EXA", "--seed", "3", "--lam-star", "6", "--kappa", "1"]
+                        + (["--deadline", level] if level else []))
+    m.main()
+    want = level or "tight"
+    assert got["workload_env"]["DEADLINE"] == want
+    monkeypatch.undo()
+
+    calls = _calls(monkeypatch)
+    monkeypatch.setattr(m, "RESULTS_BASE", tmp_path / "results")
+    for f in ("start_cluster", "stop_cluster", "collect_results", "verify_host_flags"):
+        monkeypatch.setattr(m, f, lambda *a, **k: None)
+    monkeypatch.setattr(m, "wait_for_federation", lambda **k: True)
+    m.run_single(config="EXA", seed=3, placement_mode="v2", governance_config="all", warmup_s=0, measurement_s=1,
+                 workload_env=got["workload_env"], results_subdir="v2", wan_emulation=False, session="NPS-test",
+                 arm="EXA", v2=True)
+    [run] = (tmp_path / "results" / "v2").iterdir()
+    assert json.loads((run / "flags.json").read_text())["deadline"] == want
+    assert json.loads((run / "manifest.json").read_text())["deadline"] == want
+    gens = [c for _, c in calls if "src.workload.edge_generator" in c]
+    assert len(gens) == 2 and all(f"--deadline {want}" in c for c in gens)
+
+
+def test_edge_generator_takes_the_deadline_level():
+    from src.workload import edge_generator as eg
+    base = ["--origin", "E1", "--seed", "1", "--lam-star", "6", "--kappa", "1", "--duration", "1", "--t0", "0",
+            "--epoch-t0", "0", "--out-dir", "x"]
+    assert eg._parse_args(base).deadline == "tight"
+    assert eg._parse_args(base + ["--deadline", "relaxed"]).deadline == "relaxed"
+    with pytest.raises(SystemExit):
+        eg._parse_args(base + ["--deadline", "loose"])

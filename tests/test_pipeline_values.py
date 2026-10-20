@@ -6,6 +6,8 @@ budgets; low-value pipelines (batch anomaly detection) have low budgets.
 This creates the demand curve needed for market clearing.
 """
 
+import dataclasses
+
 import pytest
 
 from src.pipeline.dag import PipelineDAG, Stage, Edge
@@ -95,3 +97,42 @@ def test_deadline_is_twice_min_route_critical_path():
     # A stage missing from the table is an error, never a default.
     with pytest.raises(KeyError):
         ws.deadline_s(routes.RouteRequest("cqi_chain", "E1"), topo, lambda dom, st: {"E1": 1.0}[dom], rtt)
+
+
+def test_relaxed_deadline_adds_two_epochs():
+    """E-A deadline factor (12-PLAN ruling 2): relaxed = M-3's 2 x critical path + 2 Delta, a workload property
+    shared by every arm; tight is M-3 unchanged. Only deadlines move: the rest of the sequence is identical."""
+    from pathlib import Path
+
+    from src.market import routes
+    from src.workload import schedules as ws
+
+    topo = routes.load_topology(Path(__file__).resolve().parents[1] / "deploy" / "topology.yaml")
+    service = lambda domain, stage: stage.computational_demand * (1.5 if domain == "E2" else 1.0)
+    rtt = {frozenset({"E1", "C"}): 0.010, frozenset({"E2", "C"}): 0.020, frozenset({"E1", "E2"}): 0.004}
+    delta = 0.25
+    assert ws.deadline_slack_s("tight", delta) == 0.0
+    assert ws.deadline_slack_s("relaxed", delta) == pytest.approx(2 * delta)
+    with pytest.raises(KeyError):
+        ws.deadline_slack_s("loose", delta)
+
+    def seq(level):
+        w = ws.workload("W5", lam_star=6.0, f=0.5)
+        return ws.offered_sequence(duration_s=60.0, topology=topo, service_s=service, rtt_min_s=rtt, kappa=1.0,
+                                   substreams=ws.Substreams(3), deadline_slack_s=ws.deadline_slack_s(level, delta),
+                                   **w)
+
+    tight, relaxed = seq("tight"), seq("relaxed")
+    assert len(tight) == len(relaxed) > 0
+    frags = 0
+    for a, b in zip(tight, relaxed):
+        assert b.deadline_ms == pytest.approx(a.deadline_ms + 1000 * 2 * delta)
+        assert dataclasses.replace(b, deadline_ms=a.deadline_ms, event=a.event) == a
+        if a.event is not None and a.event.fragment is not None:  # an appended fragment gets the batch wait too
+            frags += 1
+            assert b.event.fragment.deadline_ms == pytest.approx(a.event.fragment.deadline_ms + 1000 * 2 * delta)
+    assert frags > 0
+    # tight is M-3 exactly
+    req = tight[0]
+    assert req.deadline_ms == pytest.approx(
+        1000 * ws.deadline_s(routes.RouteRequest(req.template, req.origin), topo, service, rtt))
