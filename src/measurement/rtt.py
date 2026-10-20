@@ -19,11 +19,13 @@ class RttTable:
         self.k, self.alpha = k, alpha
         self._win: dict[str, deque] = {}
         self._ewma: dict[str, float] = {}
+        self._n: dict[str, int] = {}
 
     def observe(self, peer: str, ms: float) -> None:
         if not ms >= 0:
             raise ValueError(f"RTT must be non-negative, got {ms}")
         self._win.setdefault(peer, deque(maxlen=self.k)).append(ms)
+        self._n[peer] = self._n.get(peer, 0) + 1
         e = self._ewma.get(peer)
         self._ewma[peer] = ms if e is None else self.alpha * ms + (1 - self.alpha) * e
 
@@ -34,6 +36,10 @@ class RttTable:
 
     def ewma(self, peer: str) -> float | None:
         return self._ewma.get(peer)
+
+    def probes(self, peer: str) -> int:
+        """Probes observed for ``peer`` since start (not only the window)."""
+        return self._n.get(peer, 0)
 
     def path_min_ms(self, peers: Iterable[str]) -> float:
         """RTT of a route: sum of min_k over the peers it crosses (none for a same-domain route)."""
@@ -46,3 +52,9 @@ class RttTable:
         """(rtt_min_ms, rtt_ewma_ms) for the Export message and the epoch log."""
         peers = sorted(self._win)
         return {p: self.min_k(p) for p in peers}, {p: self._ewma[p] for p in peers}
+
+    def to_json(self) -> dict:
+        """The ``GET /rtt`` body: per probed peer min_k, EWMA and probe count (C-S5 WAN check)."""
+        return {"k": self.k, "alpha": self.alpha,
+                "peers": {p: {"min_k_ms": self.min_k(p), "ewma_ms": self._ewma[p], "probes": self._n[p]}
+                          for p in sorted(self._win)}}

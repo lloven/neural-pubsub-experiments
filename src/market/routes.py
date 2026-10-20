@@ -165,6 +165,11 @@ def _fragment_route(request, parent: Route) -> Route:
     return Route(request.template, request.origin, parent.edge, "frag", blocks)
 
 
+def violates_cap(request, route: Route) -> bool:
+    """The residency cap: a sovereign request runs only through its origin edge (13:73)."""
+    return bool(request.sovereign) and route.edge != request.origin
+
+
 def admissible_routes(request, topology: Topology, *, gov0: bool = False, fed0: bool = False, fragment: Route | None = None) -> list[Route]:
     """Route menu of one request, in edge order.
 
