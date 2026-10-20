@@ -218,3 +218,42 @@ def test_cloud_refusal_returns_task_to_consensus():
     assert by["b"].route_id is None and by["b"].reject_reason == "capacity"
     assert hosts["E2"].budget[("E2", "cb")] == 1  # the edge hold was aborted
     assert not any(h._holds for h in hosts.values())
+
+
+# ------------------------------------------------------------ distributed rounds (V4b: POST /cbba/round)
+
+
+def test_distributed_consensus_equals_central():
+    """One thread per agent, only its own bundle phase local, (y, z, bundle) exchanged all-to-all per round."""
+    import threading
+
+    rng = random.Random(5)
+    agents, tasks = ["E1", "E2", "E3"], [f"t{i}" for i in range(9)]
+    base = {(a, t): rng.uniform(1, 10) for a in agents for t in tasks}
+
+    def score(a, bundle, t):  # diminishing marginal gains
+        return base[(a, t)] / (1 + len(bundle)) if len(bundle) < 4 else None
+
+    central = cb.cbba(agents, tasks, score)
+    box, barrier, got = {}, threading.Barrier(len(agents)), {}
+
+    def exchange_for(a):
+        def exchange(r, msg):
+            box[(r, a)] = msg
+            barrier.wait()
+            out = {b: box[(r, b)] for b in agents}
+            barrier.wait()
+            return out
+        return exchange
+
+    threads = [threading.Thread(target=lambda a=a: got.__setitem__(
+        a, cb.cbba(agents, tasks, score, me=a, exchange=exchange_for(a)))) for a in agents]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert central.rounds > 1  # the instance needs consensus, not one bundle phase
+    for a in agents:
+        r = got[a]
+        assert (r.winners, r.bundles, r.rounds, r.converged) == (central.winners, central.bundles, central.rounds,
+                                                                  central.converged), a

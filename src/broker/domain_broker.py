@@ -1,26 +1,1072 @@
-"""The v2 domain broker (07b V4). So far it serves only its measured RTT table.
+"""The v2 domain broker service (07b V4, V4b; 15 section 1).
 
-``GET /rtt`` (read-only) gives min_k, EWMA and probe count per peer for stream B's
-run-time WAN check (C-S5). Registry, epoch loop and Export push land here later.
+One ``DomainBroker`` per domain of ``deploy/topology.yaml``: edge sites E1, E2
+(own ingress) and cloud domain C (the clearer, root of the nested tree). It
+hosts the in-process market components behind HTTP:
+
+- v1 worker wire protocol, reused: ``POST /register`` (a worker's ``domain_id``
+  label "dN" is VM vmN's, mapped to its topology domain; 12-PLAN V1p ruling 1),
+  ``POST /result``, ``GET /health``; stages go to workers by ``POST /execute``
+  with ``result_url`` = this broker.
+- ``GET /config``: the resolved configuration and ablation flags (C-S7).
+- ``GET /rtt``: the measured RTT table (C-S5), fed by ``probe_rtt``.
+- ``POST /v2/export``: peer Exports in. Each tick k the broker computes its export
+  and block prices (``DomainHost.tick``) and pushes one Export per peer (the
+  clearer is a peer), tagged with k.
+- ``POST /v2/submit``: the generators' ingress, a request (template, origin,
+  value, deadline, sovereign tag) or a W5 event (revoke or append) on an
+  admitted request. Posted arms (DEP, MKT0 and the switches) decide at arrival;
+  EXA and CBBA hold epoch-k arrivals and decide at tick k + 1 under tag k + 1.
+- Broker-to-broker: ``/v2/reserve``, ``/v2/alive``, ``/v2/commit``, ``/v2/abort``
+  (the atomic two-phase route reservation, coordinated by the origin edge),
+  ``/v2/segment`` (a route segment hand-off), ``/v2/complete``,
+  ``/v2/release``, ``/v2/revoke``, ``/v2/fragment`` (an append's recipe for
+  the leaf host's next tick), ``/v2/bids`` (EXA ingress to clearer) and
+  ``/cbba/round`` (CBBA consensus messages).
+
+Concurrency. The market code (``admission``, ``exact``, ``cbba``) is
+synchronous and CPU-bound (counts, LPs); it runs in worker threads so the event
+loop keeps serving ``/result`` and peers. A peer domain appears to it as a
+``PeerHost``: tick state from the peer's latest Export, Reserve/Commit/Abort as
+blocking HTTP calls scheduled on the loop. The local ``DomainHost`` is only ever
+touched through a lock, and never from the loop thread.
+
+Pipelines. The origin edge runs the DU segment on its device executor (sleep
+demand x ``device_s_per_demand``, no exported capacity), then hands the
+remaining segments to the first market host; each host dispatches its stages
+to its own workers (model stages to the VM their commit assigned), releases its
+slot when its segment ends and hands the rest to the next host, the last one
+reporting to the origin (``/v2/complete``). A failed stage is re-placed once
+inside its host domain, the re-placement logged.
+
+Inter-broker calls go through the injected ``httpx.AsyncClient``, so tests run
+three brokers and their workers in one process over an ASGI router.
 """
 
 from __future__ import annotations
 
-from fastapi import FastAPI
+import asyncio
+import contextlib
+import dataclasses
+import itertools
+import logging
+import threading
+import time
+from collections import defaultdict
+from dataclasses import dataclass, field
+from types import SimpleNamespace
+from typing import Callable, Mapping, Optional
 
+import httpx
+from fastapi import FastAPI, HTTPException
+
+from src.broker import admission as adm
+from src.broker.models import RegisterRequest, RegisterResponse, StageResultRequest
+from src.broker.route_dispatch import segments
+from src.market.ablation import Flags
+from src.market.allocators import DEFAULT_LIGHT_S_PER_DEMAND, EpochView
+from src.market.cbba import DEFAULT_MAX_ROUNDS
+from src.market.export import ServiceTable, block_recipes
+from src.market.pricing import DEFAULT_MAX_FACTOR
+from src.market.routes import TEMPLATES, Route, Topology
+from src.measurement.epoch_clock import EpochClock
+from src.measurement.epoch_log import EpochLog, EpochRecord, block_id, export_message, parse_block
 from src.measurement.rtt import RttTable
+from src.pipeline.dag import Stage
+from src.workload.schedules import DynamicEvent, OfferedRequest
+
+log = logging.getLogger(__name__)
+
+BATCHED = ("exact", "cbba")  # arms that hold epoch-k arrivals to tick k + 1
+
+
+# ------------------------------------------------------------------ topology
+
+
+def vm_of_label(label: str) -> str:
+    """A worker's domain label: "d4" is vm4's (the vmN env files' BROKER_DOMAIN); a VM name passes through."""
+    return f"vm{label[1:]}" if label[:1] == "d" and label[1:].isdigit() else label
+
+
+def domain_of_vm(topology: Topology, vm: str) -> Optional[str]:
+    for e, site in topology.edges.items():
+        if site.vm == vm:
+            return e
+    return next((c for c, cloud in topology.clouds.items() if vm in cloud.vms), None)
+
+
+def blocks_of(domain: str, topology: Topology) -> list:
+    return [(domain, "cb"), (domain, "eo")] if domain in topology.edges else [(domain, "all")]
+
+
+def route_of(route_id: str, topology: Topology) -> Route:
+    """A cloud-bound or edge-only route from its id "template/origin/edge/kind"."""
+    template, origin, edge, kind = route_id.split("/")
+    if kind == "cb":
+        return Route(template, origin, edge, kind, ((edge, "cb"), (topology.edges[edge].parent, "all")))
+    if kind == "eo":
+        return Route(template, origin, edge, kind, ((edge, "eo"),))
+    raise ValueError(f"route {route_id!r}: a fragment route is not recoverable from its id")
+
+
+# ------------------------------------------------------------------ wire codecs
+
+
+def enc_route(r: Route) -> dict:
+    return {"template": r.template, "origin": r.origin, "edge": r.edge, "kind": r.kind,
+            "blocks": [block_id(b) for b in r.blocks]}
+
+
+def dec_route(d: Mapping) -> Route:
+    return Route(d["template"], d["origin"], d["edge"], d["kind"], tuple(parse_block(b) for b in d["blocks"]))
+
+
+def enc_request(r: OfferedRequest) -> dict:
+    """A request on the wire; its W5 event travels separately (``/v2/submit`` event)."""
+    return dataclasses.asdict(dataclasses.replace(r, event=None))
+
+
+def dec_request(d: Mapping) -> OfferedRequest:
+    return OfferedRequest(**{**d, "event": None})
+
+
+def dec_stage(d: Mapping) -> Stage:
+    return Stage(**d)
+
+
+def dec_event(d: Mapping) -> DynamicEvent:
+    return DynamicEvent(d["kind"], d.get("delay_frac", 0.0), d.get("stage_id"),
+                        tuple(dec_stage(s) for s in d.get("stages") or ()), tuple(d.get("after") or ()),
+                        dec_request(d["fragment"]) if d.get("fragment") else None)
+
+
+def enc_item(item) -> dict:
+    """A request or an append's ``Fragment`` (EXA bids, CBBA tasks)."""
+    if isinstance(item, adm.Fragment):
+        return {"fragment": {"request": enc_request(item.request), "parent_route": enc_route(item.parent_route),
+                             "route": enc_route(item.route), "stages": [dataclasses.asdict(s) for s in item.stages],
+                             "epoch": item.epoch}}
+    return {"request": enc_request(item)}
+
+
+def dec_item(d: Mapping):
+    if "fragment" in d:
+        f = d["fragment"]
+        return adm.Fragment(dec_request(f["request"]), dec_route(f["parent_route"]), dec_route(f["route"]),
+                            tuple(dec_stage(s) for s in f["stages"]), f["epoch"])
+    return dec_request(d["request"])
+
+
+def _req(item):
+    return item.request if isinstance(item, adm.Fragment) else item
+
+
+# ------------------------------------------------------------------ config
+
+
+@dataclass(frozen=True)
+class DomainConfig:
+    domain: str
+    topology: Topology
+    capacity_s: Mapping[str, float]  # C_v = P*_v x Delta per VM (any superset of this domain's VMs)
+    table: ServiceTable  # s-hat per VM and stage key, every VM of the topology (menus span domains)
+    tokens_per_demand: float
+    peers: Mapping[str, str] = field(default_factory=dict)  # every other broker: domain -> base URL
+    self_url: str = ""
+    clock: EpochClock = EpochClock(0.0)
+    flags: Flags = Flags()
+    run_dir: Optional[str] = None
+    run_id: str = ""
+    rtt_k: int = 5
+    rtt_probes: int = 3  # probes per peer per epoch
+    onset: float = 0.0
+    max_factor: float = DEFAULT_MAX_FACTOR
+    ttl_s: float = adm.DEFAULT_TTL_S
+    count_budget_s: Optional[float] = adm.CLOUD_COUNT_BUDGET_S
+    device_s_per_demand: float = DEFAULT_LIGHT_S_PER_DEMAND
+    light_s_per_demand: float = DEFAULT_LIGHT_S_PER_DEMAND
+    cbba_max_rounds: int = DEFAULT_MAX_ROUNDS
+    cbba_parallelism: float = 1.0
+    http_timeout_s: float = 10.0
+    dispatch_timeout_s: float = 120.0
+
+    def __post_init__(self) -> None:
+        if self.domain not in self.topology.edges and self.domain not in self.topology.clouds:
+            raise ValueError(f"domain {self.domain!r} is not in the topology")
+        if self.flags.allocator == "hormone":
+            raise ValueError("ALLOCATOR=hormone is not built")
+
+    @property
+    def role(self) -> str:
+        return "edge" if self.domain in self.topology.edges else "cloud"
+
+    @property
+    def clearer(self) -> str:
+        """C's broker clears EXA: the parent cloud of an edge, a cloud itself."""
+        return self.topology.edges[self.domain].parent if self.role == "edge" else self.domain
+
+    @property
+    def vms(self) -> tuple[str, ...]:
+        t = self.topology
+        return (t.edges[self.domain].vm,) if self.role == "edge" else tuple(t.clouds[self.domain].vms)
+
+    def resolved(self) -> dict:
+        return {"domain": self.domain, "role": self.role, "clearer": self.clearer, "vms": list(self.vms),
+                "self_url": self.self_url, "peers": dict(self.peers), "epoch_t0": self.clock.t0,
+                "epoch_s": self.clock.delta_s, "tokens_per_demand": self.tokens_per_demand,
+                "capacity_s": {v: self.capacity_s[v] for v in self.vms}, "flags": self.flags.record(),
+                "run_id": self.run_id, "run_dir": None if self.run_dir is None else str(self.run_dir),
+                "rtt_k": self.rtt_k, "rtt_probes": self.rtt_probes, "onset": self.onset,
+                "max_factor": self.max_factor, "ttl_s": self.ttl_s, "count_budget_s": self.count_budget_s,
+                "device_s_per_demand": self.device_s_per_demand, "light_s_per_demand": self.light_s_per_demand,
+                "cbba_max_rounds": self.cbba_max_rounds, "cbba_parallelism": self.cbba_parallelism}
+
+
+# ------------------------------------------------------------------ hosts as the market code sees them
+
+
+class LockedHost:
+    """The local ``DomainHost`` with every method call under one lock (threads and HTTP handlers share it)."""
+
+    def __init__(self, host: adm.DomainHost) -> None:
+        self.raw = host
+        self._lock = threading.RLock()
+
+    def __getattr__(self, name):
+        v = getattr(self.raw, name)
+        if not callable(v):
+            return v
+
+        def locked(*a, **kw):
+            with self._lock:
+                return v(*a, **kw)
+
+        return locked
+
+
+class PeerHost:
+    """A peer domain's host: tick state from its latest Export; two-phase calls over HTTP (blocking, thread side)."""
+
+    def __init__(self, domain: str, url: str, topology: Topology, flags: Flags, call: Callable[[str, str, dict], dict]):
+        self.domain, self.url, self.flags, self._call = domain, url, flags, call
+        self.blocks = blocks_of(domain, topology)
+        self.epoch: Optional[int] = None
+        self.t_tick: Optional[float] = None
+        self.counts: dict = {}
+        self.full: dict = {}
+        self.prices: dict = {}
+        self.reserve_prices: dict = {}
+        self.rtt_min_ms: dict[str, float] = {}
+
+    def update(self, msg: Mapping) -> None:
+        if self.epoch is not None and msg["epoch"] < self.epoch:
+            return  # a reordered, older Export
+        blocks = {parse_block(b): v for b, v in msg["blocks"].items()}
+        self.epoch, self.t_tick = msg["epoch"], msg["t_sent"]
+        self.counts = {b: v["count"] for b, v in blocks.items()}
+        self.full = {b: v["full"] for b, v in blocks.items()}
+        self.prices = {b: v["price"] for b, v in blocks.items()}
+        self.reserve_prices = {b: v.get("reserve") for b, v in blocks.items()}
+        self.rtt_min_ms = dict(msg.get("rtt_min_ms") or {})
+
+    def call(self, path: str, body: dict) -> dict:
+        return self._call(self.url, path, body)
+
+    def reserve(self, block, req_id: str, tag: int, *, request=None, route: Route | None = None):
+        body = {"block": block_id(block), "req_id": req_id, "tag": tag,
+                "request": None if request is None else {"sovereign": bool(request.sovereign), "origin": request.origin},
+                "route": None if route is None else enc_route(route)}
+        try:
+            r = self.call("/v2/reserve", body)
+        except httpx.HTTPError as exc:
+            log.warning("Reserve %s at %s failed: %s", req_id, self.domain, exc)
+            return None, "capacity"
+        return r["hold"], r["reason"]
+
+    def alive(self, hid: str) -> bool:
+        try:
+            return self.call("/v2/alive", {"hold": hid})["alive"]
+        except httpx.HTTPError:
+            return False
+
+    def abort(self, hid: str) -> None:
+        try:
+            self.call("/v2/abort", {"hold": hid})
+        except httpx.HTTPError as exc:  # the hold lapses at its ttl
+            log.warning("Abort %s at %s failed: %s", hid, self.domain, exc)
+
+    def commit(self, hid: str, stages) -> dict[str, str] | None:
+        return self.call("/v2/commit", {"hold": hid, "stages": [dataclasses.asdict(s) for s in stages]})["stage_vms"]
+
+
+# ------------------------------------------------------------------ run state
+
+
+@dataclass
+class WorkerRef:
+    node_id: str
+    vm: str
+    url: str
+
+
+@dataclass
+class Pipeline:
+    """An admitted request at its origin edge."""
+
+    item: object  # OfferedRequest or adm.Fragment
+    route: Route
+    segments: list  # [(domain, [Stage])], route order, "local" first if any
+    edges: list  # [(source, target)] intra-pipeline
+    t_admit: float
+
+
+@dataclass
+class SegmentRun:
+    """One route segment at its host."""
+
+    req_id: str
+    origin: str
+    stages: dict  # stage id -> Stage, this segment
+    preds: dict  # stage id -> predecessor ids
+    stage_vms: dict
+    rest: list  # the remaining segments, wire form
+    edges: list
+    t_start: float
+    started: set = field(default_factory=set)
+    finished: set = field(default_factory=set)
+    skipped: set = field(default_factory=set)
+    attempts: dict = field(default_factory=lambda: defaultdict(int))
+    rows: dict = field(default_factory=dict)
+    failed: bool = False
+    over: bool = False
+
+
+# ------------------------------------------------------------------ the broker
 
 
 class DomainBroker:
-    def __init__(self, domain: str, rtt: RttTable | None = None) -> None:
-        self.domain = domain
-        self.rtt = rtt or RttTable()
+    def __init__(self, config: DomainConfig, *, client: httpx.AsyncClient | None = None,
+                 now: Callable[[], float] = time.time, rtt: RttTable | None = None) -> None:
+        self.config = c = config
+        self.domain, self.topology, self.flags = c.domain, c.topology, c.flags
+        self.now = now
+        self.rtt = rtt or RttTable(k=c.rtt_k)
+        self.client = client
+        recipes = block_recipes(c.topology, TEMPLATES, c.tokens_per_demand)
+        self.domain_host = adm.DomainHost(
+            c.domain, c.topology, c.capacity_s, c.table, recipes, tokens_per_demand=c.tokens_per_demand,
+            onset=c.onset, max_factor=c.max_factor, count_budget_s=c.count_budget_s if c.role == "cloud" else None,
+            ttl_s=c.ttl_s, now=now, run_id=c.run_id, epoch_s=c.clock.delta_s, flags=c.flags)
+        self.host = LockedHost(self.domain_host)
+        self.peers = {d: PeerHost(d, u, c.topology, c.flags, self._call_sync) for d, u in c.peers.items()}
+        self.workers: dict[str, WorkerRef] = {}
+        self._rr = itertools.count()
+        self._log = EpochLog(c.run_dir, c.domain) if c.run_dir is not None else None
+        self._exa_log = EpochLog(c.run_dir, "exa") if c.run_dir is not None and c.role == "cloud" else None
+        self._rec: Optional[EpochRecord] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._tasks: set = set()
+        # origin edge
+        self.pipelines: dict[str, Pipeline] = {}
+        self.completed: dict[str, dict] = {}
+        self._due: list[adm.Fragment] = []  # appends waiting for their bid epoch
+        self.ingress = adm.ExactIngress(c.clock.index)
+        # every host
+        self.segs: dict[str, SegmentRun] = {}
+        self._skip: dict[str, set] = defaultdict(set)  # revocations that arrived before their segment
+        self._fragments: list[tuple[int, Route, tuple]] = []  # (tick, leaf route, stages) for this host's recipes
+        # clearer
+        self._bids: dict[int, dict[str, list]] = defaultdict(dict)
+        self._clearing: dict[int, asyncio.Future] = {}
+        # CBBA
+        self._cbba_in: dict[tuple, dict] = {}
+        self._cbba_cv = threading.Condition()
+        self._stopped = False
+
+    # -------------------------------------------------------------- plumbing
+
+    def _spawn(self, coro) -> None:
+        t = asyncio.get_running_loop().create_task(coro)
+        self._tasks.add(t)
+        t.add_done_callback(self._tasks.discard)
+
+    async def _post(self, url: str, path: str, body: dict, timeout: float | None = None) -> dict:
+        r = await self.client.post(f"{url.rstrip('/')}{path}", json=body,
+                                   timeout=timeout or self.config.http_timeout_s)
+        r.raise_for_status()
+        return r.json()
+
+    def _call_sync(self, url: str, path: str, body: dict) -> dict:
+        """Blocking HTTP from a market thread, run on the broker's loop (never call it on the loop thread)."""
+        loop = self._loop
+        if loop is None:
+            raise RuntimeError("broker loop not bound")
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            raise RuntimeError("blocking peer call on the event loop thread")
+        return asyncio.run_coroutine_threadsafe(self._post(url, path, body), loop).result(
+            self.config.http_timeout_s + 1)
+
+    def _bind(self) -> None:
+        self._loop = asyncio.get_running_loop()
+
+    async def _thread(self, fn, *a, **kw):
+        self._bind()
+        return await asyncio.to_thread(fn, *a, **kw)
+
+    def _hosts(self) -> dict:
+        return {self.domain: self.host, **self.peers}
+
+    def url_of(self, domain: str) -> str:
+        return self.config.self_url if domain == self.domain else self.config.peers[domain]
+
+    # -------------------------------------------------------------- epoch
+
+    def close_record(self) -> None:
+        """Write the open epoch's line (at the next tick, or at shutdown)."""
+        if self._rec is not None and self._log is not None:
+            self._log.write(self._rec)
+        self._rec = None
+
+    async def epoch_tick(self, k: int) -> EpochRecord:
+        """Tick k: close epoch k - 1's line, compute export and prices, push one Export per peer, run the arm."""
+        self._bind()
+        self.close_record()
+        due = [SimpleNamespace(route=r, stages=s) for t, r, s in self._fragments if t == k]
+        self._fragments = [x for x in self._fragments if x[0] > k]
+        rec = await self._thread(self.host.tick, k, (1.0, 1.0), due)
+        rtt_min, rtt_ewma = self.rtt.snapshot()
+        self._rec = rec = dataclasses.replace(rec, rtt_min_ms=rtt_min, rtt_ewma_ms=rtt_ewma)
+        msg = export_message(self.domain, k, rec.t_tick, rec.export, rec.full, rec.prices, rtt_min, rtt_ewma,
+                             rec.reserve_prices)
+        await asyncio.gather(*(self._push_export(u, msg) for u in self.config.peers.values()))
+        if self.config.role == "edge":
+            await self._run_arm(k)
+        return rec
+
+    async def _push_export(self, url: str, msg: dict) -> None:
+        try:
+            await self._post(url, "/v2/export", msg)
+        except httpx.HTTPError as exc:
+            log.warning("%s: Export push to %s failed: %s", self.domain, url, exc)
+
+    async def await_exports(self, k: int, wait_s: float, poll_s: float = 0.002) -> set:
+        """Peers whose tick-k Export arrived within ``wait_s`` (the clearer's wait cap)."""
+        loop = asyncio.get_running_loop()
+        end = loop.time() + wait_s
+        while True:
+            ready = {d for d, p in self.peers.items() if p.epoch == k}
+            if len(ready) == len(self.peers) or loop.time() >= end:
+                return ready
+            await asyncio.sleep(poll_s)
+
+    async def _run_arm(self, k: int) -> None:
+        await self.await_exports(k, adm.exa_wait_s(self.config.clock.delta_s))
+        due = [f for f in self._due if f.epoch == k]
+        self._due = [f for f in self._due if f.epoch != k]
+        if self.flags.allocator == "exact":
+            self.ingress._held += [adm.HeldArrival(f, self.now(), k) for f in due]
+            await self._exa_ingress(k - 1)
+        elif self.flags.allocator == "cbba":
+            self.ingress._held += [adm.HeldArrival(f, self.now(), k) for f in due]
+            await self._cbba_epoch(k - 1)
+        else:
+            for f in due:
+                await self._decide(f)
+
+    async def run(self) -> None:
+        """Production loop: tick at every epoch start of the shared clock, probe RTTs once per epoch."""
+        self._bind()
+        clock = self.config.clock
+        k = clock.index(self.now())
+        while not self._stopped:
+            await asyncio.sleep(max(0.0, clock.start(k + 1) - self.now()))
+            k += 1
+            await asyncio.gather(self.epoch_tick(k), self.probe_rtt())
+
+    async def probe_rtt(self) -> None:
+        """k probes of each peer's ``/health``; the table keeps min_k (what admission reads) and the EWMA."""
+        for _ in range(self.config.rtt_probes):
+            for d, url in self.config.peers.items():
+                t = time.perf_counter()
+                try:
+                    r = await self.client.get(f"{url}/health", timeout=self.config.http_timeout_s)
+                    r.raise_for_status()
+                except httpx.HTTPError:
+                    continue
+                self.rtt.observe(d, 1000 * (time.perf_counter() - t))
+
+    def rtt_pairs_s(self) -> dict[frozenset, float]:
+        """RTT minima per hop in seconds at the tick snapshot (15 section 1: menus use the tick-k minima):
+        this broker's own minima for its hops, each peer's exported minima for the peer's."""
+        out = {}
+        for d, p in self.peers.items():
+            for x, ms in p.rtt_min_ms.items():
+                out[frozenset({d, x})] = ms / 1000
+        own = self._rec.rtt_min_ms if self._rec is not None else self.rtt.snapshot()[0]
+        for d, ms in own.items():
+            out[frozenset({self.domain, d})] = ms / 1000
+        return out
+
+    # -------------------------------------------------------------- posted arms
+
+    def view(self, epoch: int | None = None) -> EpochView:
+        hosts = self._hosts()
+        counts = {b: n for h in hosts.values() for b, n in h.counts.items()}
+        prices = {b: p for h in hosts.values() for b, p in h.prices.items()}
+        if self.flags.fed0:  # the ingress prices C at C's reserve (as admission.epoch_view)
+            for d, h in hosts.items():
+                if d in self.topology.clouds:
+                    prices.update(h.reserve_prices)
+        price_t = {d: h.t_tick for d, h in hosts.items() if h.t_tick is not None}
+        c = self.config
+        return EpochView.snapshot(self.host.epoch if epoch is None else epoch, counts, prices, self.topology, c.table,
+                                  self.rtt_pairs_s(), c.tokens_per_demand, price_t=price_t,
+                                  light_s_per_demand=c.light_s_per_demand, device_s_per_demand=c.device_s_per_demand)
+
+    def peer_ages_ms(self) -> dict[str, float]:
+        t = self.now()
+        return {d: 1000 * (t - p.t_tick) for d, p in self.peers.items() if p.t_tick is not None}
+
+    def _log_decision(self, arrival, decision) -> None:
+        if self._rec is None:
+            return
+        self._rec.arrivals.append(arrival)
+        self._rec.decisions.append(decision)
+        ages = self._rec.peer_export_age_ms
+        for d, a in decision.peer_export_age_ms.items():
+            ages[d] = max(ages.get(d, a), a)
+
+    def _admit_sync(self, item):
+        arrival, d = adm.DomainHost.admit(self.host, item, self.view(), self._hosts())
+        return arrival, dataclasses.replace(d, peer_export_age_ms=self.peer_ages_ms())
+
+    async def _decide(self, item):
+        arrival, d = await self._thread(self._admit_sync, item)
+        self._log_decision(arrival, d)
+        if d.route_id is not None:
+            route = item.route if isinstance(item, adm.Fragment) else route_of(d.route_id, self.topology)
+            self._launch(item, route, d.stage_vms)
+        return d
+
+    async def submit(self, body: Mapping) -> dict:
+        if self.config.role != "edge":
+            raise HTTPException(409, f"{self.domain} is not an ingress")
+        if "event" in body:
+            return await self.apply_event(body["req_id"], dec_event(body["event"]))
+        req = dec_request(body["request"])
+        if req.origin != self.domain:
+            raise HTTPException(422, f"{req.req_id} originates at {req.origin}, not {self.domain}")
+        if self.flags.allocator in BATCHED:
+            self.ingress.hold(req, self.now())
+            return {"status": "held", "epoch": self.config.clock.index(self.now())}
+        d = await self._decide(req)
+        return {"status": "decided", "decision": dataclasses.asdict(d)}
+
+    # -------------------------------------------------------------- W5 events (origin)
+
+    async def apply_event(self, req_id: str, ev: DynamicEvent) -> dict:
+        p = self.pipelines.get(req_id)
+        if p is None or req_id in self.completed:
+            return {"status": "not_running", "req_id": req_id}
+        if ev.kind == "revoke":
+            dom = next((d for d, st in p.segments if any(s.id == ev.stage_id for s in st)), None)
+            if dom in (None, "local"):
+                return {"status": "refused", "revoked": False}
+            r = await self._revoke_at(dom, req_id, ev.stage_id)
+            return {"status": "applied", "revoked": r}
+        if self.flags.allocator == "cbba":
+            return {"status": "refused", "reason": "CBBA appends are not wired"}
+        frag = adm.append_fragment(ev, p.route, self.host.epoch, self.topology)
+        tick = frag.epoch + (1 if self.flags.allocator in BATCHED else 0)  # the tag its Reserve will carry
+        leaf = frag.route.domains[0]
+        body = {"route": enc_route(frag.route), "stages": [dataclasses.asdict(s) for s in frag.stages], "tick": tick}
+        if leaf == self.domain:
+            self._fragment_in(body)
+        else:
+            await self._post(self.url_of(leaf), "/v2/fragment", body)
+        self._due.append(frag)
+        return {"status": "applied", "fragment": frag.request.req_id, "epoch": frag.epoch}
+
+    def _fragment_in(self, body: Mapping) -> None:
+        self._fragments.append((body["tick"], dec_route(body["route"]), tuple(dec_stage(s) for s in body["stages"])))
+
+    async def _revoke_at(self, domain: str, req_id: str, stage_id: str) -> bool:
+        if domain == self.domain:
+            return await self.revoke(req_id, stage_id)
+        return (await self._post(self.url_of(domain), "/v2/revoke", {"req_id": req_id, "stage_id": stage_id}))["revoked"]
+
+    async def revoke(self, req_id: str, stage_id: str) -> bool:
+        """Skip a committed stage that has not been dispatched: it leaves O_v now (F-3)."""
+        run = self.segs.get(req_id)
+        if run is not None and (stage_id in run.started or stage_id not in run.stages):
+            return False
+        if not await self._thread(self.host.revoke, req_id, stage_id):
+            return False
+        if run is None:
+            self._skip[req_id].add(stage_id)
+        else:
+            run.skipped.add(stage_id)
+            await self._advance(run)
+        return True
+
+    # -------------------------------------------------------------- pipelines
+
+    def _launch(self, item, route: Route, stage_vms: Mapping[str, str]) -> None:
+        req = _req(item)
+        if isinstance(item, adm.Fragment):
+            segs = [(route.domains[0], list(item.stages))]
+            edges = list(zip([s.id for s in item.stages], [s.id for s in item.stages][1:]))
+        else:
+            dag = TEMPLATES[req.template]()
+            segs = [(d, [dag.get_stage(s) for s in ids]) for d, ids in segments(dag, route)]
+            edges = [(e.source_id, e.target_id) for e in dag.edges]
+        self.pipelines[req.req_id] = Pipeline(item, route, segs, edges, self.now())
+        self._spawn(self._run_origin(req.req_id, dict(stage_vms)))
+
+    async def _run_origin(self, req_id: str, stage_vms: dict) -> None:
+        p = self.pipelines[req_id]
+        segs = list(p.segments)
+        if segs and segs[0][0] == "local":  # DU stages on the origin's device executor, off-market
+            for s in segs.pop(0)[1]:
+                await asyncio.sleep(s.computational_demand * self.config.device_s_per_demand)
+        msg = {"req_id": req_id, "origin": self.domain, "edges": p.edges, "stage_vms": stage_vms,
+               "segments": [[d, [dataclasses.asdict(s) for s in st]] for d, st in segs]}
+        await self._forward(msg)
+
+    async def _forward(self, msg: dict) -> None:
+        """Hand the next segment to its host, or report completion to the origin."""
+        try:
+            if not msg["segments"]:
+                body = {"req_id": msg["req_id"], "success": True}
+                if msg["origin"] == self.domain:
+                    await self.complete(body)
+                else:
+                    await self._post(self.url_of(msg["origin"]), "/v2/complete", body)
+                return
+            d = msg["segments"][0][0]
+            if d == self.domain:
+                await self.start_segment(msg)
+            else:
+                await self._post(self.url_of(d), "/v2/segment", msg)
+        except httpx.HTTPError as exc:
+            log.warning("%s: hand-off of %s failed: %s", self.domain, msg["req_id"], exc)
+            body = {"req_id": msg["req_id"], "success": False, "error": f"hand-off failed: {exc}"}
+            if msg["origin"] == self.domain:
+                await self.complete(body)
+            else:
+                with contextlib.suppress(httpx.HTTPError):
+                    await self._post(self.url_of(msg["origin"]), "/v2/complete", body)
+
+    async def start_segment(self, msg: Mapping) -> None:
+        (d, stages), rest = msg["segments"][0], msg["segments"][1:]
+        st = {s["id"]: dec_stage(s) for s in stages}
+        preds = {s: {a for a, b in msg["edges"] if b == s and a in st} for s in st}
+        run = SegmentRun(msg["req_id"], msg["origin"], st, preds, dict(msg["stage_vms"]), rest, msg["edges"],
+                         self.now(), skipped=set(self._skip.pop(msg["req_id"], set())) & set(st))
+        self.segs[run.req_id] = run
+        await self._advance(run)
+
+    async def _advance(self, run: SegmentRun) -> None:
+        if run.over:
+            return
+        changed = True
+        while changed:
+            changed = False
+            for sid, pre in run.preds.items():
+                if sid in run.started or not pre <= run.finished:
+                    continue
+                run.started.add(sid)
+                changed = True
+                if sid in run.skipped:
+                    run.finished.add(sid)
+                else:
+                    self._spawn(self._dispatch(run, sid))
+        if len(run.finished) == len(run.stages):
+            await self._end_segment(run)
+
+    def _pick_worker(self, run: SegmentRun, sid: str, exclude=()) -> Optional[WorkerRef]:
+        vm = run.stage_vms.get(sid)
+        pool = [w for w in self.workers.values() if w.node_id not in exclude]
+        on_vm = [w for w in pool if w.vm == vm] if vm else []
+        pool = on_vm or pool  # light stages: any worker of the domain; a lost VM: re-placed in the domain
+        return pool[next(self._rr) % len(pool)] if pool else None
+
+    async def _dispatch(self, run: SegmentRun, sid: str, exclude=()) -> None:
+        stage = run.stages[sid]
+        tried = set(exclude)
+        while True:
+            w = self._pick_worker(run, sid, tried)
+            if w is None:
+                await self._stage_failed(run, sid, "no worker in the domain")
+                return
+            if tried and self._rec is not None:
+                self._rec.replacements.append({"req_id": run.req_id, "stage_id": sid, "to": w.node_id,
+                                               "excluded": sorted(tried), "t": self.now()})
+            run.attempts[sid] += 1
+            run.rows[sid] = {"node": w.node_id, "vm": w.vm, "t_dispatch": self.now()}
+            payload = {"pipeline_id": run.req_id, "stage_id": sid, "stage_type": stage.stage_type,
+                       "computational_demand": stage.computational_demand, "input_data": "",
+                       "metadata": {"broker_id": self.domain, "pipeline_type": "v2",
+                                    "tier": (stage.metadata or {}).get("domain", "")},
+                       "result_url": self.config.self_url}
+            try:
+                r = await self.client.post(f"{w.url.rstrip('/')}/execute", json=payload,
+                                           timeout=self.config.dispatch_timeout_s)
+                r.raise_for_status()
+                return
+            except httpx.HTTPError as exc:
+                log.warning("%s: dispatch of %s/%s to %s failed: %s", self.domain, run.req_id, sid, w.node_id, exc)
+                tried.add(w.node_id)
+
+    async def stage_result(self, req: StageResultRequest) -> dict:
+        run = self.segs.get(req.pipeline_id)
+        if run is None or req.stage_id not in run.stages or run.over:
+            return {"status": "unknown_pipeline", "pipeline_id": req.pipeline_id}
+        run.rows.setdefault(req.stage_id, {}).update(
+            node=req.node_id, ms=req.processing_time_ms, backend=req.compute_backend, model_sha256=req.model_sha256,
+            success=req.success)
+        if not req.success:
+            if run.attempts[req.stage_id] < 2:  # re-placed once inside the host domain
+                self._spawn(self._dispatch(run, req.stage_id, exclude={req.node_id}))
+            else:
+                await self._stage_failed(run, req.stage_id, req.error or "stage failed")
+            return {"status": "ok"}
+        run.finished.add(req.stage_id)
+        await self._thread(self._complete_stage, run.req_id, req.stage_id)
+        await self._advance(run)
+        return {"status": "ok"}
+
+    def _complete_stage(self, req_id: str, stage_id: str) -> None:
+        with contextlib.suppress(KeyError):  # light stages are not in O_v
+            self.host.complete_stage(req_id, stage_id)
+
+    async def _stage_failed(self, run: SegmentRun, sid: str, error: str) -> None:
+        run.failed = True
+        run.rows.setdefault(sid, {})["error"] = error
+        await self._end_segment(run)
+
+    async def _end_segment(self, run: SegmentRun) -> None:
+        if run.over:
+            return
+        run.over = True
+        self.segs.pop(run.req_id, None)
+        await self._thread(self.host.release, run.req_id)
+        if self._rec is not None:
+            self._rec.segments.append({"req_id": run.req_id, "domain": self.domain, "stages": run.rows,
+                                       "t_start": run.t_start, "t_end": self.now(), "success": not run.failed})
+        msg = {"req_id": run.req_id, "origin": run.origin, "edges": run.edges, "stage_vms": run.stage_vms,
+               "segments": run.rest}
+        if run.failed:
+            body = {"req_id": run.req_id, "success": False, "error": f"segment at {self.domain} failed"}
+            if run.origin == self.domain:
+                await self.complete(body)
+            else:
+                with contextlib.suppress(httpx.HTTPError):
+                    await self._post(self.url_of(run.origin), "/v2/complete", body)
+            return
+        await self._forward(msg)
+
+    async def complete(self, body: Mapping) -> dict:
+        """The origin learns its pipeline ended; on failure every host on the route releases it."""
+        req_id = body["req_id"]
+        p = self.pipelines.get(req_id)
+        if p is None or req_id in self.completed:
+            return {"status": "unknown_pipeline"}
+        self.completed[req_id] = {"success": bool(body["success"]), "t": self.now(), "error": body.get("error")}
+        if not body["success"]:
+            for d in p.route.domains:
+                if d == self.domain:
+                    await self._thread(self.host.release, req_id)
+                else:
+                    with contextlib.suppress(httpx.HTTPError):
+                        await self._post(self.url_of(d), "/v2/release", {"req_id": req_id})
+        if self._rec is not None:
+            self._rec.segments.append({"req_id": req_id, "domain": self.domain, "event": "complete",
+                                       "success": bool(body["success"]), "t": self.now()})
+        return {"status": "ok"}
+
+    async def drain(self, timeout_s: float = 10.0) -> None:
+        """Wait until every pipeline this origin admitted has ended (tests, shutdown)."""
+        loop = asyncio.get_running_loop()
+        end = loop.time() + timeout_s
+        while len(self.completed) < len(self.pipelines) or self.segs:
+            if loop.time() >= end:
+                raise TimeoutError(f"{self.domain}: {len(self.pipelines) - len(self.completed)} pipelines running")
+            await asyncio.sleep(0.002)
+
+    # -------------------------------------------------------------- EXA (15 section 1: C's broker clears)
+
+    async def _exa_ingress(self, k: int) -> None:
+        """Tick k + 1 at an edge: send the held epoch-k arrivals to the clearer, launch the awards."""
+        if k < 0:
+            return
+        held = self.ingress.take(k)
+        items = {_req(h.request).req_id: h.request for h in held}
+        body = {"epoch": k, "domain": self.domain,
+                "held": [{**enc_item(h.request), "t_arrival": h.t_arrival} for h in held]}
+        try:
+            out = await self._post(self.url_of(self.config.clearer), "/v2/bids", body,
+                                   timeout=self.config.http_timeout_s + self.config.clock.delta_s)
+        except httpx.HTTPError as exc:  # the bids are lost: nothing was reserved for them
+            log.warning("%s: bids for epoch %d not cleared: %s", self.domain, k, exc)
+            return
+        for x in out["decisions"]:
+            if x["route_id"] is not None:
+                item = items[x["req_id"]]
+                route = item.route if isinstance(item, adm.Fragment) else route_of(x["route_id"], self.topology)
+                self._launch(item, route, x["stage_vms"])
+
+    async def clear_bids(self, body: Mapping) -> dict:
+        """The clearer: collect every edge's epoch-k bids (wait cap min(Delta / 4, 0.5 s)), clear once, answer each."""
+        if self.config.role != "cloud":
+            raise HTTPException(409, f"{self.domain} is not the clearer")
+        self._bind()
+        k = body["epoch"]
+        held = [adm.HeldArrival(dec_item(x), x["t_arrival"], k) for x in body["held"]]
+        self._bids[k][body["domain"]] = held
+        fut = self._clearing.get(k)
+        if fut is None or fut.done():  # ponytail: bids after the clearing get a clearing of their own
+            fut = self._clearing[k] = asyncio.get_running_loop().create_future()
+            self._spawn(self._clear(k, fut))
+        clr = await fut
+        mine = {_req(h.request).req_id for h in held}
+        return {"decisions": [dataclasses.asdict(d) for d in clr.decisions if d.req_id in mine]}
+
+    async def _clear(self, k: int, fut: asyncio.Future) -> None:
+        loop = asyncio.get_running_loop()
+        end = loop.time() + adm.exa_wait_s(self.config.clock.delta_s)
+        while set(self._bids[k]) < set(self.topology.edges) and loop.time() < end:
+            await asyncio.sleep(0.002)
+        held = sorted((h for hs in self._bids.pop(k).values() for h in hs), key=lambda h: h.t_arrival)
+        try:
+            clr = await self._thread(self._exact_clear_sync, k, held)
+        except Exception as exc:  # noqa: BLE001 (every waiting ingress gets the error)
+            fut.set_exception(exc)
+            return
+        if self._exa_log is not None:
+            self._exa_log.write(clr.record(self.config.run_id, self.domain_host.t_tick, self.config.clock.delta_s))
+        fut.set_result(clr)
+
+    def _exact_clear_sync(self, k: int, held: list) -> adm.ExactClearing:
+        c = self.config
+        return asyncio.run(adm.exact_clear(k, held, self._hosts(), self.topology, c.table, self.rtt_pairs_s(),
+                                           tokens_per_demand=c.tokens_per_demand, delta_s=c.clock.delta_s,
+                                           now=self.now))
+
+    # -------------------------------------------------------------- CBBA (V12 rulings 3-5: consensus over HTTP)
+
+    async def _cbba_epoch(self, k: int) -> None:
+        """Tick k + 1 at an edge agent: share the held epoch-k tasks with the other edges, run CBBA with
+        them over ``POST /cbba/round``, reserve the awards of this ingress's own requests under tag k + 1.
+
+        Deadlines are the remaining ones at the epoch-(k + 1) start, batching wait included (as EXA); the
+        common clearing time keeps every agent's menus identical.
+        """
+        if k < 0:
+            return
+        t_clear = self.config.clock.start(k + 1)
+        held = self.ingress.take(k)
+        frags = [h for h in held if isinstance(h.request, adm.Fragment)]
+        held = [h for h in held if not isinstance(h.request, adm.Fragment)]
+        if frags:  # ponytail: CBBA appends (one-route menu) are not wired; refused at /v2/submit, so none here
+            log.warning("%s: %d fragments under CBBA dropped", self.domain, len(frags))
+        own = [dataclasses.replace(h.request, deadline_ms=h.request.deadline_ms - 1000 * (t_clear - h.t_arrival))
+               for h in held]
+        try:
+            clr, view, alloc = await self._thread(self._cbba_sync, k, own)
+            decided = {d.req_id: d for d in clr.decisions}
+        except (TimeoutError, httpx.HTTPError) as exc:
+            log.warning("%s: CBBA for epoch %d failed: %s", self.domain, k, exc)
+            view, alloc, decided = self.view(epoch=k + 1), self._cbba_allocator(), {}
+        for h, req in zip(held, own):
+            probe = adm._probe(req, None, h.t_arrival, h.request.deadline_ms)
+            menu = alloc.menu(view, req)
+            arrival = dataclasses.replace(probe, menu=[adm.MenuEntry(adm.route_id(r), r.blocks) for r in menu])
+            d = decided.get(req.req_id) or adm.Decision(req.req_id, None, None, None, "capacity")
+            d = dataclasses.replace(d, peer_export_age_ms=self.peer_ages_ms())
+            self._log_decision(arrival, d)
+            if d.route_id is not None:
+                self._launch(req, route_of(d.route_id, self.topology), d.stage_vms)
+
+    def _cbba_allocator(self):
+        from src.market.cbba import CbbaAllocator
+
+        c = self.config
+        return CbbaAllocator(self.topology, max_rounds=c.cbba_max_rounds, parallelism=c.cbba_parallelism,
+                             gov0=self.flags.gov0, fed0=self.flags.fed0)
+
+    def _cbba_sync(self, k: int, own: list):
+        tasks = self._cbba_exchange(k, "tasks", [enc_request(r) for r in own])
+        reqs = sorted((dec_request(x) for xs in tasks.values() for x in xs), key=lambda r: r.req_id)
+        view = dataclasses.replace(self.view(epoch=k + 1), bids=tuple(reqs))
+        alloc = self._cbba_allocator()
+
+        def share(p, outcome):
+            got = self._cbba_exchange(k, f"p{p}/outcome", {q: list(v) for q, v in outcome.items()})
+            return {q: tuple(v) for xs in got.values() for q, v in xs.items()}
+
+        clr = alloc.clear(view, self._hosts(), me=self.domain, share=share,
+                          exchange=lambda p, r, m: self._cbba_exchange(k, f"p{p}/r{r}", list(m)))
+        return dataclasses.replace(clr, decisions=[d for d, q in zip(clr.decisions, reqs) if q.origin == self.domain]), \
+            view, alloc
+
+    def _cbba_exchange(self, k: int, key: str, msg):
+        """Send ``msg`` to every other edge agent and wait for theirs (all-to-all, one message per agent per key)."""
+        others = [d for d in self.peers if d in self.topology.edges]
+        body = {"epoch": k, "key": key, "agent": self.domain, "msg": msg}
+        for d in others:
+            self._call_sync(self.url_of(d), "/cbba/round", body)
+        end = time.monotonic() + self.config.http_timeout_s
+        with self._cbba_cv:
+            while not all((k, key, d) in self._cbba_in for d in others):
+                left = end - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError(f"CBBA {k}/{key}: no message from {[d for d in others if (k, key, d) not in self._cbba_in]}")
+                self._cbba_cv.wait(left)
+            out = {d: self._cbba_in.pop((k, key, d)) for d in others}
+        out[self.domain] = msg
+        return out
+
+    def cbba_message(self, body: Mapping) -> None:
+        if self.config.role != "edge":
+            raise HTTPException(409, f"{self.domain} is not a CBBA agent")
+        with self._cbba_cv:
+            self._cbba_in[(body["epoch"], body["key"], body["agent"])] = body["msg"]
+            self._cbba_cv.notify_all()
+
+    # -------------------------------------------------------------- app
 
     def build_app(self) -> FastAPI:
-        app = FastAPI(title=f"DomainBroker [{self.domain}]")
+        broker = self
+
+        @contextlib.asynccontextmanager
+        async def lifespan(app):  # only a served broker runs its loops; in-process tests drive ticks
+            broker._bind()
+            if broker.client is None:
+                broker.client = httpx.AsyncClient(timeout=broker.config.http_timeout_s)
+            task = asyncio.get_running_loop().create_task(broker.run())
+            yield
+            broker._stopped = True
+            task.cancel()
+            broker.close_record()
+
+        app = FastAPI(title=f"DomainBroker [{self.domain}]", lifespan=lifespan)
 
         @app.get("/rtt")
         def rtt() -> dict:
-            return {"domain": self.domain, **self.rtt.to_json()}
+            return {"domain": broker.domain, **broker.rtt.to_json()}
+
+        @app.get("/config")
+        def config() -> dict:
+            return broker.config.resolved()
+
+        @app.get("/health")
+        def health() -> dict:
+            return {"broker_id": broker.domain, "domain_id": broker.domain, "role": broker.config.role,
+                    "workers": len(broker.workers), "active_pipelines": len(broker.segs),
+                    "epoch": broker.domain_host.epoch, "status": "ok"}
+
+        @app.post("/register", response_model=RegisterResponse)
+        def register(req: RegisterRequest) -> RegisterResponse:
+            vm = vm_of_label(req.domain_id)
+            if vm not in broker.config.vms:
+                raise HTTPException(409, f"worker {req.node_id}: label {req.domain_id!r} ({vm}) is in "
+                                         f"{domain_of_vm(broker.topology, vm)}, not {broker.domain}")
+            if not req.url:
+                raise HTTPException(422, "v2 workers register with an explicit url")
+            broker.workers[req.node_id] = WorkerRef(req.node_id, vm, req.url)
+            return RegisterResponse(status="registered", node_id=req.node_id)
+
+        @app.delete("/register/{node_id}")
+        def deregister(node_id: str) -> dict:
+            if broker.workers.pop(node_id, None) is None:
+                raise HTTPException(404, f"Worker '{node_id}' not registered.")
+            log.warning("%s: worker %s deregistered; fleet is now %d", broker.domain, node_id, len(broker.workers))
+            return {"status": "deregistered", "node_id": node_id}
+
+        @app.post("/result")
+        async def result(req: StageResultRequest) -> dict:
+            return await broker.stage_result(req)
+
+        @app.post("/v2/export")
+        def export_in(msg: dict) -> dict:
+            p = broker.peers.get(msg.get("domain_id"))
+            if p is None:
+                raise HTTPException(404, f"unknown peer {msg.get('domain_id')!r}")
+            p.update(msg)
+            return {"status": "ok"}
+
+        @app.post("/v2/submit")
+        async def submit(body: dict) -> dict:
+            broker._bind()
+            return await broker.submit(body)
+
+        # -- two-phase reservation (this domain is a host on the route)
+
+        @app.post("/v2/reserve")
+        async def reserve(body: dict) -> dict:
+            req = SimpleNamespace(**body["request"]) if body.get("request") else None
+            route = dec_route(body["route"]) if body.get("route") else None
+            hid, why = await broker._thread(broker.host.reserve, parse_block(body["block"]), body["req_id"],
+                                            body["tag"], request=req, route=route)
+            return {"hold": hid, "reason": why}
+
+        @app.post("/v2/alive")
+        async def alive(body: dict) -> dict:
+            return {"alive": await broker._thread(broker.host.alive, body["hold"])}
+
+        @app.post("/v2/abort")
+        async def abort(body: dict) -> dict:
+            await broker._thread(broker.host.abort, body["hold"])
+            return {"status": "ok"}
+
+        @app.post("/v2/commit")
+        async def commit(body: dict) -> dict:
+            vms = await broker._thread(broker.host.commit, body["hold"], [dec_stage(s) for s in body["stages"]])
+            return {"stage_vms": vms}
+
+        @app.post("/v2/release")
+        async def release(body: dict) -> dict:
+            await broker._thread(broker.host.release, body["req_id"])
+            return {"status": "ok"}
+
+        @app.post("/v2/revoke")
+        async def revoke(body: dict) -> dict:
+            return {"revoked": await broker.revoke(body["req_id"], body["stage_id"])}
+
+        @app.post("/v2/fragment")
+        def fragment(body: dict) -> dict:
+            broker._fragment_in(body)
+            return {"status": "ok"}
+
+        # -- pipelines
+
+        @app.post("/v2/segment")
+        async def segment(msg: dict) -> dict:
+            broker._spawn(broker.start_segment(msg))
+            return {"status": "accepted"}
+
+        @app.post("/v2/complete")
+        async def complete(body: dict) -> dict:
+            return await broker.complete(body)
+
+        # -- batched arms
+
+        @app.post("/v2/bids")
+        async def bids(body: dict) -> dict:
+            return await broker.clear_bids(body)
+
+        @app.post("/cbba/round")
+        def cbba_round(body: dict) -> dict:
+            broker.cbba_message(body)
+            return {"status": "ok"}
 
         return app
+
+
+__all__ = ["DomainBroker", "DomainConfig", "PeerHost", "LockedHost", "vm_of_label", "domain_of_vm", "route_of",
+           "enc_request", "dec_request", "enc_item", "dec_item", "enc_route", "dec_route", "dec_event"]

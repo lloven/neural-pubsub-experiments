@@ -58,9 +58,18 @@ class CbbaResult:
 
 
 def cbba(agents: Sequence[Hashable], tasks: Sequence[Hashable],
-         score: Callable[[Hashable, tuple, Hashable], float | None], max_rounds: int = DEFAULT_MAX_ROUNDS) -> CbbaResult:
-    """Synchronous CBBA, all-to-all. ``score(agent, bundle, task)``: marginal bid, None if the agent cannot take it."""
+         score: Callable[[Hashable, tuple, Hashable], float | None], max_rounds: int = DEFAULT_MAX_ROUNDS, *,
+         me: Hashable | None = None, exchange: Callable[[int, tuple], dict] | None = None) -> CbbaResult:
+    """Synchronous CBBA, all-to-all. ``score(agent, bundle, task)``: marginal bid, None if the agent cannot take it.
+
+    Distributed (``me`` and ``exchange``, the broker's ``POST /cbba/round``): only ``me``'s bundle
+    phase runs here; ``exchange(round, (y, z, bundle))`` sends ``me``'s message to every agent and
+    returns every agent's message of that round. Consensus and release then run on the same
+    messages at every agent, so every agent holds the central run's state after each round. The
+    bundle (ordered) rides along only so that every agent applies the same release and stopping test.
+    """
     order = {a: k for k, a in enumerate(agents)}
+    local = list(agents) if me is None else [me]
     y = {a: dict.fromkeys(tasks, 0.0) for a in agents}  # each agent's belief: winning bids
     z = {a: dict.fromkeys(tasks) for a in agents}  # and winners
     bundle = {a: [] for a in agents}
@@ -69,7 +78,7 @@ def cbba(agents: Sequence[Hashable], tasks: Sequence[Hashable],
     while not converged and rounds < max_rounds:
         rounds += 1
         before = {a: list(b) for a, b in bundle.items()}
-        for a in agents:  # bundle phase
+        for a in local:  # bundle phase
             while True:
                 best, best_c = None, 0.0
                 for t in tasks:
@@ -82,7 +91,14 @@ def cbba(agents: Sequence[Hashable], tasks: Sequence[Hashable],
                     break
                 bundle[a].append(best)
                 y[a][best], z[a][best] = best_c, a
-        msgs = {a: (dict(y[a]), dict(z[a]), rounds) for a in agents}  # (y, z, s) broadcast
+        if exchange is None:
+            msgs = {a: (dict(y[a]), dict(z[a]), rounds) for a in agents}  # (y, z, s) broadcast
+        else:
+            got = exchange(rounds, (dict(y[me]), dict(z[me]), list(bundle[me])))
+            msgs = {a: (dict(got[a][0]), dict(got[a][1]), rounds) for a in agents}
+            for a in agents:
+                if a != me:
+                    bundle[a] = list(got[a][2])
         messages += len(agents) * (len(agents) - 1)
         for t in tasks:  # consensus: highest self-claimed bid, ties to the lower index
             claims = [(msgs[a][0][t], -order[a], a) for a in agents if msgs[a][1][t] == a]
@@ -150,7 +166,7 @@ class CbbaAllocator:
         return next((r.kind for r in self.menu(view, request) if r.edge == edge), None)
 
     def run(self, view: EpochView, requests=None, *, exclude=frozenset(), preload_s=None, used=None,
-            max_rounds: int | None = None) -> CbbaResult:
+            max_rounds: int | None = None, me=None, exchange=None) -> CbbaResult:
         reqs = {r.req_id: r for r in (view.bids if requests is None else requests)}
         menus = {i: self.menu(view, r) for i, r in reqs.items()}
         preload_s = preload_s or {}
@@ -162,7 +178,7 @@ class CbbaAllocator:
                               used=used, menu=menus[i])
 
         self.last = cbba(list(self.topology.edges), list(reqs), score,
-                         self.max_rounds if max_rounds is None else max_rounds)
+                         self.max_rounds if max_rounds is None else max_rounds, me=me, exchange=exchange)
         return self.last
 
     def allocate(self, view: EpochView) -> dict[str, Route | None]:
@@ -173,8 +189,14 @@ class CbbaAllocator:
     def _route(self, view, request, edge) -> Route | None:
         return None if edge is None else next(r for r in self.menu(view, request) if r.edge == edge)
 
-    def clear(self, view: EpochView, hosts) -> CbbaClearing:
-        """Consensus, then Reserve and Commit each award through ``reserve_route`` under the view's tag."""
+    def clear(self, view: EpochView, hosts, *, me=None, exchange=None, share=None) -> CbbaClearing:
+        """Consensus, then Reserve and Commit each award through ``reserve_route`` under the view's tag.
+
+        Distributed (the domain broker): ``me`` is this edge agent, ``exchange(pass, round, msg)`` carries
+        the consensus messages, and ``me`` reserves only the awards of requests that originate at it;
+        ``share(pass, outcomes)`` returns every agent's outcomes ``{req_id: (edge, ok, reason, stage_vms)}``
+        so that every agent applies the same exclusions and pre-load to the next pass.
+        """
         from src.broker.admission import _route_stages, reserve_route, route_id  # admission imports allocators
 
         pending, exclude, why = list(view.bids), set(), {}
@@ -185,17 +207,27 @@ class CbbaAllocator:
         while pending and rounds < self.max_rounds:
             passes += 1
             ts = time.perf_counter()
+            ex = None if exchange is None else (lambda r, m, p=passes: exchange(p, r, m))
             res = self.run(view, pending, exclude=exclude, preload_s=preload, used=used,
-                           max_rounds=self.max_rounds - rounds)
+                           max_rounds=self.max_rounds - rounds, me=me, exchange=ex)
             control += time.perf_counter() - ts
             rounds, messages, converged = rounds + res.rounds, messages + res.messages, converged and res.converged
-            retry = []
+            outcome = {}
             for req in pending:
                 route = self._route(view, req, res.winners[req.req_id])
-                if route is None:
+                if route is None or (me is not None and req.origin != me):
                     continue
                 vms, fail = reserve_route(route, req.req_id, view.epoch, hosts, _route_stages(route, req, None), req)
-                if fail is None:
+                outcome[req.req_id] = (route.edge, fail is None, fail, vms)
+            if share is not None:
+                outcome = share(passes, outcome)
+            retry = []
+            for req in pending:
+                if req.req_id not in outcome:
+                    continue
+                edge, ok, fail, vms = outcome[req.req_id]
+                route = self._route(view, req, edge)
+                if ok:
                     decided[req.req_id] = Decision(req.req_id, route_id(route), None, None, None, vms)
                     used[route.blocks[0]] += 1
                     preload[route.edge] += self.edge_s(view, route.edge, req)

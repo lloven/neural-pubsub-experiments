@@ -95,6 +95,7 @@ class Decision:
     reject_reason: Optional[str]
     stage_vms: dict[str, str] = field(default_factory=dict)  # stage_id -> VM committed to O_v
     price_age_ms: Optional[float] = None  # decision time minus the tick of the oldest snapshot price it used
+    peer_export_age_ms: dict[str, float] = field(default_factory=dict)  # V4: per peer, decision time minus its latest Export's tick
 
 
 @dataclass(frozen=True)
@@ -197,10 +198,11 @@ def read_run(run_dir) -> list[EpochRecord]:
 
 def export_message(domain: str, epoch: int, t_sent: float, counts: Mapping[Block, int], full: Mapping[Block, int],
                    prices: Mapping[Block, float], rtt_min_ms: Mapping[str, float],
-                   rtt_ewma_ms: Mapping[str, float]) -> dict:
-    """The /v2/export body (07b:87), tagged with the epoch index."""
+                   rtt_ewma_ms: Mapping[str, float], reserve: Mapping[Block, float] = {}) -> dict:
+    """The /v2/export body (07b:87), tagged with the epoch index; ``reserve`` is each block's reserve price (FED0)."""
     return {"domain_id": domain, "epoch": epoch, "t_sent": t_sent,
-            "blocks": {block_id(b): {"count": n, "full": full.get(b), "price": prices.get(b)} for b, n in counts.items()},
+            "blocks": {block_id(b): {"count": n, "full": full.get(b), "price": prices.get(b), "reserve": reserve.get(b)}
+                       for b, n in counts.items()},
             "rtt_min_ms": dict(rtt_min_ms), "rtt_ewma_ms": dict(rtt_ewma_ms)}
 
 
