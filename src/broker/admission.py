@@ -30,7 +30,8 @@ Ablation switches (V10; 15 section 3.3) come from the host's ``Flags``: MKT0
 picks with ``CapacityFirstFitAllocator`` and charges no price; FED0 offers the
 origin route only and the ingress prices C at C's logged reserve; LED0 admits
 against the tick-k count with no hold and no decrement; GOV0 drops the caps
-from the menus (``would_be_violations`` counts what they would have refused);
+from the menus and the hosts' re-check at Reserve (``would_be_violations``
+counts what they would have refused);
 PX0 holds every block at its first tick's reserve price for the whole run.
 Each tick line records the flags and the reserve prices.
 """
@@ -62,7 +63,8 @@ from src.market.export import (
 )
 from src.market.pricing import DEFAULT_MAX_FACTOR, block_price, route_price, unit_cost
 from src.market.export import block_recipes
-from src.market.routes import TEMPLATES, TIER_OF_DOMAIN, Block, Route, Topology, admissible_routes, stage_class
+from src.market.routes import (TEMPLATES, TIER_OF_DOMAIN, Block, Route, Topology, admissible_routes, stage_class,
+                               violates_cap)
 from src.measurement.epoch_clock import EPOCH_SKEW
 from src.measurement.epoch_log import Arrival, Decision, EpochRecord, MenuEntry
 from src.pipeline.dag import Edge, PipelineDAG
@@ -228,9 +230,13 @@ class DomainHost:
         self._expire()
         return self.budget.get(block, 0)
 
-    def reserve(self, block: Block, req_id: str, tag: int) -> tuple[str | None, str | None]:
+    def reserve(self, block: Block, req_id: str, tag: int, *, request=None,
+                route: Route | None = None) -> tuple[str | None, str | None]:
+        """Hold one unit of ``block``; with ``request`` and ``route`` the host re-checks the caps (15 gate 4)."""
         if tag != self.epoch:
             return None, EPOCH_SKEW
+        if request is not None and not self.flags.gov0 and violates_cap(request, route):
+            return None, "sovereignty"
         if self.flags.led0:  # no hold and no within-epoch decrement: the tick-k count only
             if self.counts.get(block, 0) <= 0:
                 return None, "capacity"
@@ -319,7 +325,7 @@ class DomainHost:
         age = view.price_age_ms(route.domains if route else {b[0] for r in menu for b in r.blocks}, self.now())
         if route is not None:
             stages = _route_stages(route, request, frag)
-            stage_vms, why = reserve_route(route, request.req_id, view.epoch, hosts, stages)
+            stage_vms, why = reserve_route(route, request.req_id, view.epoch, hosts, stages, request)
             if why is None:
                 paid = route_price(route, view.prices) if allocator.priced else None
                 return arrival, Decision(request.req_id, route_id(route), paid, None, None, stage_vms, age)
@@ -333,11 +339,14 @@ def would_be_violations(arrivals, decisions) -> int:
 
 
 def reserve_route(route: Route, req_id: str, epoch: int, hosts: Mapping[str, DomainHost],
-                  stages: Mapping[str, list]) -> tuple[dict[str, str] | None, str | None]:
-    """Reserve every block in route order, then Commit all; any refusal aborts every hold taken."""
+                  stages: Mapping[str, list], request=None) -> tuple[dict[str, str] | None, str | None]:
+    """Reserve every block in route order, then Commit all; any refusal aborts every hold taken.
+
+    ``request`` lets every host on the route re-check its sovereignty cap (off under GOV0).
+    """
     held = []
     for b in route.blocks:
-        hid, why = hosts[b[0]].reserve(b, req_id, epoch)
+        hid, why = hosts[b[0]].reserve(b, req_id, epoch, request=request, route=route)
         if hid is None:
             break
         held.append((hosts[b[0]], hid))
@@ -475,7 +484,7 @@ async def exact_clear(epoch: int, held: list[HeldArrival], hosts: Mapping[str, D
         if route is None:
             decisions.append(Decision(bid.req_id, None, None, None, why[bid.req_id], price_age_ms=age))
             continue
-        stage_vms, fail = reserve_route(route, bid.req_id, tag, hosts, _route_stages(route, req, frag))
+        stage_vms, fail = reserve_route(route, bid.req_id, tag, hosts, _route_stages(route, req, frag), req)
         if fail is not None:
             decisions.append(Decision(bid.req_id, None, None, None, fail, price_age_ms=age))
             continue

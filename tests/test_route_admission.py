@@ -227,3 +227,40 @@ def test_every_decision_logs_price_age():
     _, late = hosts["E1"].admit(offered("r2", deadline_ms=1.0), view, hosts)
     assert ok.route_id is not None and ok.price_age_ms == pytest.approx(300.0)
     assert late.reject_reason == "deadline" and late.price_age_ms == pytest.approx(500.0)
+
+
+def _off_origin(sovereign=True):
+    """A request from E2 and the E1 route: off its origin edge, a cap violation if sovereign."""
+    req = offered("s", origin="E2", sovereign=sovereign)
+    route = routes.admissible_routes(req, TOPO, gov0=True)[0]
+    assert route.edge == "E1"
+    return req, route
+
+
+def test_host_refuses_sovereignty_violation():
+    # 15 gate item 4 (defence in depth): each host re-checks the caps on the route it is asked to hold.
+    hosts, _, _ = federation()
+    req, route = _off_origin()
+    for b in route.blocks:
+        h = hosts[b[0]]
+        before = dict(h.budget)
+        assert h.reserve(b, req.req_id, 0, request=req, route=route) == (None, "sovereignty")
+        assert h.budget == before and not h._holds
+    assert adm.reserve_route(route, req.req_id, 0, hosts, {}, request=req) == (None, "sovereignty")
+    assert all(not h._holds and not any(h.live.values()) for h in hosts.values())
+    # A non-sovereign request on the same route, and a sovereign one on its own edge, pass.
+    ok, ok_route = _off_origin(sovereign=False)
+    assert adm.reserve_route(ok_route, ok.req_id, 0, hosts, {}, request=ok)[1] is None
+    own = routes.admissible_routes(req, TOPO)[0]
+    assert own.edge == "E2" and adm.reserve_route(own, "s2", 0, hosts, {}, request=req)[1] is None
+
+
+def test_gov0_disables_host_recheck():
+    from src.market.ablation import Flags
+
+    hosts, _, _ = federation()
+    for h in hosts.values():
+        h.flags = Flags(governance="off")
+    req, route = _off_origin()
+    vms, why = adm.reserve_route(route, req.req_id, 0, hosts, {}, request=req)
+    assert why is None and req.req_id in hosts["E1"].live[("E1", "cb")]
