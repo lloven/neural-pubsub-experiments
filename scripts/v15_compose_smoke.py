@@ -171,7 +171,8 @@ def run_arm(arm: str, *, epochs: int = 20, epoch_s: float = EPOCH_S, lam_star: f
                     "sl2_wf_minus_w": sum((r.w_f or 0) - r.w_dep for r in results)})
     v5, v7 = gates.v5(run_dir, results), gates.v7(run_dir, ROOT / MODELS)
     events = [json.loads(x) for p in sorted(run_dir.glob("gen-*.jsonl")) for x in p.read_text().splitlines()]
-    row.update({"V-5_epochs": v5["epochs"], "V-5": len(v5["failures"]), "V-7_rows": v7["rows"],
+    row.update({"V-5_epochs": v5["epochs"], "V-5": len(v5["failures"]),
+                "V-5_single_template_other_recipes": v5["single_template_other_recipes"], "V-7_rows": v7["rows"],
                 "V-7": len(v7["failures"]), "V-7_first": v7["failures"][:3],
                 "w5_events": sum(e["kind"] == "event" for e in events),
                 "w5_applied": sum(e["kind"] == "event" and (e.get("reply") or {}).get("status") == "applied"

@@ -2,6 +2,7 @@
 reports the backend its class requires, every model stage the sha256 that models.yaml pins for its type)."""
 
 import csv
+from collections import Counter
 import dataclasses
 from pathlib import Path
 
@@ -19,21 +20,26 @@ def _arr(rid, template="cqi_chain", parent=None, stages=None):
     return Arrival(rid, rid, template, "E1", 1.0, 1e6, False, [], parent, None, 0.0, stages)
 
 
-def _line(tmp, k, arrivals, domain="E1"):
-    EpochLog(tmp, domain).write(EpochRecord("t", domain, k, 1000.0 + k, arrivals=arrivals))
+def _line(tmp, k, arrivals, domain="E1", recipes=None):
+    EpochLog(tmp, domain).write(EpochRecord("t", domain, k, 1000.0 + k, arrivals=arrivals,
+                                            recipes=recipes or {("E1", "cb"): [Counter({("predict", 1): 1})]}))
 
 
 def _res(k, w_f, w_p):
     return EpochResult(k, "DEP", w_f, w_p, w_p, w_p, w_p, True)
 
 
-def test_v5_checks_single_template_epochs_only(tmp_path):
-    _line(tmp_path, 0, [_arr("a"), _arr("b")])  # cqi only: exposure must be zero
+def test_v5_checks_single_template_epochs_with_one_recipe_per_block(tmp_path):
+    _line(tmp_path, 0, [_arr("a"), _arr("b")])  # cqi only, one recipe per block: exposure must be zero
     _line(tmp_path, 1, [_arr("c"), _arr("d", "anomaly_sp")])  # mixed: vacuous
     _line(tmp_path, 2, [_arr("e"), _arr("e.a", parent="e", stages=())])  # a fragment recipe: vacuous
     _line(tmp_path, 3, [_arr("f")])  # cqi only, but an exposure gap
-    got = gates.v5(tmp_path, [_res(0, 2.0, 2.0), _res(1, 2.0, 1.0), _res(2, 2.0, 1.0), _res(3, 1.0, 0.0)])
+    _line(tmp_path, 4, [_arr("g")], recipes={("E1", "cb"): [Counter({("predict", 1): 1}), Counter({("detect", 1): 1})]})  # two recipes at a block
+    got = gates.v5(tmp_path, [_res(0, 2.0, 2.0), _res(1, 2.0, 1.0), _res(2, 2.0, 1.0), _res(3, 1.0, 0.0),
+                              _res(4, 3.0, 1.0)])
     assert got["epochs"] == 2 and got["failures"] == ["V-5 epoch 3 exposure 1 > 0 (single template cqi_chain)"]
+    # outside the precondition the exposure of single-template epochs is reported, not gated
+    assert got["single_template_other_recipes"] == {"epochs": 1, "exposure": 2.0}
 
 
 def _stages_csv(tmp, rows):

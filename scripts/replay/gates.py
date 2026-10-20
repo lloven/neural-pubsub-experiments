@@ -1,7 +1,7 @@
 """Run-level validity gates beside the replay's per-epoch V-1, V-2 and V-6 (15 section 3.4).
 
-V-5: zero exposure loss (W*(F) - W*(P)) on every epoch whose arrivals are one template with no fragment
-(one recipe per block); vacuous on mixed epochs. V-7 (per stage class): every DU stage reports ``device``,
+V-5: zero exposure loss (W*(F) - W*(P)) on every epoch whose arrivals are one template with no fragment and
+whose blocks carry one recipe each; vacuous otherwise. V-7 (per stage class): every DU stage reports ``device``,
 every ``data_collect`` stage ``light``, every model stage ``endpoint`` with the sha256 that models.yaml pins
 for its stage type. The image digest and the in-image preflight parts of V-7 are deployment checks, not here.
 """
@@ -20,20 +20,29 @@ TOL = 1e-6
 
 
 def v5(run_dir, results) -> dict:
-    """``results``: the replay's EpochResults of the run. Returns the applicable epoch count and failures."""
-    by: dict[int, list] = {}
+    """``results``: the replay's EpochResults of the run. V-5 applies to an epoch whose arrivals are one template
+    with no fragment and whose every logged block has one recipe (15 section 3.4); single-template epochs whose
+    blocks carry more recipes (the export packs every template's recipes) are reported, not gated."""
+    arrivals: dict[int, list] = {}
+    one_recipe: dict[int, bool] = {}
     for r in read_run(run_dir):
-        by.setdefault(r.epoch, []).extend(r.arrivals)
-    n, fail = 0, []
+        arrivals.setdefault(r.epoch, []).extend(r.arrivals)
+        if r.domain != "exa":
+            one_recipe[r.epoch] = one_recipe.get(r.epoch, True) and all(len(v) == 1 for v in r.recipes.values())
+    n, fail, other = 0, [], {"epochs": 0, "exposure": 0.0}
     for res in results:
-        arr = by.get(res.epoch, [])
+        arr = arrivals.get(res.epoch, [])
         templates = {a.template for a in arr}
         if len(templates) != 1 or any(a.stages is not None for a in arr) or res.exposure is None:
+            continue
+        if not one_recipe.get(res.epoch, False):
+            other["epochs"] += 1
+            other["exposure"] += res.exposure
             continue
         n += 1
         if res.exposure > TOL:
             fail.append(f"V-5 epoch {res.epoch} exposure {res.exposure:.6g} > 0 (single template {templates.pop()})")
-    return {"epochs": n, "failures": fail}
+    return {"epochs": n, "failures": fail, "single_template_other_recipes": other}
 
 
 def _stages(run_dir) -> dict:
