@@ -1218,7 +1218,10 @@ class DomainBroker:
         body = {"epoch": k, "key": key, "agent": self.domain, "msg": msg}
         for d in others:
             self._call_sync(self.url_of(d), path, body)
-        end = time.monotonic() + self.config.http_timeout_s
+        # bounded by epoch k + 1, the clearing epoch: a peer that skipped its tick k + 1 never sends, and waiting
+        # longer would make this edge skip the next ticks too (and so on, alternately)
+        left = min(self.config.http_timeout_s, self.config.clock.start(k + 2) - self.now())
+        end = time.monotonic() + max(0.0, left)
         with self._cbba_cv:
             while not all((path, k, key, d) in self._cbba_in for d in others):
                 left = end - time.monotonic()

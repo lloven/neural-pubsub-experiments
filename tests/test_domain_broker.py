@@ -14,7 +14,7 @@ from src.broker.domain_broker import DomainBroker, DomainConfig
 from src.market import routes
 from src.measurement.epoch_log import read_epochs
 from src.measurement.rtt import RttTable
-from tests.federation_http import CAP, TPD, URL, Fed, offered
+from tests.federation_http import CAP, DELTA, T0, TPD, URL, Fed, offered
 from tests.test_export import _table
 from tests.test_route_admission import TOPO
 
@@ -549,3 +549,29 @@ def test_host_side_calls_do_not_share_the_admission_threads():
         return d
 
     assert asyncio.run(go())["route_id"] == "cqi_chain/E1/E1/cb"
+
+
+@pytest.mark.parametrize("arm", ["CBBA", "HBA"])
+def test_consensus_wait_ends_at_the_next_tick_when_a_peer_skipped_the_epoch(arm):
+    """An edge that skipped tick k + 1 never sends its epoch-k consensus messages; the other edge stops waiting
+    when epoch k + 1 ends (the next tick), not at the HTTP timeout, so one skipped tick cannot cascade into tens
+    of skipped epochs (V15 compose smoke: 10 s waits at Delta = 0.25 s, 157 epochs skipped)."""
+    import time
+
+    async def go():
+        fed = Fed(flags=ARMS[arm], workers=(), http_timeout_s=30.0)
+        await fed.start()
+        await fed.tick(0)
+        reply = _wait_submit(fed, offered("r0"))
+        await asyncio.sleep(0.05)
+        fed.clock.t = T0 + DELTA + 0.5  # E1's tick 1, half a second late; E2 skips it
+        t = time.monotonic()
+        await fed.brokers["E1"].epoch_tick(1)
+        waited = time.monotonic() - t
+        r = (await asyncio.wait_for(reply, 5)).json()
+        await fed.close()
+        return waited, r
+
+    waited, r = asyncio.run(go())
+    # the export wait (min(Delta / 4, 0.5 s)) plus the 1.5 s left of epoch 1, never the 30 s HTTP timeout
+    assert waited < 0.5 + 1.5 + 0.3 and r["status"] == "decided"
