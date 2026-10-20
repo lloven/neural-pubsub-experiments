@@ -727,6 +727,7 @@ class NeuralBroker:
             return await self._central_event(body["req_id"], dec_event(body["event"]))
         req = dec_request(body["request"])
         t = time.time()
+        self._central_log.tick(self._central_log.clock.index(t))   # the epoch's snapshot first (F-1)
         dag = b1_v2.TEMPLATES[req.template]()
         request = b1_v2.CentralRequest(req.template, req.origin, req.sovereign, req.deadline_ms)
         ps, plan, why = await self._admit_central(req.template, dag, request)
@@ -760,17 +761,18 @@ class NeuralBroker:
             await self._dispatch_ready_stages(ps)
             return {"status": "applied", "revoked": True}
         frag, t = ev.fragment, time.time()
+        self._central_log.tick(self._central_log.clock.index(t))
+        parent = route if isinstance(route, b1_v2.Route) else None
         sub = PipelineDAG()
         for st in ev.stages:
             sub.add_stage(st)
         request = b1_v2.CentralRequest(frag.template, frag.origin, frag.sovereign, frag.deadline_ms)
         async with self._workers_lock:
-            plan, why = self.central.append(pid, sub, request)
+            plan, why = self.central.append(pid, sub, request, edge=parent.edge if parent else None)
             placement = self._pick_workers(plan) if plan is not None else None
             if plan is not None and placement is None:
                 self.central.release(b1_v2.append_key(pid))
                 plan, why = None, "no_worker"
-        parent = route if isinstance(route, b1_v2.Route) else None
         frag_route = (b1_v2.admissible_routes(frag, self.central.topology, fragment=parent)[0] if parent
                       else f"{frag.template}/{frag.origin}/split/frag")
         t_admit = None
