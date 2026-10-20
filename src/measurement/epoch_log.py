@@ -140,6 +140,8 @@ class EpochRecord:
     outside_proved_region: Optional[bool] = None
     # Batched baselines (CBBA, HBA) on an edge line: the epoch's control-plane cost (control_ms, messages, ...).
     control: dict = field(default_factory=dict)
+    # 12-PLAN ruling 1: the epochs skipped just before this tick (an overrun tick's missed epochs). Empty on older logs.
+    skipped_epochs: list[int] = field(default_factory=list)
 
 
 REPLAY_FIELDS = ("epoch", "domain", "capacity_s", "outstanding_s", "residuals_s", "service_s", "recipes",

@@ -415,6 +415,7 @@ class DomainBroker:
         self._log = EpochLog(c.run_dir, c.domain) if c.run_dir is not None else None
         self._exa_log = EpochLog(c.run_dir, "exa") if c.run_dir is not None and c.role == "cloud" else None
         self._rec: Optional[EpochRecord] = None
+        self._last_tick: Optional[int] = None
         self._inflight: dict[int, int] = {}  # id(record) -> posted decisions in flight on it
         self._unwritten: dict[int, EpochRecord] = {}  # closed records waiting for those decisions
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -502,7 +503,9 @@ class DomainBroker:
         self._fragments = [x for x in self._fragments if x[0] > k]
         rec = await self._thread(self.host.tick, k, self.split_weights(k), due)
         rtt_min, rtt_ewma = self.rtt.snapshot()
-        self._rec = rec = dataclasses.replace(rec, rtt_min_ms=rtt_min, rtt_ewma_ms=rtt_ewma)
+        skipped = [] if self._last_tick is None else list(range(self._last_tick + 1, k))
+        self._last_tick = k
+        self._rec = rec = dataclasses.replace(rec, rtt_min_ms=rtt_min, rtt_ewma_ms=rtt_ewma, skipped_epochs=skipped)
         msg = export_message(self.domain, k, rec.t_tick, rec.export, rec.full, rec.prices, rtt_min, rtt_ewma,
                              rec.reserve_prices)
         if self.flags.sl:  # stage items: the posted stage-type prices and the residual thread-seconds per VM
@@ -539,8 +542,11 @@ class DomainBroker:
 
     async def _run_arm(self, k: int) -> None:
         await self.await_exports(k, adm.exa_wait_s(self.config.clock.delta_s))
-        due = [f for f in self._due if f.epoch == k]
-        self._due = [f for f in self._due if f.epoch != k]
+        due = [f for f in self._due if f.epoch <= k]
+        self._due = [f for f in self._due if f.epoch > k]
+        for f in [f for f in due if f.epoch < k]:  # a fragment is bid only in its own epoch, which was skipped
+            self._reject_skipped(f, self.now())
+        due = [f for f in due if f.epoch == k]
         if self.flags.allocator == "exact":
             self.ingress._held += [adm.HeldArrival(f, self.now(), k) for f in due]
             await self._exa_ingress(k - 1)
@@ -550,6 +556,26 @@ class DomainBroker:
         else:
             for f in due:
                 await self._decide(f)
+
+    def _take_held(self, k: int) -> list:
+        """Tick k + 1: the held arrivals of epoch k and of every skipped epoch before it (12-PLAN ruling 1). A
+        skipped epoch's arrival goes to the arm if its deadline has not lapsed; else it is rejected ``epoch_skipped``,
+        as is a skipped epoch's fragment (bid only in its own epoch)."""
+        out = []
+        for h in self.ingress.take(k):
+            if h.epoch < k and (isinstance(h.request, adm.Fragment)
+                                or 1000 * (self.now() - h.t_arrival) >= _req(h.request).deadline_ms):
+                self._reject_skipped(h.request, h.t_arrival)
+            else:
+                out.append(h)
+        return out
+
+    def _reject_skipped(self, item, t_arrival: float) -> None:
+        req = _req(item)
+        d = adm.Decision(req.req_id, None, None, None, "epoch_skipped", peer_export_age_ms=self.peer_ages_ms())
+        self._log_decision(adm._probe(req, item if isinstance(item, adm.Fragment) else None, t_arrival,
+                                      req.deadline_ms), d)
+        self._resolve(dataclasses.asdict(d))
 
     async def run(self) -> None:
         """Production loop: tick at every epoch start of the shared clock; probe RTTs once per epoch, beside the tick.
@@ -727,7 +753,13 @@ class DomainBroker:
             if not body.get("wait"):
                 return {"status": "held", "epoch": self.config.clock.index(self.now())}
             fut = self._waiters[req.req_id] = asyncio.get_running_loop().create_future()
-            return await fut  # resolved when tick k + 1 decides it (_resolve)
+            try:  # resolved when tick k + 1 decides it (_resolve), or by its deadline plus one epoch
+                return await asyncio.wait_for(asyncio.shield(fut), req.deadline_ms / 1000 + self.config.clock.delta_s)
+            except asyncio.TimeoutError:
+                h = self.ingress.withdraw(req.req_id)
+                if h is not None:  # still held: no tick took it in time
+                    self._reject_skipped(h.request, h.t_arrival)
+                return await fut  # else the arm is deciding it now
         d = await (self._decide_sl(req) if self.flags.sl else self._decide(req))
         return self._reply(dataclasses.asdict(d))
 
@@ -1030,7 +1062,7 @@ class DomainBroker:
         """Tick k + 1 at an edge: send the held epoch-k arrivals to the clearer, launch the awards."""
         if k < 0:
             return
-        held = self.ingress.take(k)
+        held = self._take_held(k)
         items = {_req(h.request).req_id: h.request for h in held}
         body = {"epoch": k, "domain": self.domain,
                 "held": [{**enc_item(h.request), "t_arrival": h.t_arrival} for h in held]}
@@ -1098,7 +1130,7 @@ class DomainBroker:
         if k < 0:
             return
         t_clear = self.config.clock.start(k + 1)
-        held = self.ingress.take(k)
+        held = self._take_held(k)
         own = [_remaining(h.request, 1000 * (t_clear - h.t_arrival)) for h in held]
         try:
             clr, view, alloc = await self._thread(self._cbba_sync, k, own)
@@ -1187,7 +1219,7 @@ class DomainBroker:
         if k < 0:
             return
         t_clear = self.config.clock.start(k + 1)
-        held = self.ingress.take(k)
+        held = self._take_held(k)
         own = [_remaining(h.request, 1000 * (t_clear - h.t_arrival)) for h in held]
         view = dataclasses.replace(self.view(epoch=k + 1), bids=tuple(own))
         alloc = self._hba_allocator()

@@ -527,9 +527,17 @@ class ExactIngress:
         self._held.append(HeldArrival(request, t, self.epoch_of(t)))
 
     def take(self, epoch: int) -> list[HeldArrival]:
-        out = [h for h in self._held if h.epoch == epoch]
-        self._held = [h for h in self._held if h.epoch != epoch]
+        """The held arrivals of ``epoch`` and of every earlier (skipped) epoch."""
+        out = [h for h in self._held if h.epoch <= epoch]
+        self._held = [h for h in self._held if h.epoch > epoch]
         return out
+
+    def withdraw(self, req_id: str) -> HeldArrival | None:
+        for h in self._held:
+            if getattr(h.request, "req_id", None) == req_id:
+                self._held.remove(h)
+                return h
+        return None
 
 
 @dataclass(frozen=True)

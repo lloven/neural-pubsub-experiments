@@ -136,6 +136,8 @@ def generator_argv(origin: str, *, run_dir: str, seed: int, lam_star: float, war
 
 def summarize(run_dir, metrics: dict, *, t_measure: float, epoch_t0: float, epoch_s: float, replayed) -> dict:
     """Offered and admitted in the measured window, replay gate failures per measured epoch, the inference gate."""
+    from src.measurement.epoch_log import read_run
+
     reqs = [r for p in sorted(Path(run_dir).glob("gen-*.jsonl")) for r in map(json.loads, p.read_text().splitlines())
             if r["kind"] == "request" and r["t_offered"] >= t_measure]
     k0 = math.floor((t_measure - epoch_t0) / epoch_s + 1e-9)
@@ -145,7 +147,10 @@ def summarize(run_dir, metrics: dict, *, t_measure: float, epoch_t0: float, epoc
            **{g: sum(any(f.startswith(g + " ") for f in r.failures) for r in measured) for g in ("V-1", "V-2", "V-6")},
            "other_gate_failures": sum(any(f.split()[0] not in ("V-1", "V-2", "V-6") for f in r.failures)
                                       for r in measured),
-           "warmup_gate_failures": sum(bool(r.failures) for r in replayed if r.epoch < k0)}
+           "warmup_gate_failures": sum(bool(r.failures) for r in replayed if r.epoch < k0),
+           # 12-PLAN ruling 1: epochs the brokers' overrun ticks skipped (whole run), and their measured rejections
+           "skipped_epochs": sum(len(r.skipped_epochs) for r in read_run(run_dir)),
+           "epoch_skipped": sum(r.get("reject_reason") == "epoch_skipped" for r in reqs)}
     bad, share = [], 0.0
     for vm, m in sorted(metrics.items()):
         if m["max_concurrency"] > m["p"]:
@@ -297,7 +302,8 @@ def main(argv=None) -> int:
     for arm in a.arms.split(","):
         rows.append(run_arm(arm, a.out, epochs=a.epochs, epoch_s=a.epoch_s, lam_star=a.lam_star, seed=a.seed))
         print(json.dumps(rows[-1]), flush=True)
-    cols = ("arm", "offered", "admitted", "epochs", "V-1", "V-2", "V-6", "inference_gate", "max_busy_share")
+    cols = ("arm", "offered", "admitted", "post_errors", "epochs", "skipped_epochs", "epoch_skipped", "V-1", "V-2",
+            "V-6", "inference_gate", "max_busy_share")
     print("\n" + " | ".join(cols))
     for r in rows:
         print(" | ".join(f"{r[c]:.2f}" if isinstance(r[c], float) else str(r[c]) for c in cols))
