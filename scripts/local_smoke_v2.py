@@ -33,7 +33,7 @@ CAP_DIR = "deploy/local/capacity"
 MODELS = "deploy/local/models.yaml"
 ARMS = ("DEP", "EXA", "CBBA", "HBA", "SL2", "MKT0", "FED0", "LED0", "GOV0", "PX0")
 #: The centralised arms (V-9): vm1's v1 broker in oracle mode, every worker registered there, fed by the same two
-#: edge generators; replayed on the route-free path (W*(F) and W_dep; no counts, so no route-level gates).
+#: edge generators; replayed on the replay's route-level path for centralised arms (W*(F), W_dep, V-1 and V-6).
 CENTRAL = {"B1": "b1_v2", "RR": "rr_global", "B1C": "b1_continuous"}
 #: The tiny model's passes cost about 0.18 ms per 1k tokens on the laptop; at this many tokens per demand unit a
 #: pipeline's model stages take tens of ms, so C_v = P* x Delta binds at a few tens of pipelines per second.
@@ -285,9 +285,7 @@ def run_arm(arm: str, out_root, *, epochs: int = 20, epoch_s: float = EPOCH_S, l
         (run_dir / "inference-metrics.json").write_text(json.dumps(metrics, indent=1))
     finally:
         _stop(running)
-    if arm in CENTRAL:
-        results, totals = replay_route_free(run_dir)
-    elif replay_applies(arm):
+    if replay_applies(arm):  # a centralised arm takes the replay's route-level path (stream A)
         results, totals = replay.replay_run(run_dir, tokens_per_demand=TOKENS_PER_DEMAND, time_limit_s=REPLAY_LIMIT_S)
     else:
         results, totals = [], {"w_f_brackets": "n/a"}
@@ -297,8 +295,8 @@ def run_arm(arm: str, out_root, *, epochs: int = 20, epoch_s: float = EPOCH_S, l
            "offered_sequence_hash": sorted({json.loads(p.read_text())["offered_sequence_hash"]
                                             for p in run_dir.glob("gen-*.json")}),
            **{k: totals.get(k) for k in ("w_f", "w_dep", "w_f_minus_w_dep")}}
-    if arm in CENTRAL:
-        row.update({"V-1": "n/a", "V-2": "n/a", "V-6": "n/a"})
+    if arm in CENTRAL:  # route-level V-1 (W_dep <= W*(F)) and V-6 apply; no counts, so no V-2 (B1C: realised only)
+        row.update({"V-2": "n/a"})
     elif not replay_applies(arm):
         row.update({"V-1": "n/a", "V-2": "n/a", "V-6": "n/a", "epochs": len({r.epoch for r in read_run(run_dir)
                                                                             if r.epoch >= row["k0"]})})
@@ -309,21 +307,6 @@ def run_arm(arm: str, out_root, *, epochs: int = 20, epoch_s: float = EPOCH_S, l
                    warmup_control_ms=sum(c.get("control_ms", 0.0) for c in ctl))
     (run_dir / "summary.json").write_text(json.dumps(row, indent=1))
     return row
-
-
-def replay_route_free(run_dir):
-    """A centralised arm: stream A's route-free replay (``replay_sl2_epoch``: W*(F) on the menus rebuilt on each
-    tick snapshot, and W_dep) epoch by epoch, relabelled; W*(P) and its terms do not apply (no counts)."""
-    import dataclasses
-    from scripts.replay import replay
-    from src.market.routes import load_topology
-
-    topo = load_topology(ROOT / "deploy" / "topology.yaml")
-    res = [dataclasses.replace(replay.replay_sl2_epoch(ep, TOKENS_PER_DEMAND, topo, REPLAY_LIMIT_S),
-                               arm="central", outside_proved_region=False) for ep in replay.load_epochs(run_dir)]
-    w_f, w_dep = sum(r.w_f for r in res), sum(r.w_dep for r in res)
-    return res, {"w_f": w_f, "w_dep": w_dep, "w_f_minus_w_dep": w_f - w_dep,
-                 "w_f_brackets": sum(r.w_f_bracket for r in res)}
 
 
 def run(arms, out_root, *, epochs: int = 20, **kw) -> list[dict]:

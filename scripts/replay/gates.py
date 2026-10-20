@@ -18,6 +18,12 @@ per epoch and VM, on the inference servers' ``/metrics`` (``inference-metrics.js
 - ``recipe_fit``: every recipe at most P*_v Delta and every model stage at most Delta on each VM of its block
   (``test_every_admissible_recipe_fits_one_epoch``; a failure replaces 11b's bench stop condition).
 
+R-5 (11b row 5; 12-PLAN V15 ruling 4): the share of a run's EXA epochs with at least one over-bid block (more
+bids whose menu holds the block than its count) and the cell-validity flag at a 10% floor (``r5_cell`` pools a
+cell's runs); V-3, the misreport certificate (largest gain from scaling an agent's reported values, all at once or
+one request at a time, under VCG, zero within tolerance), on seeded EXA epochs and on the replay's solves over
+DEP snapshots, which carry no batching wait.
+
 ``python -m scripts.replay.gates RUN_DIR`` prints the per-run report (``report``).
 """
 
@@ -26,10 +32,12 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import random
 from collections import Counter, defaultdict
 from pathlib import Path
 
 from src.inference.server import load_models_yaml
+from src.market import exact
 from src.market.export import recipe_seconds, stage_key
 from src.market.routes import TEMPLATES, stage_class
 from src.measurement.epoch_log import read_manifest, read_run
@@ -296,6 +304,74 @@ def report(run_dir, tpd: float | None = None, k0: int | None = None, topology=No
                                  for d, (q, s, n) in sorted(by.items())}
     out["failures"] = sum(len(v["failures"]) for v in out.values() if isinstance(v, dict) and "failures" in v)
     return out
+
+
+# ---------------------------------------------------------------- R-5 and V-3
+
+R5_FLOOR = 0.10
+MISREPORT_FACTORS = (0.0, 0.25, 0.5, 0.9, 1.1, 1.5, 2.0, 4.0)
+GAIN_TOL = 1e-6
+
+
+def misreport_gain(bids, counts, pay=None, factors=MISREPORT_FACTORS) -> float:
+    """Largest utility gain (true values) any agent gets by scaling its reported values, all requests at once or
+    one at a time. ``pay(bids, counts, alloc) -> {agent: payment}``; default VCG (Clarke pivot, as EXA)."""
+    true = {b.req_id: b.value for b in bids}
+    best = 0.0
+    for agent in dict.fromkeys(b.agent_id for b in bids):
+        own = [i for i, b in enumerate(bids) if b.agent_id == agent]
+        w_minus = exact.solve_welfare([b for b in bids if b.agent_id != agent], counts).welfare if pay is None else 0
+
+        def utility(reported):
+            alloc = exact.solve_welfare(reported, counts)
+            won = [b for b in reported if b.agent_id == agent and alloc.routes[b.req_id] is not None]
+            if pay is None:
+                payment = w_minus - (alloc.welfare - sum(b.value for b in won))
+            else:
+                payment = pay(reported, counts, alloc).get(agent, 0.0)
+            return sum(true[b.req_id] for b in won) - payment
+
+        u0 = utility(bids)
+        groups = [own] + ([[i] for i in own] if len(own) > 1 else [])
+        for idx in groups:
+            for f in factors:
+                rep = [exact.Bid(b.req_id, b.agent_id, b.value * f, b.routes) if i in idx else b
+                       for i, b in enumerate(bids)]
+                best = max(best, utility(rep) - u0)
+    return best
+
+
+def _over_bid(arrivals, counts) -> bool:
+    demand = Counter(b for a in arrivals for b in {b for m in a.menu for b in m.blocks})
+    return any(n > counts.get(b, 0) for b, n in demand.items())
+
+
+def r5(run_dir, seed: int = 0, n_epochs: int = 20) -> dict:
+    from scripts.replay import replay
+
+    eps = replay.load_epochs(run_dir)
+    exa = [ep for ep in eps if ep.exa is not None]
+    over = sum(_over_bid(*replay.bids_and_counts(ep)) for ep in exa)
+    dep = [ep for ep in eps if ep.exa is None and not replay.is_sl2(ep) and not replay.is_central(ep)]
+    rng, v3 = random.Random(seed), {}
+    for name, group in (("exa", exa), ("dep_snapshots", dep)):
+        gains, fail = {}, []
+        for ep in sorted(rng.sample(group, min(n_epochs, len(group))), key=lambda e: e.epoch):
+            arrivals, counts = replay.bids_and_counts(ep)
+            g = gains[ep.epoch] = misreport_gain(replay._bids(arrivals), counts)
+            if g > GAIN_TOL:
+                fail.append(f"V-3 {name} epoch {ep.epoch} misreport gain {g:.6g} > 0")
+        v3[name] = {"epochs": len(gains), "max_gain": max(gains.values(), default=0.0), "failures": fail}
+    return {**r5_cell([{"exa_epochs": len(exa), "over_bid_epochs": over}]), "v3": v3,
+            "failures": v3["exa"]["failures"] + v3["dep_snapshots"]["failures"]}
+
+
+def r5_cell(runs) -> dict:
+    """Pool a cell's runs: valid iff at least 10% of its EXA epochs have an over-bid block."""
+    n = sum(r["exa_epochs"] for r in runs)
+    o = sum(r["over_bid_epochs"] for r in runs)
+    share = o / n if n else 0.0
+    return {"exa_epochs": n, "over_bid_epochs": o, "share": share, "valid": bool(n) and share >= R5_FLOOR - 1e-12}
 
 
 def main(argv=None) -> int:
