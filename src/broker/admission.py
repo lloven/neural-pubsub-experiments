@@ -1,0 +1,215 @@
+"""Host-side admission ledger and the atomic multi-domain route reservation (07b V5; 15 section 1).
+
+Each domain host owns its blocks. At tick k it computes its export (C_v - O_v,
+``cloud_count`` under a 150 ms budget with an exact/fallback flag), its block
+prices (R-4: ``used`` = admitted, unreleased pipelines in the block, ``full`` =
+the exported count) and opens the epoch-k budget = the count.
+
+F-1: a hold decrements the budget; only the abort of an uncommitted hold (or
+its ttl lapse) restores it; a completion frees O_v for the next export and
+never raises the current budget. An uncommitted hold does not survive its
+epoch's tick. A Reserve whose tag is not the host's epoch is refused with
+``epoch_skew``. Commit writes O_v and assigns each model stage its VM.
+
+The origin edge broker coordinates (``DomainHost.admit``): snapshot menu,
+posted choice, then Reserve on every block of the route (edge first, then C)
+and Commit all, or Abort every hold taken: the route is ONE item (13 B-1).
+"""
+
+from __future__ import annotations
+
+import itertools
+import time
+from dataclasses import dataclass
+from typing import Callable, Mapping
+
+from src.broker.route_dispatch import segments
+from src.market.allocators import REJECT_REASONS, EpochView, PostedAllocator  # noqa: F401 (re-export)
+from src.market.export import (
+    CommittedWork,
+    ServiceTable,
+    domain_export_flagged,
+    residuals,
+    stage_key,
+)
+from src.market.pricing import DEFAULT_MAX_FACTOR, block_price, route_price, unit_cost
+from src.market.routes import TEMPLATES, Block, Route, Topology, admissible_routes, stage_class
+from src.measurement.epoch_clock import EPOCH_SKEW
+from src.measurement.epoch_log import Arrival, Decision, EpochRecord, MenuEntry
+
+CLOUD_COUNT_BUDGET_S = 0.15  # 12-PLAN V4 ruling: per tick
+DEFAULT_TTL_S = 0.5
+
+
+def route_id(route: Route) -> str:
+    return "/".join(route.key)
+
+
+@dataclass
+class _Hold:
+    block: Block
+    req_id: str
+    expires: float
+
+
+class DomainHost:
+    """One domain's authoritative budgets, prices and ledger O_v over its VMs."""
+
+    def __init__(self, domain: str, topology: Topology, capacity: Mapping[str, float], table: ServiceTable,
+                 recipes: Mapping, *, tokens_per_demand: float, onset: float = 0.0,
+                 max_factor: float = DEFAULT_MAX_FACTOR, count_budget_s: float | None = CLOUD_COUNT_BUDGET_S,
+                 ttl_s: float = DEFAULT_TTL_S, now: Callable[[], float] = time.time, run_id: str = "",
+                 epoch_s: float = 2.0) -> None:
+        edge = domain in topology.edges
+        self.domain, self.topology = domain, topology
+        self.vms = (topology.edges[domain].vm,) if edge else tuple(topology.clouds[domain].vms)
+        self.blocks = [(domain, "cb"), (domain, "eo")] if edge else [(domain, "all")]
+        self.capacity = {v: capacity[v] for v in self.vms}
+        self.table = table  # live estimates; read only at the tick
+        self.recipes = {b: r for b, r in recipes.items() if b[0] == domain}
+        self.tpd, self.onset, self.max_factor = tokens_per_demand, onset, max_factor
+        self.count_budget_s, self.ttl_s, self.now = count_budget_s, ttl_s, now
+        self.run_id, self.epoch_s = run_id, epoch_s
+        self.work = CommittedWork()
+        self.live: dict[Block, set] = {b: set() for b in self.blocks}
+        self._holds: dict[str, _Hold] = {}
+        self._ids = itertools.count()
+        self.epoch: int | None = None
+        self.counts: dict[Block, int] = {}
+        self.budget: dict[Block, int] = {}
+        self.prices: dict[Block, float] = {}
+        self._s: dict = {}
+
+    # ------------------------------------------------------------------ tick
+
+    def tick(self, epoch: int, weights: tuple[float, float] = (1.0, 1.0)) -> EpochRecord:
+        self._holds.clear()  # never restored into the new budget
+        self._s = {v: dict(self.table[v]) for v in self.vms}
+        counts, exact = domain_export_flagged(self.domain, self.topology, self.capacity, self.work, self.recipes,
+                                              self._s, weights, time_budget_s=self.count_budget_s)
+        used = {b: len(self.live[b]) for b in self.blocks}
+        prices = {b: block_price(unit_cost(self.recipes.get(b, []), self._s, self.vms), used[b], counts[b],
+                                 self.onset, self.max_factor) for b in self.blocks}
+        self.epoch, self.counts, self.budget, self.prices = epoch, counts, dict(counts), prices
+        return EpochRecord(
+            run_id=self.run_id, domain=self.domain, epoch=epoch, t_tick=self.now(), epoch_s=self.epoch_s,
+            capacity_s=dict(self.capacity), outstanding_s={v: self.work.outstanding(v) for v in self.vms},
+            residuals_s=residuals(self.capacity, self.work), service_s=self._s, recipes=self.recipes,
+            export=counts, prices=prices, used=used, export_exact=exact, weights=tuple(weights))
+
+    # ------------------------------------------------------------ two phase
+
+    def _expire(self) -> None:
+        t = self.now()
+        for hid in [h for h, x in self._holds.items() if x.expires <= t]:
+            self.abort(hid)
+
+    def budget_of(self, block: Block) -> int:
+        self._expire()
+        return self.budget.get(block, 0)
+
+    def reserve(self, block: Block, req_id: str, tag: int) -> tuple[str | None, str | None]:
+        if tag != self.epoch:
+            return None, EPOCH_SKEW
+        if self.budget_of(block) <= 0:
+            return None, "capacity"
+        self.budget[block] -= 1
+        hid = f"{self.domain}/{next(self._ids)}"
+        self._holds[hid] = _Hold(block, req_id, self.now() + self.ttl_s)
+        return hid, None
+
+    def alive(self, hid: str) -> bool:
+        self._expire()
+        return hid in self._holds
+
+    def abort(self, hid: str) -> None:
+        """Restore the budget of an uncommitted hold; a no-op for a committed or dropped one."""
+        h = self._holds.pop(hid, None)
+        if h is not None:
+            self.budget[h.block] += 1
+
+    def commit(self, hid: str, stages) -> dict[str, str] | None:
+        """Write the hold's model stages into O_v, each on its VM; None if the hold is gone."""
+        if not self.alive(hid):
+            return None
+        h = self._holds.pop(hid)
+        self.live[h.block].add(h.req_id)
+        placed = self._assign(stages)
+        self.work.commit(h.req_id, placed)
+        return {sid: vm for sid, (vm, _) in placed.items()}
+
+    def _assign(self, stages) -> dict[str, tuple[str, float]]:
+        """Worst fit decreasing over the tick's residuals: largest stage to the VM left with most room."""
+        left = residuals(self.capacity, self.work)
+        keyed = [(s, stage_key(s, self.tpd)) for s in stages if stage_class(s) == "model"]
+        out = {}
+        for s, k in sorted(keyed, key=lambda sk: -max(self._s[v][sk[1]] for v in self.vms)):
+            v = max(self.vms, key=lambda v: left[v] - self._s[v][k])
+            left[v] -= self._s[v][k]
+            out[s.id] = (v, self._s[v][k])
+        return out
+
+    # ------------------------------------------------------------- release
+
+    def release(self, req_id: str) -> None:
+        """Completion or failure: O_v drops at once; the epoch budget does not move (F-1)."""
+        self.work.release(req_id)
+        for s in self.live.values():
+            s.discard(req_id)
+
+    def complete_stage(self, req_id: str, stage_id: str) -> None:
+        self.work.remove(req_id, stage_id)
+
+    # --------------------------------------------------------- coordinator
+
+    def admit(self, request, view: EpochView, hosts: Mapping[str, "DomainHost"], *, gov0: bool = False,
+              fed0: bool = False, allocator: PostedAllocator | None = None) -> tuple[Arrival, Decision]:
+        """Posted admission of one arrival at its origin edge, under the view's epoch tag."""
+        if request.origin != self.domain:
+            raise ValueError(f"{request.req_id} originates at {request.origin}, not {self.domain}")
+        menu = view.menu(request, admissible_routes(request, self.topology, gov0=gov0, fed0=fed0))
+        uncapped = view.menu(request, admissible_routes(request, self.topology, gov0=True, fed0=fed0))
+        arrival = Arrival(request.req_id, request.agent_id, request.template, request.origin, request.value,
+                          request.deadline_ms, request.sovereign, [MenuEntry(route_id(r), r.blocks) for r in menu],
+                          getattr(request, "parent_id", None))
+        route, why = (allocator or PostedAllocator()).choose(request, menu, view, uncapped)
+        if route is not None:
+            dag = TEMPLATES[request.template]()
+            stages = {d: [dag.get_stage(s) for s in ids] for d, ids in segments(dag, route)}
+            stage_vms, why = reserve_route(route, request.req_id, view.epoch, hosts, stages)
+            if why is None:
+                return arrival, Decision(request.req_id, route_id(route), route_price(route, view.prices), None, None,
+                                         stage_vms)
+        return arrival, Decision(request.req_id, None, None, None, why)
+
+
+def reserve_route(route: Route, req_id: str, epoch: int, hosts: Mapping[str, DomainHost],
+                  stages: Mapping[str, list]) -> tuple[dict[str, str] | None, str | None]:
+    """Reserve every block in route order, then Commit all; any refusal aborts every hold taken."""
+    held = []
+    for b in route.blocks:
+        hid, why = hosts[b[0]].reserve(b, req_id, epoch)
+        if hid is None:
+            break
+        held.append((hosts[b[0]], hid))
+    else:
+        if all(h.alive(x) for h, x in held):
+            vms: dict[str, str] = {}
+            for h, x in held:
+                vms.update(h.commit(x, stages.get(h.domain, [])))
+            return vms, None
+        why = "capacity"  # a hold lapsed before commit
+    for h, x in held:
+        h.abort(x)
+    return None, why
+
+
+def epoch_view(hosts: Mapping[str, DomainHost], topology: Topology, table: ServiceTable,
+               rtt_min_s: Mapping[frozenset, float], tokens_per_demand: float, **kw) -> EpochView:
+    """The ingress's view at the tick: every host's tick counts and prices (in-process stand-in for Exports)."""
+    epochs = {h.epoch for h in hosts.values()}
+    if len(epochs) != 1:
+        raise ValueError(f"hosts are in different epochs: {sorted(epochs)}")
+    counts = {b: n for h in hosts.values() for b, n in h.counts.items()}
+    prices = {b: p for h in hosts.values() for b, p in h.prices.items()}
+    return EpochView.snapshot(epochs.pop(), counts, prices, topology, table, rtt_min_s, tokens_per_demand, **kw)

@@ -1,0 +1,217 @@
+"""V5: priced route admission, one atomic two-phase Reserve/Commit across every domain on the route.
+
+F-1: an epoch's budget per block is the tick-k count, decremented by every hold,
+restored only when an uncommitted hold aborts, never raised by a completion.
+N-2: menus and prices are fixed at the epoch snapshot. Each committed cloud
+stage gets its VM when it enters O_v.
+"""
+
+from collections import defaultdict
+from pathlib import Path
+
+import pytest
+
+from src.broker import admission as adm
+from src.market import export, pricing, routes
+from src.workload.schedules import OfferedRequest
+from tests.test_export import TPD, _table
+
+TOPO = routes.load_topology(Path(__file__).resolve().parents[1] / "deploy" / "topology.yaml")
+RTT = {frozenset({"E1", "C"}): 0.010, frozenset({"E2", "C"}): 0.020, frozenset({"E1", "E2"}): 0.004}
+# vm1 = 0.7 thread-s: one cloud-bound (max recipe 0.284 s) and one edge-only (0.412 s) slot at E1.
+CAP = {"vm1": 0.7, "vm2": 0.7, "vm3": 1.0, "vm4": 1.0}
+
+
+class Clock:
+    def __init__(self, t=1000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+def offered(rid, template="cqi_chain", origin="E1", value=100.0, deadline_ms=1e6, sovereign=False):
+    return OfferedRequest(rid, rid, 0.0, template, origin, sovereign, 1.5, value, deadline_ms)
+
+
+def federation(cap=None, epoch=0, clock=None, rtt=None):
+    cap = dict(CAP if cap is None else cap)
+    table = _table()
+    rec = export.block_recipes(TOPO, routes.TEMPLATES, TPD)
+    clock = clock or Clock()
+    hosts = {d: adm.DomainHost(d, TOPO, cap, table, rec, tokens_per_demand=TPD, now=clock, run_id="t")
+             for d in ("E1", "E2", "C")}
+    for h in hosts.values():
+        h.tick(epoch)
+    rtt = dict(RTT if rtt is None else rtt)
+    return hosts, adm.epoch_view(hosts, TOPO, table, rtt, TPD), (table, rtt, clock)
+
+
+def test_route_bought_as_one_item():
+    hosts, view, _ = federation()
+    _, d = hosts["E1"].admit(offered("r1"), view, hosts)
+    assert d.route_id == "cqi_chain/E1/E1/cb" and d.reject_reason is None
+    assert hosts["E1"].budget[("E1", "cb")] == 0
+    assert hosts["C"].budget[("C", "all")] == view.counts[("C", "all")] - 1
+    assert not hosts["E1"]._holds and not hosts["C"]._holds  # every hold committed
+
+
+def test_one_admission_covers_every_domain():
+    hosts, view, _ = federation()
+    c0, e2 = hosts["C"].budget[("C", "all")], dict(hosts["E2"].budget)
+    _, d = hosts["E1"].admit(offered("r1"), view, hosts)
+    # One decision, one route, both domains committed: edge model stages at vm1, cloud stages in C.
+    assert hosts["E1"].work.outstanding("vm1") == pytest.approx(0.284)
+    assert hosts["C"].work.outstanding("vm3") + hosts["C"].work.outstanding("vm4") == pytest.approx(0.078)
+    assert "r1" in hosts["E1"].live[("E1", "cb")] and "r1" in hosts["C"].live[("C", "all")]
+    assert hosts["C"].budget[("C", "all")] == c0 - 1 and hosts["E2"].budget == e2
+    # Refusal at C aborts the edge hold: no domain holds a slot of a rejected request.
+    for i in range(hosts["C"].budget[("C", "all")]):
+        assert hosts["C"].reserve(("C", "all"), f"x{i}", 0)[0] is not None
+    _, d2 = hosts["E2"].admit(offered("r2", origin="E2", sovereign=True), view, hosts)
+    assert d2.reject_reason == "capacity" and d2.route_id is None
+    assert hosts["E2"].budget == e2 and "r2" not in hosts["E2"].live[("E2", "cb")]
+    # An edge-only route never touches C.
+    before = hosts["C"].budget[("C", "all")]
+    _, d3 = hosts["E2"].admit(offered("r3", template="ran_entangled", origin="E2"), view, hosts)
+    assert d3.route_id.endswith("/eo") and hosts["C"].budget[("C", "all")] == before
+
+
+def test_route_price_is_sum_of_block_prices():
+    hosts, view, _ = federation()
+    _, d = hosts["E1"].admit(offered("r1"), view, hosts)
+    route = routes.admissible_routes(routes.RouteRequest("cqi_chain", "E1"), TOPO)[0]
+    assert d.price_paid == pytest.approx(view.prices[("E1", "cb")] + view.prices[("C", "all")])
+    assert d.price_paid == pytest.approx(pricing.route_price(route, view.prices))
+
+
+def test_cheapest_admissible_route_chosen():
+    hosts, view, _ = federation()
+    view.prices[("E1", "cb")] = 50.0  # E2's route is cheaper now
+    _, d = hosts["E1"].admit(offered("r1"), view, hosts)
+    assert d.route_id == "cqi_chain/E1/E2/cb"
+
+
+def test_completion_does_not_raise_current_epoch_budget():
+    hosts, view, _ = federation(cap={**CAP, "vm2": 0.0})  # E2 exports nothing: E1 is the only route
+    _, d = hosts["E1"].admit(offered("r1"), view, hosts)
+    assert d.route_id is not None and hosts["E1"].budget[("E1", "cb")] == 0
+    for h in (hosts["E1"], hosts["C"]):
+        h.release("r1")  # the pipeline completed inside the epoch
+    assert hosts["E1"].work.outstanding("vm1") == 0.0  # O_v freed at once for the next export
+    assert hosts["E1"].budget[("E1", "cb")] == 0       # ... but the epoch budget stays spent
+    _, d2 = hosts["E1"].admit(offered("r2"), view, hosts)
+    assert d2.reject_reason == "capacity"
+    for h in hosts.values():
+        h.tick(1)
+    _, d3 = hosts["E1"].admit(offered("r3"), adm.epoch_view(hosts, TOPO, _table(), RTT, TPD), hosts)
+    assert d3.route_id == "cqi_chain/E1/E1/cb"
+
+
+def test_abort_of_uncommitted_hold_restores_budget():
+    clock = Clock()
+    hosts, view, _ = federation(clock=clock)
+    e1 = hosts["E1"]
+    hid, why = e1.reserve(("E1", "cb"), "h1", 0)
+    assert why is None and e1.budget[("E1", "cb")] == 0
+    e1.abort(hid)
+    assert e1.budget[("E1", "cb")] == 1
+    # A lapsed hold (lost coordinator) restores the budget after ttl.
+    hid, _ = e1.reserve(("E1", "cb"), "h2", 0)
+    clock.t += e1.ttl_s + 0.001
+    assert e1.budget_of(("E1", "cb")) == 1 and e1.commit(hid, []) is None
+    # A committed hold is not restored by an abort.
+    hid, _ = e1.reserve(("E1", "cb"), "h3", 0)
+    e1.commit(hid, [])
+    e1.abort(hid)
+    assert e1.budget_of(("E1", "cb")) == 0
+
+
+def test_hold_open_at_tick_is_dropped_without_restoring_new_budget():
+    hosts, view, _ = federation()
+    e1 = hosts["E1"]
+    hid, _ = e1.reserve(("E1", "cb"), "h1", 0)
+    e1.tick(1)
+    n = e1.budget[("E1", "cb")]
+    assert e1.commit(hid, []) is None
+    e1.abort(hid)
+    assert e1.budget[("E1", "cb")] == n
+
+
+def test_menu_fixed_at_epoch_snapshot():
+    hosts, view, (table, rtt, _) = federation()
+    req = offered("r1", deadline_ms=2000.0)
+    arrival, d = hosts["E1"].admit(req, view, hosts)
+    assert d.route_id is not None
+    menu0 = [m.route_id for m in arrival.menu]
+    assert menu0 == ["cqi_chain/E1/E1/cb", "cqi_chain/E1/E2/cb"]
+    prices0 = dict(view.prices)
+    # Live estimates move after the tick: s-hat x 100, an RTT spike, a host admission.
+    for v in table:
+        for k in table[v]:
+            table[v][k] *= 100
+    for k in rtt:
+        rtt[k] = 5.0
+    arrival2, d2 = hosts["E1"].admit(offered("r2", deadline_ms=2000.0), view, hosts)
+    assert [m.route_id for m in arrival2.menu] == menu0 and view.prices == prices0
+    assert d2.route_id is not None or d2.reject_reason == "capacity"
+    # The next snapshot reads the new estimates: no route meets the deadline any more.
+    for h in hosts.values():
+        h.tick(1)
+    view1 = adm.epoch_view(hosts, TOPO, table, rtt, TPD)
+    arrival3, d3 = hosts["E1"].admit(offered("r3", deadline_ms=2000.0), view1, hosts)
+    assert arrival3.menu == [] and d3.reject_reason == "deadline"
+
+
+def test_reject_reasons_recorded():
+    hosts, view, _ = federation(cap={**CAP, "vm2": 0.0})
+    reasons = {}
+    reasons["priced_out"] = hosts["E1"].admit(offered("p", value=0.0), view, hosts)[1]
+    reasons["deadline"] = hosts["E1"].admit(offered("d", deadline_ms=1.0), view, hosts)[1]
+    # Sovereign from E2: its own edge has no room, E1 has; the cap removed the only feasible route.
+    reasons["sovereignty"] = hosts["E2"].admit(offered("s", origin="E2", sovereign=True), view, hosts)[1]
+    for h in hosts.values():
+        h.tick(1)  # the hosts moved on; the ingress still reserves under tag 0
+    reasons["epoch_skew"] = hosts["E1"].admit(offered("k"), view, hosts)[1]
+    zero, zview, _ = federation(cap={v: 0.0 for v in CAP})
+    reasons["capacity"] = zero["E1"].admit(offered("c"), zview, zero)[1]
+    for want, d in reasons.items():
+        assert d.reject_reason == want and d.route_id is None and d.price_paid is None
+    assert set(reasons) == set(adm.REJECT_REASONS)
+    # Nothing leaked: no live pipeline, no O_v, no hold anywhere.
+    for h in list(hosts.values()) + list(zero.values()):
+        assert not h._holds and not any(h.live.values())
+        assert all(h.work.outstanding(v) == 0.0 for v in CAP)
+
+
+def test_cloud_vm_assigned_at_commit():
+    hosts, view, _ = federation(cap={**CAP, "vm3": 1.0, "vm4": 0.06})
+    _, d = hosts["E1"].admit(offered("r1"), view, hosts)
+    dag = routes.TEMPLATES["cqi_chain"]()
+    seg = routes.tier_segments(dag)
+    # Every model stage on the route has a VM; DU (device) stages have none.
+    assert set(d.stage_vms) == set(seg["edge"]) | set(seg["cloud"])
+    assert {d.stage_vms[s] for s in seg["edge"]} == {"vm1"}
+    assert {d.stage_vms[s] for s in seg["cloud"]} <= {"vm3", "vm4"}
+    # The ledger agrees with the assignment, stage by stage.
+    by_vm = defaultdict(float)
+    for s in seg["cloud"]:
+        by_vm[d.stage_vms[s]] += _table()[d.stage_vms[s]][export.stage_key(dag.get_stage(s), TPD)]
+    for v in ("vm3", "vm4"):
+        assert hosts["C"].work.outstanding(v) == pytest.approx(by_vm[v])
+    # Worst fit: the VM with the larger residual takes the larger stage.
+    assert d.stage_vms["nrt_aggregate"] == "vm3"
+
+
+def test_tick_logs_cloud_count_budget_and_exact_flag():
+    hosts, _, _ = federation()
+    assert adm.CLOUD_COUNT_BUDGET_S == 0.15 and hosts["C"].count_budget_s == 0.15
+    rec = hosts["C"].tick(1)
+    assert rec.epoch == 1 and rec.export_exact == {("C", "all"): True}
+    assert hosts["E1"].tick(1).export_exact == {("E1", "cb"): True, ("E1", "eo"): True}
+    slow = adm.DomainHost("C", TOPO, CAP, _table(), export.block_recipes(TOPO, routes.TEMPLATES, TPD),
+                          tokens_per_demand=TPD, count_budget_s=0.0)
+    rec = slow.tick(0)
+    assert rec.export_exact == {("C", "all"): False}
+    assert rec.export[("C", "all")] == export.anyfit_floor(
+        rec.residuals_s, export.block_recipes(TOPO, routes.TEMPLATES, TPD)[("C", "all")], _table())

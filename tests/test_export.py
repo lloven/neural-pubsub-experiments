@@ -159,6 +159,20 @@ def test_cloud_count_exact_without_fragments():
     assert n >= export.anyfit_floor(res, rec, table)
 
 
+def test_cloud_count_time_budget_returns_certified_count_with_flag():
+    """12-PLAN V4 ruling: search up to a time budget, return the largest certified count, flag exact/fallback."""
+    table, rec = _cloud_case()
+    res = {"vm3": 2.0, "vm4": 1.7}
+    n, exact = export.cloud_count_flagged(res, rec, table, time_budget_s=None)
+    assert exact and n == export.cloud_count(res, rec, table)
+    m, exact0 = export.cloud_count_flagged(res, rec, table, time_budget_s=0.0)
+    assert not exact0 and m == export.anyfit_floor(res, rec, table) <= n
+    assert export.every_mix_packs(res, rec, table, m)
+    counts, flags = export.domain_export_flagged("C", TOPO, {"vm3": 2.0, "vm4": 1.7}, _ledger_free(),
+                                                 {("C", "all"): rec}, table, time_budget_s=0.0)
+    assert counts == {("C", "all"): m} and flags == {("C", "all"): False}
+
+
 def test_cloud_count_beats_floor():
     """Exact pooled count with zero exposure loss where the Any-Fit floor loses pipelines."""
     table, rec = _cloud_case()

@@ -95,6 +95,8 @@ class EpochRecord:
     export: dict[Block, int] = field(default_factory=dict)
     full: dict[Block, int] = field(default_factory=dict)              # count at zero committed work
     prices: dict[Block, float] = field(default_factory=dict)
+    used: dict[Block, int] = field(default_factory=dict)              # R-4: admitted, unreleased pipelines at the tick
+    export_exact: dict[Block, bool] = field(default_factory=dict)     # False = certified fallback (time or mix budget)
     rtt_min_ms: dict[str, float] = field(default_factory=dict)
     rtt_ewma_ms: dict[str, float] = field(default_factory=dict)
     peer_export_age_ms: dict[str, float] = field(default_factory=dict)
@@ -108,14 +110,17 @@ class EpochRecord:
 
 
 REPLAY_FIELDS = ("epoch", "domain", "capacity_s", "outstanding_s", "residuals_s", "service_s", "recipes",
-                 "export", "full", "prices", "rtt_min_ms", "arrivals", "decisions", "releases")
+                 "export", "full", "prices", "used", "export_exact", "rtt_min_ms", "arrivals", "decisions", "releases")
+
+
+_BLOCK_FIELDS = ("export", "full", "prices", "used", "export_exact")
 
 
 def to_json(r: EpochRecord) -> dict:
     d = dataclasses.asdict(r)
     d["service_s"] = {v: {_key_id(k): s for k, s in t.items()} for v, t in r.service_s.items()}
     d["recipes"] = {block_id(b): [{_key_id(k): n for k, n in c.items()} for c in cs] for b, cs in r.recipes.items()}
-    for f in ("export", "full", "prices"):
+    for f in _BLOCK_FIELDS:
         d[f] = _enc_blocks(getattr(r, f))
     for a in d["arrivals"]:
         for m in a["menu"]:
@@ -128,8 +133,8 @@ def from_json(d: dict) -> EpochRecord:
     d["service_s"] = {v: {_parse_key(k): s for k, s in t.items()} for v, t in d["service_s"].items()}
     d["recipes"] = {parse_block(b): [Counter({_parse_key(k): n for k, n in c.items()}) for c in cs]
                     for b, cs in d["recipes"].items()}
-    for f in ("export", "full", "prices"):
-        d[f] = _dec_blocks(d[f])
+    for f in _BLOCK_FIELDS:
+        d[f] = _dec_blocks(d.get(f, {}))
     d["arrivals"] = [Arrival(**{**a, "menu": [MenuEntry(m["route_id"], tuple(parse_block(b) for b in m["blocks"]))
                                               for m in a["menu"]]}) for a in d["arrivals"]]
     d["decisions"] = [Decision(**x) for x in d["decisions"]]

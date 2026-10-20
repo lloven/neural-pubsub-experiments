@@ -2,8 +2,8 @@
 
 C_v = P x epoch_s: P concurrent model calls (server slots) over one epoch.
 A stage's demand is its measured service time for its stage type; admission
-refuses work beyond the epoch's residual thread-seconds, and unfinished work
-is carried into the next epoch's residual.
+refuses work beyond the epoch's residual thread-seconds; committed work
+spanning epochs is carried by the broker's ledger O_v, not by the worker.
 """
 
 from __future__ import annotations
@@ -32,24 +32,15 @@ class TestEpochWorkAccount:
         acct = EpochWorkAccount(capacity_thread_s=2.0)
         assert acct.admit(2.5) is False
 
-    def test_unfinished_work_rolls_into_next_residual(self):
+    def test_start_epoch_resets_busy_time_and_charges(self):
+        # Carried work lives in the broker's ledger O_v (export.CommittedWork);
+        # the worker's account is a per-epoch meter and guard (V5, rollover removed).
         acct = EpochWorkAccount(capacity_thread_s=2.0)
         assert acct.admit(0.8)
-        assert acct.admit(0.6)
-        acct.record(0.6, expected_service_s=0.6)  # finished in epoch k
-        acct.rollover()                            # 0.8 still in flight
-        assert acct.busy_s == 0.0
-        assert acct.residual_s == pytest.approx(2.0 - 0.8)
-        acct.record(0.9, expected_service_s=0.8)  # completes in epoch k+1
-        acct.rollover()                            # nothing left to carry
-        assert acct.residual_s == pytest.approx(2.0)
-
-    def test_rollover_is_idempotent(self):
-        acct = EpochWorkAccount(capacity_thread_s=2.0)
-        acct.admit(0.8)
-        acct.rollover()
-        acct.rollover()
-        assert acct.residual_s == pytest.approx(1.2)
+        acct.record(0.9, expected_service_s=0.8)
+        acct.start_epoch()
+        assert acct.busy_s == 0.0 and acct.residual_s == pytest.approx(2.0)
+        assert not hasattr(EpochWorkAccount, "rollover")
 
 
 class TestServiceEwma:

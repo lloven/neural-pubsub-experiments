@@ -32,20 +32,19 @@ class ServerSlots:
 
 
 class EpochWorkAccount:
-    """Thread-seconds admitted, realised and carried within one epoch.
+    """Thread-seconds admitted and realised within one epoch (a meter and a guard).
 
     ``admit`` charges a stage's expected service time against the epoch's
-    residual and refuses it if it does not fit. ``record`` books the realised
-    service time as busy time and closes the stage's charge. ``rollover``
-    starts the next epoch: busy time resets and the expected time of every
-    stage still in flight is charged against the new residual.
+    residual and refuses it if it does not fit; ``record`` books the realised
+    time as busy time (gate G-a). ``start_epoch`` resets both. Committed work
+    that spans epochs is carried by the broker's ledger O_v
+    (``src.market.export.CommittedWork``), which the export reads at the tick.
     """
 
     def __init__(self, capacity_thread_s: float) -> None:
         self.capacity_thread_s = capacity_thread_s
         self.busy_s = 0.0
-        self._charged_s = 0.0      # charged against this epoch
-        self._in_flight_s = 0.0    # expected time of admitted, unrecorded stages
+        self._charged_s = 0.0
 
     @property
     def residual_s(self) -> float:
@@ -55,19 +54,14 @@ class EpochWorkAccount:
         if expected_service_s > self.residual_s + 1e-12:
             return False
         self._charged_s += expected_service_s
-        self._in_flight_s += expected_service_s
         return True
 
     def record(self, actual_service_s: float, *, expected_service_s: float) -> None:
         self.busy_s += actual_service_s
-        self._in_flight_s = max(self._in_flight_s - expected_service_s, 0.0)
 
-    def rollover(self) -> None:
-        # ponytail: carries the full expected time of an unfinished stage, so a
-        # stage spanning the tick is charged twice (conservative, never
-        # over-commits); carry expected minus elapsed if exports run too low.
+    def start_epoch(self) -> None:
         self.busy_s = 0.0
-        self._charged_s = self._in_flight_s
+        self._charged_s = 0.0
 
 
 class ServiceEwma:

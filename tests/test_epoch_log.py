@@ -16,6 +16,7 @@ def _record(epoch=7):
         service_s={"vm3": {("aggregate", 52): 0.052}, "vm4": {("aggregate", 52): 0.068}},
         recipes={("C", "all"): [Counter({("aggregate", 52): 1, ("report", 26): 1})]},
         export={("C", "all"): 97}, full={("C", "all"): 112}, prices={("C", "all"): 0.31},
+        used={("C", "all"): 9}, export_exact={("C", "all"): False},
         rtt_min_ms={"E1": 11.0}, rtt_ewma_ms={"E1": 14.5}, peer_export_age_ms={"E1": 120.0},
         arrivals=[el.Arrival(req_id="q1", agent_id="q1", template="cqi_chain", origin="E1", value=1.4,
                              deadline_ms=900.0, sovereign=False,
@@ -58,6 +59,8 @@ def test_log_roundtrip_has_replay_fields(tmp_path):
     # Posted welfare and the ledger: prices, decisions (admissions), O_v.
     assert back.prices[("C", "all")] == 0.31 and back.outstanding_s["vm3"] == 1.5
     assert back.decisions[0].stage_vms == {"nrt_aggregate": "vm3"}
+    # R-4 price inputs and the per-epoch exact/fallback flag of cloud_count.
+    assert back.used[("C", "all")] == 9 and back.export_exact[("C", "all")] is False
     assert set(el.REPLAY_FIELDS) <= set(json.loads((tmp_path / "r1" / "epochs-C.jsonl").read_text()))
 
 

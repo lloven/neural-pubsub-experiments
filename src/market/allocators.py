@@ -1,0 +1,92 @@
+"""One epoch's view of the market and the posted allocation rule (07b V5; 15 section 1).
+
+``EpochView`` is frozen at the tick-k snapshot (N-2): exported counts and posted
+prices per block, s-hat per domain and stage key, RTT minima per hop. Menus and
+prices read only the view, so they cannot move inside the epoch. A route is
+deadline-admissible iff its zero-queue critical path at the snapshot s-hat plus
+its RTT minimum meets the deadline (K-3: latency enters only through the menu).
+
+``Allocator`` is the shared protocol (15 section 4.2) that the exact arm and
+CBBA implement; the posted rule decides one arrival at a time (``choose``) and
+the host-side reservation lives in ``src.broker.admission``.
+"""
+
+from __future__ import annotations
+
+import math
+from collections import defaultdict
+from dataclasses import dataclass, field
+from typing import Mapping, Protocol
+
+from src.market.export import ServiceTable, StageKey, stage_key
+from src.market.pricing import route_price
+from src.market.routes import TEMPLATES, Block, Route, Topology, stage_class
+from src.workload.schedules import critical_path_s, route_rtt_s
+
+REJECT_REASONS = ("epoch_skew", "priced_out", "deadline", "capacity", "sovereignty")
+DEFAULT_LIGHT_S_PER_DEMAND = 0.1  # WORKER_LIGHT_MS_PER_DEMAND default, 100 ms
+
+
+@dataclass(frozen=True)
+class EpochView:
+    epoch: int
+    counts: dict[Block, int]
+    prices: dict[Block, float]
+    stage_table: dict[str, dict[StageKey, float]]  # domain -> stage key -> s-hat at the tick
+    rtt_min_s: dict[frozenset, float]
+    tokens_per_demand: float
+    light_s_per_demand: float = DEFAULT_LIGHT_S_PER_DEMAND
+    device_s_per_demand: float = DEFAULT_LIGHT_S_PER_DEMAND
+    export_age_ms: dict[str, float] = field(default_factory=dict)
+    bids: tuple = ()  # batched arms (EXA, CBBA): the epoch's requests
+
+    @classmethod
+    def snapshot(cls, epoch: int, counts: Mapping[Block, int], prices: Mapping[Block, float], topology: Topology,
+                 table: ServiceTable, rtt_min_s: Mapping[frozenset, float], tokens_per_demand: float,
+                 **kw) -> "EpochView":
+        """Copy everything; a cloud domain's s-hat is its faster VM's (V7 ruling 6: minimum critical path)."""
+        st = {e: dict(table[site.vm]) for e, site in topology.edges.items()}
+        for c, cloud in topology.clouds.items():
+            keys = set().union(*(table[v] for v in cloud.vms))
+            st[c] = {k: min(table[v][k] for v in cloud.vms if k in table[v]) for k in keys}
+        return cls(epoch, dict(counts), dict(prices), st, dict(rtt_min_s), tokens_per_demand, **kw)
+
+    def stage_s(self, domain: str, stage) -> float:
+        kind = stage_class(stage)
+        if kind == "device":
+            return stage.computational_demand * self.device_s_per_demand
+        if kind == "light":
+            return stage.computational_demand * self.light_s_per_demand
+        return self.stage_table[domain][stage_key(stage, self.tokens_per_demand)]
+
+    def latency_ms(self, route: Route, request) -> float:
+        """Estimated critical path plus RTT minimum; an unprobed hop is infinite."""
+        dag = TEMPLATES[request.template]()
+        rtt = defaultdict(lambda: math.inf, self.rtt_min_s)
+        return 1000 * (critical_path_s(dag, route, request.origin, self.stage_s) + route_rtt_s(route, request.origin, rtt))
+
+    def menu(self, request, routes: list[Route]) -> list[Route]:
+        """The snapshot menu R_i: routes that meet the deadline at the tick-k estimates."""
+        return [r for r in routes if self.latency_ms(r, request) <= request.deadline_ms]
+
+
+class Allocator(Protocol):
+    def allocate(self, view: EpochView) -> dict[str, Route | None]: ...
+
+
+class PostedAllocator:
+    """Cheapest route with room on the snapshot menu (ties to lower RTT), if the value covers its price."""
+
+    def choose(self, request, menu: list[Route], view: EpochView,
+               uncapped: list[Route] = ()) -> tuple[Route | None, str | None]:
+        """``menu`` and ``uncapped`` are snapshot menus with and without the residency cap."""
+        room = lambda r: all(view.counts.get(b, 0) > 0 for b in r.blocks)
+        feasible = [r for r in menu if room(r)]
+        if not feasible:
+            if any(room(r) for r in uncapped if r not in menu):
+                return None, "sovereignty"
+            return None, "capacity" if menu else "deadline"
+        best = min(feasible, key=lambda r: (route_price(r, view.prices), view.latency_ms(r, request)))
+        if route_price(best, view.prices) > request.value:
+            return None, "priced_out"
+        return best, None

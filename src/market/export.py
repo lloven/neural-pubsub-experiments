@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from collections import Counter
 from typing import Iterable, Mapping
 
@@ -251,24 +252,31 @@ def _mixes(recipes: list[Counter], n: int):
 
 def cloud_count(res: Mapping[str, float], recipes: list[Counter], table: ServiceTable,
                 max_mixes: int = 2000) -> int:
-    """Largest N such that every mix of N pipelines packs on the pooled VMs.
+    """Largest N such that every mix of N pipelines packs on the pooled VMs (no time limit)."""
+    return cloud_count_flagged(res, recipes, table, max_mixes)[0]
+
+
+def cloud_count_flagged(res: Mapping[str, float], recipes: list[Counter], table: ServiceTable,
+                        max_mixes: int = 2000, time_budget_s: float | None = None) -> tuple[int, bool]:
+    """(count, exact): the largest certified N and whether N + 1 was refuted.
 
     Starts at the Any-Fit floor (certified for every mix), gallops up and then
     bisects; the predicate is down-closed, so the search is exact. A candidate
-    with more than ``max_mixes`` mixes counts as not certified: the result is
-    then the largest certified N within the mix budget and the fallback is
-    logged.
+    with more than ``max_mixes`` mixes, or one reached after ``time_budget_s``,
+    counts as not certified: the result is then the largest certified N and
+    the fallback is logged (exact = False).
     """
     recipes = _maximal(recipes)
     res = {v: max(0.0, x) for v, x in res.items()}
     n = anyfit_floor(res, recipes, table)
     if not recipes:
-        return 0
-    capped = []
+        return 0, True
+    deadline = math.inf if time_budget_s is None else time.perf_counter() + time_budget_s
+    capped = set()
 
     def ok(m: int) -> bool:
-        if math.comb(m + len(recipes) - 1, len(recipes) - 1) > max_mixes:
-            capped.append(m)
+        if math.comb(m + len(recipes) - 1, len(recipes) - 1) > max_mixes or time.perf_counter() >= deadline:
+            capped.add(m)
             return False
         return all(_mix_packs(res, y, table) for y in _mixes(recipes, m))
 
@@ -283,10 +291,11 @@ def cloud_count(res: Mapping[str, float], recipes: list[Counter], table: Service
             n = mid
         else:
             hi = mid
-    if capped and min(capped) == n + 1:
-        log.warning("cloud_count fallback: %d mixes at N=%d exceed %d; exporting %d",
-                    math.comb(n + len(recipes), len(recipes) - 1), n + 1, max_mixes, n)
-    return n
+    exact = n + 1 not in capped
+    if not exact:
+        log.warning("cloud_count fallback: N=%d not certified within %d mixes / %s s; exporting %d",
+                    n + 1, max_mixes, time_budget_s, n)
+    return n, exact
 
 
 def packs(budgets: list[float], items: list[list[float]]) -> bool:
@@ -326,6 +335,14 @@ def domain_export(domain: str, topology: Topology, capacity: Mapping[str, float]
                   recipes: Mapping[Block, list[Counter]], table: ServiceTable,
                   weights: tuple[float, float] = (1.0, 1.0), max_mixes: int = 2000) -> dict[Block, int]:
     """Counts per block of one domain at the tick, from C_v - O_v."""
+    return domain_export_flagged(domain, topology, capacity, ledger, recipes, table, weights, max_mixes)[0]
+
+
+def domain_export_flagged(domain: str, topology: Topology, capacity: Mapping[str, float], ledger: CommittedWork,
+                          recipes: Mapping[Block, list[Counter]], table: ServiceTable,
+                          weights: tuple[float, float] = (1.0, 1.0), max_mixes: int = 2000,
+                          time_budget_s: float | None = None) -> tuple[dict[Block, int], dict[Block, bool]]:
+    """(counts, exact) per block; edge counts are closed forms (always exact)."""
     if domain in topology.edges:
         vm = topology.edges[domain].vm
         r = residuals({vm: capacity[vm]}, ledger)[vm]
@@ -333,9 +350,9 @@ def domain_export(domain: str, topology: Topology, capacity: Mapping[str, float]
         eo = [recipe_seconds(x, table[vm]) for x in recipes.get((domain, "eo"), [])]
         n_cb, n_eo = split_export(r, cb, eo, weights)
         log.info("export %s residual_s=%.3f weights=%s cb=%d eo=%d", domain, r, weights, n_cb, n_eo)
-        return {(domain, "cb"): n_cb, (domain, "eo"): n_eo}
+        return {(domain, "cb"): n_cb, (domain, "eo"): n_eo}, {(domain, "cb"): True, (domain, "eo"): True}
     vms = topology.clouds[domain].vms
     res = residuals({v: capacity[v] for v in vms}, ledger)
-    n = cloud_count(res, recipes.get((domain, "all"), []), table, max_mixes)
-    log.info("export %s residuals_s=%s all=%d", domain, res, n)
-    return {(domain, "all"): n}
+    n, exact = cloud_count_flagged(res, recipes.get((domain, "all"), []), table, max_mixes, time_budget_s)
+    log.info("export %s residuals_s=%s all=%d exact=%s", domain, res, n, exact)
+    return {(domain, "all"): n}, {(domain, "all"): exact}

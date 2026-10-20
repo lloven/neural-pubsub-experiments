@@ -536,10 +536,10 @@ class Worker:
         return await backends.run(assignment, self.config, self._http_client)
 
     def _tick_epoch(self) -> None:
-        """Roll the work account over when the epoch index has advanced."""
+        """Start a fresh epoch account when the epoch index has advanced."""
         k = math.floor((time.time() - self.config.epoch_t0) / self.config.epoch_s)
         if k != self._epoch:
-            self._work.rollover()
+            self._work.start_epoch()
             self._epoch = k
 
     async def _run_endpoint(self, assignment: StageAssignment) -> None:
