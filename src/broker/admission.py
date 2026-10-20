@@ -91,6 +91,15 @@ class Fragment:
     epoch: int  # the event's epoch + 1
     after: tuple = ()  # the parent's stage ids the appended stages follow (R-1 condition 4: dispatched after them)
 
+    # the bid's fields, so batched allocators (CBBA) take a fragment as a task like a request
+    req_id = property(lambda self: self.request.req_id)
+    agent_id = property(lambda self: self.request.agent_id)
+    template = property(lambda self: self.request.template)
+    origin = property(lambda self: self.request.origin)
+    value = property(lambda self: self.request.value)
+    deadline_ms = property(lambda self: self.request.deadline_ms)
+    sovereign = property(lambda self: self.request.sovereign)
+
 
 def append_fragment(event, parent_route: Route, epoch: int, topology: Topology) -> Fragment:
     """The next-epoch request of an append event fired in ``epoch`` on an admitted parent."""

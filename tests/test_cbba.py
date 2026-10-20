@@ -257,3 +257,31 @@ def test_distributed_consensus_equals_central():
         r = got[a]
         assert (r.winners, r.bundles, r.rounds, r.converged) == (central.winners, central.bundles, central.rounds,
                                                                   central.converged), a
+
+
+# ------------------------------------------------------------ appends (V12 ruling 4: one-route fragment menus)
+
+
+def test_fragment_task_bids_on_its_one_route_menu():
+    import dataclasses
+
+    from src.broker import admission as adm
+    from src.workload.schedules import DynamicEvent
+
+    hosts, view, _ = federation()
+    dag = routes.TEMPLATES["cqi_chain"]()
+    last = dag.get_stage("smo_report")
+    new = dataclasses.replace(last, id="smo_report_app", metadata=dict(last.metadata))
+    fr = dataclasses.replace(offered("p.a", value=5.0), parent_id="p")
+    parent = next(r for r in routes.admissible_routes(offered("p"), TOPO) if r.edge == "E1")
+    frag = adm.append_fragment(DynamicEvent("append", 0.0, stages=(new,), after=("smo_report",), fragment=fr),
+                               parent, -1, TOPO)  # bid in epoch 0
+    alloc = cb.CbbaAllocator(TOPO)
+    assert alloc.menu(view, frag) == [frag.route]
+    c0 = hosts["C"].budget[("C", "all")]
+    clr = alloc.clear(batch(view, [frag, offered("b", template="ran_entangled", origin="E2", value=3.0)]), hosts)
+    by = {d.req_id: d for d in clr.decisions}
+    assert by["p.a"].route_id == "cqi_chain/E1/E1/frag" and set(by["p.a"].stage_vms) == {"smo_report_app"}
+    assert alloc.last.winners["p.a"] == "E1"  # only the parent's edge agent holds the fragment's route
+    assert hosts["C"].budget[("C", "all")] == c0 - 1 and "p.a" in hosts["C"].live[("C", "all")]
+    assert by["b"].route_id == "ran_entangled/E2/E2/eo"

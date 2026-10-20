@@ -163,6 +163,13 @@ def _req(item):
     return item.request if isinstance(item, adm.Fragment) else item
 
 
+def _remaining(item, waited_ms: float):
+    """The item with its remaining deadline after a batching wait (a fragment's request carries it)."""
+    req = _req(item)
+    req = dataclasses.replace(req, deadline_ms=req.deadline_ms - waited_ms)
+    return dataclasses.replace(item, request=req) if isinstance(item, adm.Fragment) else req
+
+
 # ------------------------------------------------------------------ config
 
 
@@ -584,8 +591,6 @@ class DomainBroker:
                 return {"status": "refused", "revoked": False}
             r = await self._revoke_at(dom, req_id, ev.stage_id)
             return {"status": "applied", "revoked": r}
-        if self.flags.allocator == "cbba":
-            return {"status": "refused", "reason": "CBBA appends are not wired"}
         frag = adm.append_fragment(ev, p.route, self.host.epoch, self.topology)
         tick = frag.epoch + (1 if self.flags.allocator in BATCHED else 0)  # the tag its Reserve will carry
         leaf = frag.route.domains[0]
@@ -904,27 +909,23 @@ class DomainBroker:
             return
         t_clear = self.config.clock.start(k + 1)
         held = self.ingress.take(k)
-        frags = [h for h in held if isinstance(h.request, adm.Fragment)]
-        held = [h for h in held if not isinstance(h.request, adm.Fragment)]
-        if frags:  # ponytail: CBBA appends (one-route menu) are not wired; refused at /v2/submit, so none here
-            log.warning("%s: %d fragments under CBBA dropped", self.domain, len(frags))
-        own = [dataclasses.replace(h.request, deadline_ms=h.request.deadline_ms - 1000 * (t_clear - h.t_arrival))
-               for h in held]
+        own = [_remaining(h.request, 1000 * (t_clear - h.t_arrival)) for h in held]
         try:
             clr, view, alloc = await self._thread(self._cbba_sync, k, own)
             decided = {d.req_id: d for d in clr.decisions}
         except (TimeoutError, httpx.HTTPError) as exc:
             log.warning("%s: CBBA for epoch %d failed: %s", self.domain, k, exc)
             view, alloc, decided = self.view(epoch=k + 1), self._cbba_allocator(), {}
-        for h, req in zip(held, own):
-            probe = adm._probe(req, None, h.t_arrival, h.request.deadline_ms)
-            menu = alloc.menu(view, req)
+        for h, item in zip(held, own):
+            frag = item if isinstance(item, adm.Fragment) else None
+            probe = adm._probe(_req(item), frag, h.t_arrival, h.request.deadline_ms)
+            menu = alloc.menu(view, item)
             arrival = dataclasses.replace(probe, menu=[adm.MenuEntry(adm.route_id(r), r.blocks) for r in menu])
-            d = decided.get(req.req_id) or adm.Decision(req.req_id, None, None, None, "capacity")
+            d = decided.get(item.req_id) or adm.Decision(item.req_id, None, None, None, "capacity")
             d = dataclasses.replace(d, peer_export_age_ms=self.peer_ages_ms())
             self._log_decision(arrival, d)
             if d.route_id is not None:
-                self._launch(req, route_of(d.route_id, self.topology), d.stage_vms)
+                self._launch(item, frag.route if frag else route_of(d.route_id, self.topology), d.stage_vms)
 
     def _cbba_allocator(self):
         from src.market.cbba import CbbaAllocator
@@ -934,8 +935,8 @@ class DomainBroker:
                              gov0=self.flags.gov0, fed0=self.flags.fed0)
 
     def _cbba_sync(self, k: int, own: list):
-        tasks = self._cbba_exchange(k, "tasks", [enc_request(r) for r in own])
-        reqs = sorted((dec_request(x) for xs in tasks.values() for x in xs), key=lambda r: r.req_id)
+        tasks = self._cbba_exchange(k, "tasks", [enc_item(r) for r in own])
+        reqs = sorted((dec_item(x) for xs in tasks.values() for x in xs), key=lambda r: r.req_id)
         view = dataclasses.replace(self.view(epoch=k + 1), bids=tuple(reqs))
         alloc = self._cbba_allocator()
 

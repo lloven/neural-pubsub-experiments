@@ -47,6 +47,11 @@ from src.measurement.epoch_log import Decision
 DEFAULT_MAX_ROUNDS = 10
 
 
+def _is_fragment(task) -> bool:
+    """An append's ``admission.Fragment`` (admission imports this module, so no isinstance)."""
+    return hasattr(task, "parent_route")
+
+
 @dataclass(frozen=True)
 class CbbaResult:
     winners: dict  # task -> agent or None
@@ -142,10 +147,14 @@ class CbbaAllocator:
         self.last: CbbaResult | None = None
 
     def menu(self, view: EpochView, request) -> list[Route]:
+        if _is_fragment(request):  # an append: its one route, caps and switches do not change it (V12 ruling 4)
+            return view.menu(request, [request.route])
         return view.menu(request, admissible_routes(request, self.topology, gov0=self.gov0, fed0=self.fed0))
 
     def edge_s(self, view: EpochView, edge: str, request) -> float:
-        """Service seconds request i puts on ``edge``'s VM (its edge-tier stages)."""
+        """Service seconds request i puts on ``edge``'s VM (its edge-tier stages; a fragment's, if its leaf is ``edge``)."""
+        if _is_fragment(request):
+            return sum(view.stage_s(edge, s) for s in request.stages) if request.route.domains[0] == edge else 0.0
         dag = TEMPLATES[request.template]()
         return sum(view.stage_s(edge, dag.get_stage(s)) for s in tier_segments(dag)["edge"])
 
@@ -217,7 +226,9 @@ class CbbaAllocator:
                 route = self._route(view, req, res.winners[req.req_id])
                 if route is None or (me is not None and req.origin != me):
                     continue
-                vms, fail = reserve_route(route, req.req_id, view.epoch, hosts, _route_stages(route, req, None), req)
+                frag = req if _is_fragment(req) else None
+                vms, fail = reserve_route(route, req.req_id, view.epoch, hosts, _route_stages(route, req, frag),
+                                          frag.request if frag else req)
                 outcome[req.req_id] = (route.edge, fail is None, fail, vms)
             if share is not None:
                 outcome = share(passes, outcome)
@@ -244,5 +255,7 @@ class CbbaAllocator:
     def _reason(self, view, request) -> str:
         if self.menu(view, request):
             return "capacity"
+        if _is_fragment(request):
+            return "deadline"
         uncapped = view.menu(request, admissible_routes(request, self.topology, gov0=True, fed0=self.fed0))
         return "sovereignty" if uncapped else "deadline"
