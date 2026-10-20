@@ -27,7 +27,11 @@ from tests.federation_http import URL, VM_OF_WORKER, Fed, drive, offered
 from tests.test_export import TPD, _table
 from tests.test_route_admission import CAP, RTT, TOPO, Clock
 
-SL = Flags(arm="SL")
+SL = Flags(arm="SL2")  # ARM=SL2: the v2 stage-level arm; ARM=SL is the development-only v1 path
+
+
+def test_arm_names():
+    assert SL.sl and not Flags(arm="SL").sl and Flags.from_env({"ARM": "SL2"}).sl
 
 
 @pytest.fixture(autouse=True)
