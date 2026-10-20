@@ -214,3 +214,75 @@ def test_exa_line_merged_and_w_exa_equals_w_star_p(tmp_path):
         assert r.arm == "EXA" and r.failures == [], r.failures
         assert r.w_dep == pytest.approx(r.w_p) and r.w_p <= r.w_f + 1e-9
     assert totals["w_dep"] > 0
+
+
+# ------------------------------------------------ rulings after V8 (2), (5), (6)
+
+
+def test_replay_reads_tokens_per_demand_and_curve_sha_from_manifest(tmp_path):
+    from src.measurement import epoch_log as el
+
+    logged_run(tmp_path, cap=CAP, epochs=2)
+    curve = tmp_path / "vm1.json"
+    curve.write_text("{}")
+    el.write_manifest(tmp_path, el.record_run_inference({}, tokens_per_demand=TPD, service_curves={"vm1": curve}))
+    _, totals = replay.replay_run(tmp_path)
+    assert totals["tokens_per_demand"] == TPD
+    assert totals["service_curve_sha256"] == el.read_manifest(tmp_path)["service_curve_sha256"]
+    assert replay.main([str(tmp_path)]) == 0
+    el.write_manifest(tmp_path, {**el.read_manifest(tmp_path), "tokens_per_demand": 2 * TPD})
+    _, over = replay.replay_run(tmp_path, tokens_per_demand=TPD)  # the CLI flag only overrides
+    assert over["tokens_per_demand"] == TPD
+    bare = tmp_path / "bare"
+    logged_run(bare, cap=CAP, epochs=1)
+    with pytest.raises(ValueError, match="tokens_per_demand"):
+        replay.replay_run(bare)
+
+
+def test_v1_overcommit_flags_epochs_whose_v1_set_does_not_pack(tmp_path):
+    # C's two VMs hold 0.05 thread-s each: v1's summed scalar (0.1 s) admits a cloud recipe of 0.078 s
+    # whose 0.052 s aggregate stage fits on neither VM. Edge pools are single rows and never flag.
+    logged_run(tmp_path / "tight", cap={"vm1": 1.5, "vm2": 1.5, "vm3": 0.05, "vm4": 0.05}, epochs=3, seed=2)
+    results, totals = replay.replay_run(tmp_path / "tight", tokens_per_demand=TPD)
+    cb = [r for r in results if any(a.template != "ran_entangled" for h in replay.load_epochs(tmp_path / "tight")[r.epoch].hosts.values() for a in h.arrivals)]
+    assert cb and all(r.v1_overcommit for r in cb)
+    assert totals["v1_overcommit_epochs"] == sum(r.v1_overcommit for r in results) > 0
+    logged_run(tmp_path / "roomy", cap={v: 50.0 for v in CAP}, epochs=3, seed=2)
+    results, totals = replay.replay_run(tmp_path / "roomy", tokens_per_demand=TPD)
+    assert totals["v1_overcommit_epochs"] == 0
+
+
+def test_v1_set_admits_in_arrival_order_within_the_scalar(tmp_path):
+    logged_run(tmp_path, cap={"vm1": 0.6, "vm2": 0.0, "vm3": 1.0, "vm4": 1.0}, epochs=1, per_epoch=6, seed=4)
+    (ep,) = replay.load_epochs(tmp_path)
+    arrivals = sorted((a for h in ep.hosts.values() for a in h.arrivals), key=lambda a: a.t_arrival)
+    chosen = replay.v1_admitted(arrivals, ep.hosts, TPD)
+    used = {}
+    for a in arrivals:
+        r = chosen.get(a.req_id)
+        if r is None:
+            continue
+        for dom, rec in replay.route_recipes(replay.route_of(next(m for m in a.menu if m.route_id == r)), a, TPD).items():
+            used[dom] = used.get(dom, 0.0) + sum(n * min(ep.hosts[dom].service_s[v][k] for v in ep.hosts[dom].capacity_s)
+                                                 for k, n in rec.items())
+    for dom, s in used.items():
+        assert s <= sum(ep.hosts[dom].residuals_s.values()) + 1e-9
+    assert chosen  # not vacuous
+
+
+def test_staleness_split_by_price_age(tmp_path):
+    logged_run(tmp_path, cap=CAP, epochs=2)
+    ep = replay.load_epochs(tmp_path)[0]
+    r = replay.replay_epoch(ep, TPD)
+    assert sum(r.staleness_by_age.values()) == pytest.approx(r.staleness) == pytest.approx(0.0)
+    # Doctor epoch 0: E1's admissions became rejections taken on 1.5 s old prices.
+    e1 = ep.hosts["E1"]
+    lost = {d.req_id for d in e1.decisions if d.route_id}
+    assert lost
+    stale = [dataclasses.replace(d, route_id=None, price_paid=None, reject_reason="priced_out", price_age_ms=1500.0)
+             if d.req_id in lost else d for d in e1.decisions]
+    r2 = replay.replay_epoch(dataclasses.replace(ep, hosts={**ep.hosts, "E1": dataclasses.replace(e1, decisions=stale)}), TPD)
+    assert r2.staleness > 0
+    assert r2.staleness_by_age == pytest.approx({"1000-2000": r2.staleness})
+    _, totals = replay.replay_run(tmp_path, tokens_per_demand=TPD)
+    assert sum(totals["staleness_by_price_age_ms"].values()) == pytest.approx(totals["staleness"])

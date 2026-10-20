@@ -215,3 +215,15 @@ def test_tick_logs_cloud_count_budget_and_exact_flag():
     assert rec.export_exact == {("C", "all"): False}
     assert rec.export[("C", "all")] == export.anyfit_floor(
         rec.residuals_s, export.block_recipes(TOPO, routes.TEMPLATES, TPD)[("C", "all")], _table())
+
+
+def test_every_decision_logs_price_age():
+    # Ruling after V8 (6): the age of the snapshot prices a decision used, so staleness splits by price age.
+    clock = Clock()
+    hosts, view, _ = federation(clock=clock)
+    clock.t += 0.3
+    _, ok = hosts["E1"].admit(offered("r1"), view, hosts)
+    clock.t += 0.2
+    _, late = hosts["E1"].admit(offered("r2", deadline_ms=1.0), view, hosts)
+    assert ok.route_id is not None and ok.price_age_ms == pytest.approx(300.0)
+    assert late.reject_reason == "deadline" and late.price_age_ms == pytest.approx(500.0)

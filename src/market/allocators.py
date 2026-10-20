@@ -38,6 +38,7 @@ class EpochView:
     light_s_per_demand: float = DEFAULT_LIGHT_S_PER_DEMAND
     device_s_per_demand: float = DEFAULT_LIGHT_S_PER_DEMAND
     export_age_ms: dict[str, float] = field(default_factory=dict)
+    price_t: dict[str, float] = field(default_factory=dict)  # domain -> tick time of its snapshot prices
     bids: tuple = ()  # batched arms (EXA, CBBA): the epoch's requests
 
     @classmethod
@@ -60,10 +61,21 @@ class EpochView:
         return self.stage_table[domain][stage_key(stage, self.tokens_per_demand)]
 
     def latency_ms(self, route: Route, request) -> float:
-        """Estimated critical path plus RTT minimum; an unprobed hop is infinite."""
+        """Estimated critical path plus RTT minimum; an unprobed hop is infinite.
+
+        A fragment route runs ``request.stages`` in its leaf's domain right after the
+        parent's last market stage there, so it has no hand-off RTT (V7 ruling 3).
+        """
+        if route.kind == "frag":
+            return 1000 * sum(self.stage_s(route.domains[-1], s) for s in request.stages)
         dag = TEMPLATES[request.template]()
         rtt = defaultdict(lambda: math.inf, self.rtt_min_s)
         return 1000 * (critical_path_s(dag, route, request.origin, self.stage_s) + route_rtt_s(route, request.origin, rtt))
+
+    def price_age_ms(self, domains, now: float) -> float | None:
+        """Age at ``now`` of the oldest snapshot price among ``domains`` (all, if none of them is known)."""
+        ts = [self.price_t[d] for d in domains if d in self.price_t] or list(self.price_t.values())
+        return 1000 * (now - min(ts)) if ts else None
 
     def menu(self, request, routes: list[Route]) -> list[Route]:
         """The snapshot menu R_i: routes that meet the deadline at the tick-k estimates."""

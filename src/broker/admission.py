@@ -15,6 +15,16 @@ epoch's tick. A Reserve whose tag is not the host's epoch is refused with
 The origin edge broker coordinates (``DomainHost.admit``): snapshot menu,
 posted choice, then Reserve on every block of the route (edge first, then C)
 and Commit all, or Abort every hold taken: the route is ONE item (13 B-1).
+
+Dynamic workflows (V9; F-3; 16 sections 2-3). An append (``append_fragment``)
+is a new request bid in the epoch after its event, with a one-route menu in
+the parent's nested family (a C-only leaf for a cloud-bound parent, the parent
+edge's edge-only block for ran-entangled); its explicit stage list is its
+recipe, which enters the leaf's recipe set at that tick. No edge-only parent
+becomes cloud-bound. A revocation (``revoke_stage``) skips one remaining
+stage (``skip_stage``: its successors take its predecessor's output); the
+stage leaves O_v at once, the slot stays held, the epoch budget does not move,
+and the release is logged on the next tick's line.
 """
 
 from __future__ import annotations
@@ -37,9 +47,11 @@ from src.market.export import (
     stage_key,
 )
 from src.market.pricing import DEFAULT_MAX_FACTOR, block_price, route_price, unit_cost
-from src.market.routes import TEMPLATES, Block, Route, Topology, admissible_routes, stage_class
+from src.market.export import block_recipes
+from src.market.routes import TEMPLATES, TIER_OF_DOMAIN, Block, Route, Topology, admissible_routes, stage_class
 from src.measurement.epoch_clock import EPOCH_SKEW
 from src.measurement.epoch_log import Arrival, Decision, EpochRecord, MenuEntry
+from src.pipeline.dag import Edge, PipelineDAG
 
 CLOUD_COUNT_BUDGET_S = 0.15  # 12-PLAN V4 ruling: per tick
 DEFAULT_TTL_S = 0.5
@@ -47,6 +59,77 @@ DEFAULT_TTL_S = 0.5
 
 def route_id(route: Route) -> str:
     return "/".join(route.key)
+
+
+# ------------------------------------------------------------ dynamic workflows (V9)
+
+
+@dataclass(frozen=True)
+class Fragment:
+    """An append: ``request`` (the W5 fragment request) buys ``stages`` on ``route`` in ``epoch``."""
+
+    request: object
+    parent_route: Route
+    route: Route
+    stages: tuple
+    epoch: int  # the event's epoch + 1
+
+
+def append_fragment(event, parent_route: Route, epoch: int, topology: Topology) -> Fragment:
+    """The next-epoch request of an append event fired in ``epoch`` on an admitted parent."""
+    if event.kind != "append":
+        raise ValueError(f"not an append: {event.kind!r}")
+    (route,) = admissible_routes(event.fragment, topology, fragment=parent_route)
+    tier = "cloud" if route.blocks[0][0] in topology.clouds else "edge"
+    off = [s.id for s in event.stages if TIER_OF_DOMAIN[s.metadata["domain"]] != tier]
+    if off:
+        raise ValueError(f"stages {off} are not in the {tier} tier of leaf {route.blocks[0]}: "
+                         "no edge-only parent becomes cloud-bound")
+    return Fragment(event.fragment, parent_route, route, tuple(event.stages), epoch + 1)
+
+
+def skip_stage(dag: PipelineDAG, stage_id: str) -> PipelineDAG:
+    """The DAG with ``stage_id`` skipped: each successor takes each predecessor's output."""
+    out = PipelineDAG(value_budget=dag.value_budget)
+    for sid, s in dag.stages.items():
+        if sid != stage_id:
+            out.add_stage(s)
+    for e in dag.edges:
+        if stage_id not in (e.source_id, e.target_id):
+            out.add_edge(e)
+    for q in dag.successors(stage_id):
+        for p in dag.predecessors(stage_id):
+            if out.get_edge(p, q) is None:
+                out.add_edge(Edge(p, q, dag.get_edge(stage_id, q).latency_bound))
+    return out
+
+
+def revoke_stage(hosts: Mapping[str, "DomainHost"], req_id: str, stage_id: str) -> bool:
+    """Revoke one committed, not yet completed stage at whichever host holds it."""
+    return any(h.revoke(req_id, stage_id) for h in hosts.values())
+
+
+def _probe(request, frag: Fragment | None, t_arrival: float, deadline_orig_ms: float | None = None) -> Arrival:
+    """The logged arrival with an empty menu; menus and the posted rule read it (a fragment carries its stages)."""
+    return Arrival(request.req_id, request.agent_id, request.template, request.origin, request.value,
+                   request.deadline_ms, request.sovereign, [], getattr(request, "parent_id", None),
+                   deadline_orig_ms, t_arrival, frag.stages if frag else None)
+
+
+def _route_stages(route: Route, request, frag: Fragment | None) -> dict[str, list]:
+    if frag is not None:
+        return {route.domains[0]: list(frag.stages)}
+    dag = TEMPLATES[request.template]()
+    return {d: [dag.get_stage(s) for s in ids] for d, ids in segments(dag, route)}
+
+
+def _unwrap(item, epoch: int):
+    """(request, fragment or None); a fragment is bid only in its own epoch."""
+    if not isinstance(item, Fragment):
+        return item, None
+    if item.epoch != epoch:
+        raise ValueError(f"fragment {item.request.req_id} is bid in epoch {item.epoch}, not {epoch}")
+    return item.request, item
 
 
 @dataclass
@@ -78,7 +161,9 @@ class DomainHost:
         self.live: dict[Block, set] = {b: set() for b in self.blocks}
         self._holds: dict[str, _Hold] = {}
         self._ids = itertools.count()
+        self._released: list[dict] = []  # revocations since the last tick
         self.epoch: int | None = None
+        self.t_tick: float | None = None
         self.counts: dict[Block, int] = {}
         self.budget: dict[Block, int] = {}
         self.prices: dict[Block, float] = {}
@@ -86,21 +171,29 @@ class DomainHost:
 
     # ------------------------------------------------------------------ tick
 
-    def tick(self, epoch: int, weights: tuple[float, float] = (1.0, 1.0)) -> EpochRecord:
+    def tick(self, epoch: int, weights: tuple[float, float] = (1.0, 1.0), fragments=()) -> EpochRecord:
+        """``fragments``: the epoch's pending appends; those on this host's blocks join the recipe sets."""
         self._holds.clear()  # never restored into the new budget
         self._s = {v: dict(self.table[v]) for v in self.vms}
-        counts, exact = domain_export_flagged(self.domain, self.topology, self.capacity, self.work, self.recipes,
+        recipes = {b: list(r) for b, r in self.recipes.items()}
+        for b, rs in block_recipes(self.topology, {}, self.tpd, [(f.route, f.stages) for f in fragments]).items():
+            if b in self.blocks:
+                recipes[b] = recipes.get(b, []) + [r for r in rs if r not in recipes.get(b, [])]
+        counts, exact = domain_export_flagged(self.domain, self.topology, self.capacity, self.work, recipes,
                                               self._s, weights, time_budget_s=self.count_budget_s)
         used = {b: len(self.live[b]) for b in self.blocks}
         full = {b: used[b] + counts[b] for b in self.blocks}  # the export is net of committed work (R-4)
-        prices = {b: block_price(unit_cost(self.recipes.get(b, []), self._s, self.vms), used[b], full[b],
+        prices = {b: block_price(unit_cost(recipes.get(b, []), self._s, self.vms), used[b], full[b],
                                  self.onset, self.max_factor) for b in self.blocks}
+        released, self._released = self._released, []
         self.epoch, self.counts, self.budget, self.prices = epoch, counts, dict(counts), prices
+        self.t_tick = self.now()
         return EpochRecord(
-            run_id=self.run_id, domain=self.domain, epoch=epoch, t_tick=self.now(), epoch_s=self.epoch_s,
+            run_id=self.run_id, domain=self.domain, epoch=epoch, t_tick=self.t_tick, epoch_s=self.epoch_s,
             capacity_s=dict(self.capacity), outstanding_s={v: self.work.outstanding(v) for v in self.vms},
-            residuals_s=residuals(self.capacity, self.work), service_s=self._s, recipes=self.recipes,
-            export=counts, full=full, prices=prices, used=used, export_exact=exact, weights=tuple(weights))
+            residuals_s=residuals(self.capacity, self.work), service_s=self._s, recipes=recipes,
+            export=counts, full=full, prices=prices, used=used, export_exact=exact, weights=tuple(weights),
+            releases=released)
 
     # ------------------------------------------------------------ two phase
 
@@ -165,27 +258,42 @@ class DomainHost:
     def complete_stage(self, req_id: str, stage_id: str) -> None:
         self.work.remove(req_id, stage_id)
 
+    def revoke(self, req_id: str, stage_id: str) -> bool:
+        """Skip a committed stage: it leaves O_v now; the slot and the epoch budget stay (F-1, R-4).
+
+        False if this host holds no such open stage (completed, never committed, or elsewhere).
+        """
+        try:
+            self.work.revoke(req_id, stage_id)
+        except KeyError:
+            return False
+        self._released.append({"req_id": req_id, "stage_id": stage_id, "kind": "revoke", "t": self.now()})
+        return True
+
     # --------------------------------------------------------- coordinator
 
     def admit(self, request, view: EpochView, hosts: Mapping[str, "DomainHost"], *, gov0: bool = False,
               fed0: bool = False, allocator: PostedAllocator | None = None) -> tuple[Arrival, Decision]:
-        """Posted admission of one arrival at its origin edge, under the view's epoch tag."""
+        """Posted admission of one arrival (a request or a ``Fragment``) at its origin edge, under the view's tag."""
+        request, frag = _unwrap(request, view.epoch)
         if request.origin != self.domain:
             raise ValueError(f"{request.req_id} originates at {request.origin}, not {self.domain}")
-        menu = view.menu(request, admissible_routes(request, self.topology, gov0=gov0, fed0=fed0))
-        uncapped = view.menu(request, admissible_routes(request, self.topology, gov0=True, fed0=fed0))
-        arrival = Arrival(request.req_id, request.agent_id, request.template, request.origin, request.value,
-                          request.deadline_ms, request.sovereign, [MenuEntry(route_id(r), r.blocks) for r in menu],
-                          getattr(request, "parent_id", None), t_arrival=self.now())
-        route, why = (allocator or PostedAllocator()).choose(request, menu, view, uncapped)
+        probe = _probe(request, frag, self.now())
+        if frag is not None:  # one route; caps and switches do not change it
+            menu = uncapped = view.menu(probe, [frag.route])
+        else:
+            menu = view.menu(probe, admissible_routes(request, self.topology, gov0=gov0, fed0=fed0))
+            uncapped = view.menu(probe, admissible_routes(request, self.topology, gov0=True, fed0=fed0))
+        arrival = dataclasses.replace(probe, menu=[MenuEntry(route_id(r), r.blocks) for r in menu])
+        route, why = (allocator or PostedAllocator()).choose(probe, menu, view, uncapped)
+        age = view.price_age_ms(route.domains if route else {b[0] for r in menu for b in r.blocks}, self.now())
         if route is not None:
-            dag = TEMPLATES[request.template]()
-            stages = {d: [dag.get_stage(s) for s in ids] for d, ids in segments(dag, route)}
+            stages = _route_stages(route, request, frag)
             stage_vms, why = reserve_route(route, request.req_id, view.epoch, hosts, stages)
             if why is None:
                 return arrival, Decision(request.req_id, route_id(route), route_price(route, view.prices), None, None,
-                                         stage_vms)
-        return arrival, Decision(request.req_id, None, None, None, why)
+                                         stage_vms, age)
+        return arrival, Decision(request.req_id, None, None, None, why, price_age_ms=age)
 
 
 def reserve_route(route: Route, req_id: str, epoch: int, hosts: Mapping[str, DomainHost],
@@ -217,6 +325,7 @@ def epoch_view(hosts: Mapping[str, DomainHost], topology: Topology, table: Servi
         raise ValueError(f"hosts are in different epochs: {sorted(epochs)}")
     counts = {b: n for h in hosts.values() for b, n in h.counts.items()}
     prices = {b: p for h in hosts.values() for b, p in h.prices.items()}
+    kw.setdefault("price_t", {d: h.t_tick for d, h in hosts.items()})
     return EpochView.snapshot(epochs.pop(), counts, prices, topology, table, rtt_min_s, tokens_per_demand, **kw)
 
 
@@ -298,37 +407,38 @@ async def exact_clear(epoch: int, held: list[HeldArrival], hosts: Mapping[str, D
     tag = epoch + 1
     ready = await await_tick(hosts, tag, exa_wait_s(delta_s) if wait_s is None else wait_s, poll_s)
     counts = {b: (h.counts[b] if d in ready else 0) for d, h in hosts.items() for b in h.blocks}
-    view = EpochView.snapshot(tag, counts, {b: 0.0 for b in counts}, topology, table, rtt_min_s, tokens_per_demand)
+    view = EpochView.snapshot(tag, counts, {b: 0.0 for b in counts}, topology, table, rtt_min_s, tokens_per_demand,
+                              price_t={d: hosts[d].t_tick for d in ready})
     t_clear = now()
     arrivals, bids, why = [], [], {}
     room = lambda x: all(counts.get(b, 0) > 0 for b in x.blocks)
-    for h in held:
-        r = dataclasses.replace(h.request, deadline_ms=h.request.deadline_ms - 1000 * (t_clear - h.t_arrival))
-        menu = view.menu(r, admissible_routes(r, topology, gov0=gov0, fed0=fed0))
-        arrivals.append(Arrival(r.req_id, r.agent_id, r.template, r.origin, r.value, r.deadline_ms, r.sovereign,
-                                [MenuEntry(route_id(x), x.blocks) for x in menu], getattr(r, "parent_id", None),
-                                h.request.deadline_ms, h.t_arrival))
+    items = [_unwrap(h.request, epoch) for h in held]
+    for h, (req, frag) in zip(held, items):
+        r = dataclasses.replace(req, deadline_ms=req.deadline_ms - 1000 * (t_clear - h.t_arrival))
+        probe = _probe(r, frag, h.t_arrival, req.deadline_ms)
+        offer = [frag.route] if frag else admissible_routes(r, topology, gov0=gov0, fed0=fed0)
+        menu = view.menu(probe, offer)
+        arrivals.append(dataclasses.replace(probe, menu=[MenuEntry(route_id(x), x.blocks) for x in menu]))
         bids.append(exact.Bid(r.req_id, r.agent_id, r.value, tuple(menu)))
         if not menu:
-            uncapped = view.menu(r, admissible_routes(r, topology, gov0=True, fed0=fed0))
+            uncapped = [] if frag else view.menu(probe, admissible_routes(r, topology, gov0=True, fed0=fed0))
             why[r.req_id] = "sovereignty" if any(room(x) for x in uncapped) else "deadline"
         else:
             why[r.req_id] = "priced_out" if any(room(x) for x in menu) else "capacity"
     alloc = exact.solve_welfare(bids, counts)
     pay = exact.vcg_payments(bids, counts, alloc)
     decisions, charged = [], {}
-    for h, bid in zip(held, bids):
+    for (req, frag), bid in zip(items, bids):
         route = alloc.routes[bid.req_id]
+        age = view.price_age_ms(route.domains if route else {b[0] for r in bid.routes for b in r.blocks}, now())
         if route is None:
-            decisions.append(Decision(bid.req_id, None, None, None, why[bid.req_id]))
+            decisions.append(Decision(bid.req_id, None, None, None, why[bid.req_id], price_age_ms=age))
             continue
-        dag = TEMPLATES[h.request.template]()
-        stages = {d: [dag.get_stage(s) for s in ids] for d, ids in segments(dag, route)}
-        stage_vms, fail = reserve_route(route, bid.req_id, tag, hosts, stages)
+        stage_vms, fail = reserve_route(route, bid.req_id, tag, hosts, _route_stages(route, req, frag))
         if fail is not None:
-            decisions.append(Decision(bid.req_id, None, None, None, fail))
+            decisions.append(Decision(bid.req_id, None, None, None, fail, price_age_ms=age))
             continue
         charged[bid.agent_id] = pay[bid.agent_id]  # VCG is per agent: logged once, on the record
-        decisions.append(Decision(bid.req_id, route_id(route), None, None, None, stage_vms))
+        decisions.append(Decision(bid.req_id, route_id(route), None, None, None, stage_vms, age))
     return ExactClearing(tag, ready, t_clear, arrivals, decisions, alloc.prices, alloc.welfare, alloc.integral,
                          alloc.solver, charged)

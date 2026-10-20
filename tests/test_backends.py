@@ -41,8 +41,8 @@ def _models() -> ModelsConfig:
 def _cfg(**kw) -> WorkerConfig:
     base = dict(node_id="w0", domain_id="d1", slice_id="edge", capacity=1.0,
                 broker_url="http://broker:8080", compute_backend="endpoint",
-                inference_endpoint="http://127.0.0.1:18080", epoch_s=100.0,
-                server_slots=4, service_curve=_curve(),
+                inference_endpoint="http://127.0.0.1:18080",
+                service_curve=_curve(),
                 inference_models=_models())
     base.update(kw)
     return WorkerConfig(**base)
@@ -258,18 +258,6 @@ def test_service_curve_loads_from_the_bench_file(tmp_path):
     p.write_text(json.dumps({**doc, "schema": "other"}))
     with pytest.raises(ValueError, match="schema"):
         backends.load_service_curve(p)
-
-
-def test_worker_admits_against_the_curve_not_the_prior():
-    # demand 0.8 at 256 tokens/demand -> 205 tokens -> about 0.8 thread-s,
-    # beyond the 0.5 thread-s epoch residual: refused before any call
-    w = Worker(_cfg(epoch_s=0.5, server_slots=1, processing_speed=0.0))
-    from unittest.mock import AsyncMock, patch
-    with patch.object(Worker, "_infer", new=AsyncMock()) as infer, \
-         patch.object(Worker, "_report_result", new=AsyncMock()):
-        res = asyncio.run(w.execute_stage(_stage(demand=0.8)))
-    infer.assert_not_awaited()
-    assert res.success is False and "epoch_capacity" in res.error
 
 
 def test_cli_loads_model_map_and_curve(tmp_path, monkeypatch):

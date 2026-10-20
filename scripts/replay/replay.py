@@ -20,6 +20,15 @@ Identity: W*(F) - W_dep = exposure + rule + staleness, exposure = inner +
 certification. An EXA epoch has no posted rule: W_post is set to W_EXA, so its
 rule term is W*(P) - W_EXA (zero under V-1) and its staleness is zero.
 
+Staleness is split by price age: each request's share of W_post - W_dep
+is binned by the logged ``price_age_ms`` of its decision.
+
+v1 over-commitment (a disclosure measurement for the v1 defect rows): per
+epoch, admit arrivals in arrival order (each on its first menu route, origin
+edge first, that fits) while every domain's total seconds stay within v1's
+integrator scalar on the tick residuals; the epoch is flagged if that set
+does not pack on the residuals.
+
 Gates (instrument checks, reported per epoch, never findings): V-1 W_dep <=
 W*(P) <= W*(F), W_post <= W*(P), W*(P) <= W*(P exact) <= W*(F), W_EXA =
 W*(P) on EXA's clearing snapshot, greedy with a flow test equals the LP; V-2
@@ -27,7 +36,8 @@ the epoch's leaf family laminar and the LP vertex integral; V-6 per-block
 admissions within the count, the admitted mix packs on the tick residuals,
 logged counts within the exact count.
 
-Usage: ``python -m scripts.replay.replay RUN_DIR --tokens-per-demand X``.
+Usage: ``python -m scripts.replay.replay RUN_DIR [--tokens-per-demand X]``; the run
+manifest supplies tokens_per_demand and the service-curve sha256, the flag only overrides.
 """
 
 from __future__ import annotations
@@ -49,7 +59,8 @@ from src.market import exact
 from src.market.allocators import EpochView, PostedAllocator
 from src.market.export import cloud_count, stage_key
 from src.market.routes import TEMPLATES, Route, is_laminar, stage_class
-from src.measurement.epoch_log import Arrival, EpochRecord, MenuEntry, read_run
+from src.measurement.epoch_log import Arrival, EpochRecord, MenuEntry, read_manifest, read_run
+from scripts.replay.v1_integrator import composite_capacity
 
 TOL = 1e-6
 
@@ -75,11 +86,12 @@ def route_of(m: MenuEntry) -> Route:
     return Route(template, origin, edge, kind, tuple(m.blocks))
 
 
-def route_recipes(route: Route, template: str, tpd: float) -> dict[str, Counter]:
-    """Model-stage recipe per market domain on the route."""
+def route_recipes(route: Route, arrival: Arrival, tpd: float) -> dict[str, Counter]:
+    """Model-stage recipe per market domain on the route; a fragment's comes from its logged stage list."""
     if route.kind == "frag":
-        raise NotImplementedError("fragment recipes need the appended stage list (V9)")
-    dag = TEMPLATES[template]()
+        rec = Counter(stage_key(s, tpd) for s in arrival.stages if stage_class(s) == "model")
+        return {route.domains[0]: rec} if rec else {}
+    dag = TEMPLATES[arrival.template]()
     out = {}
     for dom, ids in segments(dag, route):
         rec = Counter(stage_key(s, tpd) for s in map(dag.get_stage, ids) if stage_class(s) == "model")
@@ -100,7 +112,7 @@ def w_star_f(arrivals: Sequence[Arrival], hosts: Mapping[str, EpochRecord], tpd:
     reqs = {a.req_id: i for i, a in enumerate(arrivals)}
     ys = []  # (col j, vm, key, n)
     for j, (a, r) in enumerate(cols):
-        for dom, rec in route_recipes(r, a.template, tpd).items():
+        for dom, rec in route_recipes(r, a, tpd).items():
             for k, n in rec.items():
                 ys.extend((j, (dom, v), k, n) for v in sorted(hosts[dom].capacity_s))
     nx, ny = len(cols), len(ys)
@@ -184,16 +196,58 @@ def _view(ep: Epoch, counts: Mapping, tpd: float) -> EpochView:
     return EpochView(ep.epoch, dict(counts), prices, table, rtt, tpd)
 
 
-def w_post(ep: Epoch, arrivals: Sequence[Arrival], counts: Mapping, tpd: float) -> float:
-    view, budget, rule, w = _view(ep, counts, tpd), dict(counts), PostedAllocator(), 0.0
-    order = sorted(arrivals, key=lambda a: math.inf if a.t_arrival is None else a.t_arrival)
-    for a in order:
+def _arrival_order(arrivals: Sequence[Arrival]) -> list[Arrival]:
+    return sorted(arrivals, key=lambda a: math.inf if a.t_arrival is None else a.t_arrival)
+
+
+def w_post(ep: Epoch, arrivals: Sequence[Arrival], counts: Mapping, tpd: float) -> tuple[float, set]:
+    """(welfare, admitted req ids) of the posted rule with fresh prices."""
+    view, budget, rule, won = _view(ep, counts, tpd), dict(counts), PostedAllocator(), set()
+    for a in _arrival_order(arrivals):
         r, _ = rule.choose(a, [route_of(m) for m in a.menu], view)
         if r is not None and all(budget.get(b, 0) > 0 for b in r.blocks):
             for b in r.blocks:
                 budget[b] -= 1
-            w += a.value
-    return w
+            won.add(a.req_id)
+    return sum(a.value for a in arrivals if a.req_id in won), won
+
+
+AGE_BINS_MS = (100.0, 500.0, 1000.0, 2000.0)
+
+
+def age_bin(age_ms: float | None) -> str:
+    if age_ms is None:
+        return "unknown"
+    lo = 0.0
+    for hi in AGE_BINS_MS:
+        if age_ms < hi:
+            return f"{lo:g}-{hi:g}"
+        lo = hi
+    return f"{lo:g}+"
+
+
+# ---------------------------------------------------------------- v1 over-commitment
+
+
+def v1_admitted(arrivals: Sequence[Arrival], hosts: Mapping[str, EpochRecord], tpd: float) -> dict[str, str]:
+    """req_id -> route_id admitted in arrival order while each domain's seconds stay within v1's scalar."""
+    s_hat = {d: {k: min(t[k] for t in h.service_s.values() if k in t) for k in set().union(*h.service_s.values())}
+             for d, h in hosts.items() if h.service_s}
+    used: dict[str, float] = defaultdict(float)
+    out = {}
+    for a in _arrival_order(arrivals):
+        menu = sorted((m for m in a.menu if all(b[0] in s_hat for b in m.blocks)),
+                      key=lambda m: route_of(m).edge != a.origin)  # v1 tried the local domain first
+        for m in menu:
+            rec = route_recipes(route_of(m), a, tpd)
+            secs = {d: sum(n * s_hat[d][k] for k, n in r.items()) for d, r in rec.items()}
+            if all(used[d] + x <= composite_capacity(list(hosts[d].residuals_s.values()), list(rec[d])) + TOL
+                   for d, x in secs.items()):
+                for d, x in secs.items():
+                    used[d] += x
+                out[a.req_id] = m.route_id
+                break
+    return out
 
 
 # ---------------------------------------------------------------- per epoch
@@ -212,6 +266,8 @@ class EpochResult:
     w_f_bracket: bool = False  # W*(F) hit the time cap: LP upper bracket
     w_f_solve_s: float = 0.0
     failures: list[str] = field(default_factory=list)
+    staleness_by_age: dict[str, float] = field(default_factory=dict)  # price-age bin -> share of W_post - W_dep
+    v1_overcommit: bool = False  # v1's scalar admits a set that does not pack
 
     exposure = property(lambda s: s.w_f - s.w_p)
     inner = property(lambda s: s.w_f - s.w_p_exact)
@@ -235,9 +291,17 @@ def replay_epoch(ep: Epoch, tpd: float, time_limit_s: float | None = None) -> Ep
     alloc = exact.solve_welfare(bids, counts)
     wp, wpx = alloc.welfare, exact.solve_welfare(bids, counts_x).welfare
     wdep = sum(value[r] for r in admitted)
-    wpost = wdep if line else w_post(ep, arrivals, counts, tpd)
+    wpost, post_won = (wdep, set(admitted)) if line else w_post(ep, arrivals, counts, tpd)
     res = EpochResult(ep.epoch, "EXA" if line else "DEP", wf, wp, wpx, wpost, wdep,
                       all(f for h in ep.hosts.values() for f in h.export_exact.values()), bracket, solve_s)
+    age = {d.req_id: d.price_age_ms for d in decisions}
+    for a in arrivals:
+        share = a.value * ((a.req_id in post_won) - (a.req_id in admitted))
+        if share:
+            k = age_bin(age.get(a.req_id))
+            res.staleness_by_age[k] = res.staleness_by_age.get(k, 0.0) + share
+    v1 = v1_admitted(arrivals, ep.hosts, tpd)
+    res.v1_overcommit = bool(v1) and w_star_f(arrivals, ep.hosts, tpd, fixed=v1)[0] is None
     fail = res.failures.append
 
     # V-1
@@ -282,11 +346,21 @@ def replay_epoch(ep: Epoch, tpd: float, time_limit_s: float | None = None) -> Ep
 SUMMED = ("w_f", "w_p", "w_p_exact", "w_post", "w_dep", "exposure", "inner", "certification", "rule", "staleness")
 
 
-def replay_run(run_dir, tokens_per_demand: float, time_limit_s: float | None = None):
-    """(per-epoch results, run totals)."""
-    results = [replay_epoch(ep, tokens_per_demand, time_limit_s) for ep in load_epochs(run_dir)]
+def replay_run(run_dir, tokens_per_demand: float | None = None, time_limit_s: float | None = None):
+    """(per-epoch results, run totals); tokens_per_demand defaults to the run manifest's."""
+    manifest = read_manifest(run_dir)
+    tpd = tokens_per_demand if tokens_per_demand is not None else manifest.get("tokens_per_demand")
+    if tpd is None:
+        raise ValueError(f"{run_dir}: no tokens_per_demand in the run manifest and none given")
+    results = [replay_epoch(ep, tpd, time_limit_s) for ep in load_epochs(run_dir)]
     totals = {k: sum(getattr(r, k) for r in results) for k in SUMMED}
+    by_age: dict[str, float] = defaultdict(float)
+    for r in results:
+        for k, x in r.staleness_by_age.items():
+            by_age[k] += x
     totals.update(
+        tokens_per_demand=tpd, service_curve_sha256=manifest.get("service_curve_sha256"),
+        staleness_by_price_age_ms=dict(by_age), v1_overcommit_epochs=sum(r.v1_overcommit for r in results),
         epochs=len(results), epochs_failed=sum(bool(r.failures) for r in results),
         gate_failures=dict(Counter(f.split()[0] for r in results for f in r.failures)),
         fallback_epochs=sum(not r.export_exact for r in results), w_f_brackets=sum(r.w_f_bracket for r in results),
@@ -297,7 +371,7 @@ def replay_run(run_dir, tokens_per_demand: float, time_limit_s: float | None = N
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("run_dir")
-    p.add_argument("--tokens-per-demand", type=float, required=True)
+    p.add_argument("--tokens-per-demand", type=float, default=None, help="override the run manifest's value")
     p.add_argument("--time-limit-s", type=float, default=None, help="W*(F) cap per epoch (LP bracket beyond)")
     a = p.parse_args(argv)
     results, totals = replay_run(a.run_dir, a.tokens_per_demand, a.time_limit_s)

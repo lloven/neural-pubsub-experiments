@@ -92,3 +92,40 @@ def test_exa_schema_fields_roundtrip(tmp_path):
     back = el.from_json(old)
     assert back.integral is None and back.solver is None and back.ready is None and back.t_clear is None
     assert back.vcg_payments == {} and back.arrivals[0].deadline_orig_ms is None
+
+
+def test_decision_price_age_and_fragment_stage_list_roundtrip(tmp_path):
+    """Rulings after V8 (4), (6): every decision logs price_age_ms; a fragment arrival logs its stage list."""
+    from src.pipeline.dag import Stage
+
+    stage = Stage("nrt_aggregate_app", "aggregate", 0.2, 1.0, metadata={"domain": "non-RT-RIC"})
+    frag = el.Arrival(req_id="q1.a", agent_id="q1", template="cqi_chain", origin="E1", value=0.3,
+                      deadline_ms=110.0, sovereign=False, menu=[el.MenuEntry("cqi_chain/E1/E1/frag", (("C", "all"),))],
+                      parent_id="q1", stages=(stage,))
+    rec = el.dataclasses.replace(
+        _record(), arrivals=[_record().arrivals[0], frag],
+        decisions=[el.dataclasses.replace(_record().decisions[0], price_age_ms=312.5)])
+    log = el.EpochLog(tmp_path / "r1", "C")
+    log.write(rec)
+    (back,) = el.read_epochs(tmp_path / "r1" / "epochs-C.jsonl")
+    assert back == rec
+    assert back.decisions[0].price_age_ms == 312.5
+    assert back.arrivals[1].stages == (stage,) and back.arrivals[0].stages is None
+    old = el.to_json(_record())  # older lines carry neither field
+    old["decisions"][0].pop("price_age_ms")
+    old["arrivals"][0].pop("stages")
+    back = el.from_json(old)
+    assert back.decisions[0].price_age_ms is None and back.arrivals[0].stages is None
+
+
+def test_run_manifest_records_tokens_per_demand_and_curve_sha256(tmp_path):
+    import hashlib
+
+    curve = tmp_path / "vm1.json"
+    curve.write_text('{"schema": "x"}')
+    m = el.record_run_inference({"run_id": "r1"}, tokens_per_demand=256.0, service_curves={"vm1": curve})
+    assert m["tokens_per_demand"] == 256.0
+    assert m["service_curve_sha256"] == {"vm1": hashlib.sha256(curve.read_bytes()).hexdigest()}
+    el.write_manifest(tmp_path / "run", m)
+    assert el.read_manifest(tmp_path / "run") == m
+    assert el.read_manifest(tmp_path / "nowhere") == {}
