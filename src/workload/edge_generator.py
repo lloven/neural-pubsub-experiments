@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Awaitable, Callable, Optional
 
 from src.broker.domain_broker import enc_request
+from src.market.routes import TEMPLATES
 from src.workload import schedules as ws
 
 log = logging.getLogger(__name__)
@@ -138,7 +139,8 @@ def _parse_args(argv=None):
     p.add_argument("--kappa", type=float, required=True, help="value scale (G-4)")
     p.add_argument("--deadline", default="tight", choices=list(ws.DEADLINE_SLACK_EPOCHS),
                    help="tight = 2 x critical path (M-3); relaxed adds 2 epochs (E-A)")
-    p.add_argument("--template", default=None, help="one template instead of the mix (E-D single-template cells)")
+    p.add_argument("--template", default=None, choices=list(TEMPLATES),
+                   help="offer this template only (default: the workload's mix)")
     p.add_argument("--warmup", type=float, default=0.0)
     p.add_argument("--duration", type=float, required=True, help="measurement seconds after the warm-up")
     p.add_argument("--t0", type=float, required=True, help="absolute start of the offered clock (both edges)")

@@ -46,6 +46,7 @@ three brokers and their workers in one process over an ASGI router.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import csv
 import dataclasses
@@ -409,6 +410,7 @@ class DomainBroker:
             onset=c.onset, max_factor=c.max_factor, count_budget_s=c.count_budget_s if c.role == "cloud" else None,
             ttl_s=c.ttl_s, now=now, run_id=c.run_id, epoch_s=c.clock.delta_s, flags=c.flags)
         self.host = LockedHost(self.domain_host)
+        self._host_pool = concurrent.futures.ThreadPoolExecutor(4, thread_name_prefix=f"host-{self.domain}")
         self.peers = {d: PeerHost(d, u, c.topology, c.flags, self._call_sync) for d, u in c.peers.items()}
         self.workers: dict[str, WorkerRef] = {}
         self._rr = itertools.count()
@@ -418,6 +420,8 @@ class DomainBroker:
         self._last_tick: Optional[int] = None
         self._inflight: dict[int, int] = {}  # id(record) -> posted decisions in flight on it
         self._unwritten: dict[int, EpochRecord] = {}  # closed records waiting for those decisions
+        self._closing: Optional[EpochRecord] = None  # epoch k - 1's line while tick k runs (not yet written)
+        self._pending: dict[int, list] = {}  # tag -> (arrival, decision) decided before that epoch's line opened
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._tasks: set = set()
         # origin edge
@@ -478,6 +482,13 @@ class DomainBroker:
         self._bind()
         return await asyncio.to_thread(fn, *a, **kw)
 
+    async def _host_call(self, fn, *a, **kw):
+        """A host-side two-phase call served for a peer's admission. It never waits on a peer, so it runs on its
+        own pool: on the admissions' pool, two edges buying each other's blocks under burst load would each hold
+        every thread waiting for the other's Reserve and deadlock until the HTTP timeout."""
+        self._bind()
+        return await asyncio.get_running_loop().run_in_executor(self._host_pool, lambda: fn(*a, **kw))
+
     def _hosts(self) -> dict:
         return {self.domain: self.host, **self.peers}
 
@@ -487,25 +498,37 @@ class DomainBroker:
     # -------------------------------------------------------------- epoch
 
     def close_record(self) -> None:
-        """Write the open epoch's line (at the next tick, or at shutdown)."""
-        if self._rec is not None and self._log is not None:
-            if self._inflight.get(id(self._rec)):  # written when its last in-flight decision is logged
-                self._unwritten[id(self._rec)] = self._rec
-            else:
-                self._log.write(self._rec)
+        """Write the open epoch's line (at shutdown; a tick closes it with ``_close`` once the next one is open)."""
+        self._close(self._rec)
         self._rec = None
+
+    def _close(self, rec: Optional[EpochRecord]) -> None:
+        if rec is not None and self._log is not None:
+            if self._inflight.get(id(rec)):  # written when its last in-flight decision is logged
+                self._unwritten[id(rec)] = rec
+            else:
+                self._log.write(rec)
 
     async def epoch_tick(self, k: int) -> EpochRecord:
         """Tick k: close epoch k - 1's line, compute export and prices, push one Export per peer, run the arm."""
         self._bind()
-        self.close_record()
-        due = [SimpleNamespace(route=r, stages=s) for t, r, s in self._fragments if t == k]
+        # epoch k - 1's line stays open for decisions in flight until line k exists (logged by tag, below)
+        self._closing, self._rec = self._rec, None
+        due = [SimpleNamespace(route=r, stages=s) for t, r, s in self._fragments if t <= k]  # t < k: tick t skipped
         self._fragments = [x for x in self._fragments if x[0] > k]
         rec = await self._thread(self.host.tick, k, self.split_weights(k), due)
         rtt_min, rtt_ewma = self.rtt.snapshot()
         skipped = [] if self._last_tick is None else list(range(self._last_tick + 1, k))
         self._last_tick = k
         self._rec = rec = dataclasses.replace(rec, rtt_min_ms=rtt_min, rtt_ewma_ms=rtt_ewma, skipped_epochs=skipped)
+        for arrival, d in self._pending.pop(k, []):
+            self._append(rec, arrival, d)
+        for t in [t for t in self._pending if t < k]:  # their epoch's line never opened (skipped tick)
+            log.warning("%s: %d decisions of skipped epoch %d logged in %d", self.domain, len(self._pending[t]), t, k)
+            for arrival, d in self._pending.pop(t):
+                self._append(rec, arrival, d)
+        closing, self._closing = self._closing, None
+        self._close(closing)
         msg = export_message(self.domain, k, rec.t_tick, rec.export, rec.full, rec.prices, rtt_min, rtt_ewma,
                              rec.reserve_prices)
         if self.flags.sl:  # stage items: the posted stage-type prices and the residual thread-seconds per VM
@@ -542,33 +565,47 @@ class DomainBroker:
 
     async def _run_arm(self, k: int) -> None:
         await self.await_exports(k, adm.exa_wait_s(self.config.clock.delta_s))
-        due = [f for f in self._due if f.epoch <= k]
+        due = [self._live_fragment(f, k) for f in self._due if f.epoch <= k]
         self._due = [f for f in self._due if f.epoch > k]
-        for f in [f for f in due if f.epoch < k]:  # a fragment is bid only in its own epoch, which was skipped
-            self._reject_skipped(f, self.now())
-        due = [f for f in due if f.epoch == k]
+        due = [x for x in due if x is not None]
+        if self.flags.allocator in BATCHED:  # a re-bid fragment clears one tick later than its leaf was told
+            await asyncio.gather(*(self._send_recipe(f) for f, t in due if t < self.config.clock.start(k)))
         if self.flags.allocator == "exact":
-            self.ingress._held += [adm.HeldArrival(f, self.now(), k) for f in due]
+            self.ingress._held += [adm.HeldArrival(f, t, k) for f, t in due]
             await self._exa_ingress(k - 1)
         elif self.flags.allocator in ("cbba", "hormone"):
-            self.ingress._held += [adm.HeldArrival(f, self.now(), k) for f in due]
+            self.ingress._held += [adm.HeldArrival(f, t, k) for f, t in due]
             await (self._cbba_epoch(k - 1) if self.flags.allocator == "cbba" else self._hba_epoch(k - 1))
         else:
-            for f in due:
-                await self._decide(f)
+            for f, t in due:  # the wait for a live epoch is charged to the deadline, as a batching wait (F-12)
+                await self._decide(_remaining(f, 1000 * (self.now() - t)))
 
     def _take_held(self, k: int) -> list:
         """Tick k + 1: the held arrivals of epoch k and of every skipped epoch before it (12-PLAN ruling 1). A
-        skipped epoch's arrival goes to the arm if its deadline has not lapsed; else it is rejected ``epoch_skipped``,
-        as is a skipped epoch's fragment (bid only in its own epoch)."""
+        skipped epoch's arrival or fragment goes to the arm, as a bid of epoch k, if its deadline has not lapsed;
+        else it is rejected ``epoch_skipped``."""
         out = []
         for h in self.ingress.take(k):
-            if h.epoch < k and (isinstance(h.request, adm.Fragment)
-                                or 1000 * (self.now() - h.t_arrival) >= _req(h.request).deadline_ms):
+            if h.epoch == k:
+                out.append(h)
+            elif 1000 * (self.now() - h.t_arrival) >= _req(h.request).deadline_ms:
                 self._reject_skipped(h.request, h.t_arrival)
             else:
-                out.append(h)
+                f = h.request
+                out.append(dataclasses.replace(
+                    h, epoch=k, request=dataclasses.replace(f, epoch=k) if isinstance(f, adm.Fragment) else f))
         return out
+
+    def _live_fragment(self, f, k: int):
+        """(fragment, start of its bid) at tick k. A fragment whose epoch was skipped is re-bid in epoch k while its
+        deadline allows, like any request (F-3; 12-PLAN ruling after 52d8e76); else rejected ``epoch_skipped``."""
+        if f.epoch == k:
+            return f, self.now()
+        t = self.config.clock.start(f.epoch)
+        if 1000 * (self.now() - t) >= f.deadline_ms:
+            self._reject_skipped(f, t)
+            return None
+        return dataclasses.replace(f, epoch=k), t
 
     def _reject_skipped(self, item, t_arrival: float) -> None:
         req = _req(item)
@@ -653,8 +690,9 @@ class DomainBroker:
         return {d: 1000 * (t - p.t_tick) for d, p in self.peers.items() if p.t_tick is not None}
 
     def _begin(self) -> Optional[EpochRecord]:
-        """A posted decision starts: it belongs to the open epoch's line, even if the broker ticks meanwhile."""
-        rec = self._rec
+        """A posted decision starts: the open line (or, inside a tick, the closing one) stays unwritten until it is
+        logged; it is logged in the line of the epoch whose tag it reserved under."""
+        rec = self._rec or self._closing
         if rec is not None:
             self._inflight[id(rec)] = self._inflight.get(id(rec), 0) + 1
         return rec
@@ -668,10 +706,26 @@ class DomainBroker:
         elif id(rec) in self._unwritten:  # its epoch closed while the decision was in flight
             self._log.write(self._unwritten.pop(id(rec)))
 
-    def _log_decision(self, arrival, decision, rec: Optional[EpochRecord] = None) -> None:
-        rec = rec or self._rec
+    def _log_decision(self, arrival, decision, rec: Optional[EpochRecord] = None, tag: Optional[int] = None) -> None:
+        """``tag``: the epoch the decision reserved under (its snapshot's); its line, or pending until it opens."""
+        if tag is not None:
+            live = [rec, self._rec, self._closing, *self._unwritten.values()]
+            hit = next((r for r in live if r is not None and r.epoch == tag), None)
+            if hit is None and (self._rec is None or self._rec.epoch < tag):
+                self._pending.setdefault(tag, []).append((arrival, decision))
+                return
+            if hit is None:
+                log.warning("%s: decision %s of epoch %d after its line was written", self.domain,
+                            decision.req_id, tag)
+            rec = hit or rec
+        rec = rec or self._rec or self._closing
         if rec is None:
+            self._pending.setdefault(self.host.epoch, []).append((arrival, decision))
             return
+        self._append(rec, arrival, decision)
+
+    @staticmethod
+    def _append(rec: EpochRecord, arrival, decision) -> None:
         rec.arrivals.append(arrival)
         rec.decisions.append(decision)
         ages = rec.peer_export_age_ms
@@ -679,14 +733,15 @@ class DomainBroker:
             ages[d] = max(ages.get(d, a), a)
 
     def _admit_sync(self, item):
-        arrival, d = adm.DomainHost.admit(self.host, item, self.view(), self._hosts())
-        return arrival, dataclasses.replace(d, peer_export_age_ms=self.peer_ages_ms())
+        view = self.view()
+        arrival, d = adm.DomainHost.admit(self.host, item, view, self._hosts())
+        return arrival, dataclasses.replace(d, peer_export_age_ms=self.peer_ages_ms()), view.epoch
 
     async def _decide(self, item):
         rec = self._begin()
         try:
-            arrival, d = await self._thread(self._admit_sync, item)
-            self._log_decision(arrival, d, rec)
+            arrival, d, tag = await self._thread(self._admit_sync, item)
+            self._log_decision(arrival, d, rec, tag)
         finally:
             self._end(rec)
         if d.route_id is not None:
@@ -705,23 +760,23 @@ class DomainBroker:
         probe = adm._probe(req, None, self.now())
         age = view.price_age_ms(set(plan.stage_domain.values()) - {"local"}, self.now())
         if plan.reason is not None:
-            return probe, adm.Decision(req.req_id, None, None, None, plan.reason, price_age_ms=age), plan
+            return probe, adm.Decision(req.req_id, None, None, None, plan.reason, price_age_ms=age), plan, view.epoch
         doms = tuple(dict.fromkeys(d for d in plan.stage_domain.values() if d != "local"))
         dag = TEMPLATES[req.template]()
         stages = {d: [dag.get_stage(s) for s, x in plan.stage_domain.items() if x == d] for d in doms}
         arrival = dataclasses.replace(probe, menu=[adm.MenuEntry(plan.route_id, tuple((d, "sl") for d in doms))])
         vms, why = adm.reserve_stage_items(doms, stages, req.req_id, view.epoch, hosts, req)
         if why is not None:
-            return arrival, adm.Decision(req.req_id, None, None, None, why, price_age_ms=age), plan
-        return arrival, adm.Decision(req.req_id, plan.route_id, plan.price, None, None, vms, age), plan
+            return arrival, adm.Decision(req.req_id, None, None, None, why, price_age_ms=age), plan, view.epoch
+        return arrival, adm.Decision(req.req_id, plan.route_id, plan.price, None, None, vms, age), plan, view.epoch
 
     async def _decide_sl(self, req):
         """SL at the origin edge: plan stage items on the tick snapshot, reserve them atomically, launch."""
         rec = self._begin()
         try:
-            arrival, d, plan = await self._thread(self._admit_sl_sync, req)
+            arrival, d, plan, tag = await self._thread(self._admit_sl_sync, req)
             d = dataclasses.replace(d, peer_export_age_ms=self.peer_ages_ms())
-            self._log_decision(arrival, d, rec)
+            self._log_decision(arrival, d, rec, tag)
         finally:
             self._end(rec)
         if d.route_id is not None:
@@ -788,15 +843,19 @@ class DomainBroker:
         if self.flags.sl:
             return {"status": "refused", "reason": "no appends under SL (it runs W0)"}
         frag = adm.append_fragment(ev, p.route, self.host.epoch, self.topology)
-        tick = frag.epoch + (1 if self.flags.allocator in BATCHED else 0)  # the tag its Reserve will carry
+        await self._send_recipe(frag)
+        self._due.append(frag)
+        return {"status": "applied", "fragment": frag.request.req_id, "epoch": frag.epoch}
+
+    async def _send_recipe(self, frag) -> None:
+        """Tell the fragment's leaf host to add its recipe at the tick whose tag its Reserve will carry."""
+        tick = frag.epoch + (1 if self.flags.allocator in BATCHED else 0)
         leaf = frag.route.domains[0]
         body = {"route": enc_route(frag.route), "stages": [dataclasses.asdict(s) for s in frag.stages], "tick": tick}
         if leaf == self.domain:
             self._fragment_in(body)
         else:
             await self._post(self.url_of(leaf), "/v2/fragment", body)
-        self._due.append(frag)
-        return {"status": "applied", "fragment": frag.request.req_id, "epoch": frag.epoch}
 
     def _fragment_in(self, body: Mapping) -> None:
         self._fragments.append((body["tick"], dec_route(body["route"]), tuple(dec_stage(s) for s in body["stages"])))
@@ -1191,7 +1250,10 @@ class DomainBroker:
         body = {"epoch": k, "key": key, "agent": self.domain, "msg": msg}
         for d in others:
             self._call_sync(self.url_of(d), path, body)
-        end = time.monotonic() + self.config.http_timeout_s
+        # bounded by epoch k + 1, the clearing epoch: a peer that skipped its tick k + 1 never sends, and waiting
+        # longer would make this edge skip the next ticks too (and so on, alternately)
+        left = min(self.config.http_timeout_s, self.config.clock.start(k + 2) - self.now())
+        end = time.monotonic() + max(0.0, left)
         with self._cbba_cv:
             while not all((path, k, key, d) in self._cbba_in for d in others):
                 left = end - time.monotonic()
@@ -1316,31 +1378,31 @@ class DomainBroker:
         async def reserve(body: dict) -> dict:
             req = SimpleNamespace(**body["request"]) if body.get("request") else None
             if "stages" in body:  # SL stage items
-                hid, why = await broker._thread(broker.host.reserve_stages, [dec_stage(s) for s in body["stages"]],
+                hid, why = await broker._host_call(broker.host.reserve_stages, [dec_stage(s) for s in body["stages"]],
                                                 body["req_id"], body["tag"], request=req)
                 return {"hold": hid, "reason": why}
             route = dec_route(body["route"]) if body.get("route") else None
-            hid, why = await broker._thread(broker.host.reserve, parse_block(body["block"]), body["req_id"],
+            hid, why = await broker._host_call(broker.host.reserve, parse_block(body["block"]), body["req_id"],
                                             body["tag"], request=req, route=route)
             return {"hold": hid, "reason": why}
 
         @app.post("/v2/alive")
         async def alive(body: dict) -> dict:
-            return {"alive": await broker._thread(broker.host.alive, body["hold"])}
+            return {"alive": await broker._host_call(broker.host.alive, body["hold"])}
 
         @app.post("/v2/abort")
         async def abort(body: dict) -> dict:
-            await broker._thread(broker.host.abort, body["hold"])
+            await broker._host_call(broker.host.abort, body["hold"])
             return {"status": "ok"}
 
         @app.post("/v2/commit")
         async def commit(body: dict) -> dict:
-            vms = await broker._thread(broker.host.commit, body["hold"], [dec_stage(s) for s in body["stages"]])
+            vms = await broker._host_call(broker.host.commit, body["hold"], [dec_stage(s) for s in body["stages"]])
             return {"stage_vms": vms}
 
         @app.post("/v2/uncommit")
         async def uncommit(body: dict) -> dict:
-            await broker._thread(broker.host.uncommit, body["req_id"])
+            await broker._host_call(broker.host.uncommit, body["req_id"])
             return {"status": "ok"}
 
         @app.post("/v2/release")

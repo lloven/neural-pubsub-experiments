@@ -136,7 +136,8 @@ def test_append_of_a_failed_parent_fails_without_dispatch(tmp_path, parked):
     """The parent's edge segment fails (no E1 worker reachable): the fragment ends unsuccessfully, never dispatched,
     whether it reached the leaf before the parent failed (parked) or after."""
     async def go():
-        fed = Fed(tmp_path, device_s=0.05)
+        # parked: r1's DU segment (~1 s) must outlast tick 1 even on a loaded machine (it flaked at ~0.1 s)
+        fed = Fed(tmp_path, device_s=0.5 if parked else 0.05)
         await fed.start()
         await fed.tick(0)
         await fed.submit(offered("r1"))
@@ -159,3 +160,63 @@ def test_append_of_a_failed_parent_fails_without_dispatch(tmp_path, parked):
         await fed.close()
 
     asyncio.run(go())
+
+
+@pytest.mark.parametrize("arm", ["DEP", "EXA", "CBBA", "HBA"])
+@pytest.mark.parametrize("skip", ["bid", "clear"])
+def test_fragment_of_a_skipped_epoch_is_offered_in_the_next_live_epoch(tmp_path, arm, skip):
+    """12-PLAN ruling (after 52d8e76): a fragment whose epoch was skipped is offered in the next live epoch while
+    its deadline allows, like any request (F-3); it is rejected ``epoch_skipped`` only once the deadline has lapsed.
+    ``bid``: the fragment's own bid tick is skipped; ``clear`` (batched arms): the tick that clears it is skipped."""
+    if arm == "DEP" and skip == "clear":
+        pytest.skip("the posted arm decides at the bid tick: there is no clearing tick")
+
+    async def go():
+        flags = ARMS_FLAGS[arm]
+        fed = Fed(tmp_path, flags=flags, device_s=0.02, speed=0.02)  # the parent runs ~1 s: still live at the event
+        await fed.start()
+        await fed.tick(0)
+        await fed.submit(offered("r1"))
+        k = 0
+        if arm != "DEP":
+            await fed.tick(1)
+            k = 1
+        assert "r1" in fed.brokers["E1"].pipelines
+        ok = _append("r1")
+        ok = dataclasses.replace(ok, fragment=dataclasses.replace(ok.fragment, req_id="r1.ok"))
+        late = _append("r1")
+        late = dataclasses.replace(late, fragment=dataclasses.replace(late.fragment, req_id="r1.late",
+                                                                      deadline_ms=1000.0))
+        for ev in (ok, late):
+            assert (await _event(fed, "E1", "r1", ev))["status"] == "applied"
+        b = k + 1  # the fragments' bid epoch
+        nxt = b + 1  # the next live epoch
+        if skip == "bid":
+            ticks = [b + 1, b + 2, b + 3]  # tick b is skipped
+        else:
+            ticks = [b, b + 2, b + 3]  # tick b + 1, which clears epoch b, is skipped
+        for j in ticks:
+            await fed.tick(j)
+        await fed.drain()
+        e1 = fed.brokers["E1"]
+        await fed.close()
+        return e1, nxt
+
+    e1, nxt = asyncio.run(go())
+    assert e1.completed["r1.ok"]["success"] is True
+    recs = read_run(tmp_path)
+    dec = {x.req_id: x for r in recs for x in r.decisions}
+    assert dec["r1.ok"].route_id is not None
+    assert dec["r1.late"].route_id is None and dec["r1.late"].reject_reason == "epoch_skipped"
+    line = "exa" if arm == "EXA" else "E1"
+    bid = next(r for r in recs if r.domain == line and any(a.req_id == "r1.ok" for a in r.arrivals))
+    assert bid.epoch == (nxt if arm == "DEP" else nxt + 1)  # bid in the next live epoch (batched: cleared one later)
+    a = next(a for a in bid.arrivals if a.req_id == "r1.ok")
+    assert a.deadline_ms < 1e6  # the time spent waiting for a live epoch is charged to its deadline
+    if skip == "bid":  # the leaf's tick of the fragment's recipe was skipped too: the recipe joins the next one
+        c = next(r for r in recs if r.domain == "C" and r.epoch == bid.epoch)
+        assert len(c.recipes[("C", "all")]) == 2
+
+
+ARMS_FLAGS = {"DEP": Flags(), "EXA": Flags(allocator="exact"), "CBBA": Flags(allocator="cbba"),
+              "HBA": Flags(allocator="hormone")}

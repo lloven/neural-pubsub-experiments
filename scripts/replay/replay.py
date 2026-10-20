@@ -310,8 +310,9 @@ def replay_sl2_epoch(ep: Epoch, tpd: float, topology, time_limit_s: float | None
     """W*(F) on the route-level menus of the logged arrivals (deadline-feasible on the tick snapshot) and W_SL2."""
     flags = Flags.from_env(next(iter(ep.hosts.values())).flags)
     view = _view(ep, {}, tpd)  # ponytail: default light/device s per demand, as the deployment's defaults
+    ticked = set(ep.hosts)  # a domain that skipped this tick has no line and no capacity in the epoch
     arrivals = [dataclasses.replace(a, menu=[MenuEntry("/".join(r.key), r.blocks) for r in view.menu(
-        a, admissible_routes(a, topology, gov0=flags.gov0, fed0=flags.fed0))])
+        a, [r for r in admissible_routes(a, topology, gov0=flags.gov0, fed0=flags.fed0) if set(r.domains) <= ticked])])
                 for h in ep.hosts.values() for a in h.arrivals]
     value = {a.req_id: a.value for a in arrivals}
     wdep = sum(value[d.req_id] for h in ep.hosts.values() for d in h.decisions if d.route_id is not None)

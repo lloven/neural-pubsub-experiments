@@ -14,7 +14,7 @@ from src.broker.domain_broker import DomainBroker, DomainConfig
 from src.market import routes
 from src.measurement.epoch_log import read_epochs
 from src.measurement.rtt import RttTable
-from tests.federation_http import CAP, TPD, URL, Fed, offered
+from tests.federation_http import CAP, DELTA, T0, TPD, URL, Fed, offered
 from tests.test_export import _table
 from tests.test_route_admission import TOPO
 
@@ -339,6 +339,7 @@ def test_stage_row_splits_server_service_from_queue():
 # ------------------------------------------------------------------ V4c item 5: the real-time run() loop
 
 
+@pytest.mark.slow  # real time: a loaded machine can make any broker skip (12-PLAN ruling 2, after 52d8e76)
 def test_run_loop_ticks_on_the_shared_epoch_clock(tmp_path):
     """Three served loops on one EPOCH_T0 (real time, Delta = 0.2 s, ~1.4 s wall): every tick line's epoch is the
     shared clock's index at its tick time. A tick that overruns skips the epochs it missed instead of ticking
@@ -526,3 +527,102 @@ def test_wait_reply_never_outlives_its_deadline_plus_one_epoch():
     reply, waited, held = asyncio.run(go())
     assert reply["decision"]["reject_reason"] == "epoch_skipped" and reply["decision"]["route_id"] is None
     assert 0.15 <= waited < 1.0 and held == []
+
+
+# ------------------------------------------------------------------ V15: host-side calls never wait on admissions
+
+
+def test_host_side_calls_do_not_share_the_admission_threads():
+    """An admission blocks its thread on its peers' Reserve/Commit; a host serving those calls must not need a
+    thread from the same pool, or two edges buying each other's blocks under burst load deadlock until the HTTP
+    timeout (found by V15's 200-reservation acceptance run). One admission thread, one in-process federation:
+    the decision still comes at once."""
+    import concurrent.futures
+
+    async def go():
+        asyncio.get_running_loop().set_default_executor(concurrent.futures.ThreadPoolExecutor(1))
+        fed = Fed(workers=(), http_timeout_s=3.0)
+        await fed.start()
+        await fed.tick(0)
+        d = (await asyncio.wait_for(fed.submit(offered("r1")), 2.0))["decision"]
+        await fed.close()
+        return d
+
+    assert asyncio.run(go())["route_id"] == "cqi_chain/E1/E1/cb"
+
+
+@pytest.mark.parametrize("arm", ["CBBA", "HBA"])
+def test_consensus_wait_ends_at_the_next_tick_when_a_peer_skipped_the_epoch(arm):
+    """An edge that skipped tick k + 1 never sends its epoch-k consensus messages; the other edge stops waiting
+    when epoch k + 1 ends (the next tick), not at the HTTP timeout, so one skipped tick cannot cascade into tens
+    of skipped epochs (V15 compose smoke: 10 s waits at Delta = 0.25 s, 157 epochs skipped)."""
+    import time
+
+    async def go():
+        fed = Fed(flags=ARMS[arm], workers=(), http_timeout_s=30.0)
+        await fed.start()
+        await fed.tick(0)
+        reply = _wait_submit(fed, offered("r0"))
+        await asyncio.sleep(0.05)
+        fed.clock.t = T0 + DELTA + 0.5  # E1's tick 1, half a second late; E2 skips it
+        t = time.monotonic()
+        await fed.brokers["E1"].epoch_tick(1)
+        waited = time.monotonic() - t
+        r = (await asyncio.wait_for(reply, 5)).json()
+        await fed.close()
+        return waited, r
+
+    waited, r = asyncio.run(go())
+    # the export wait (min(Delta / 4, 0.5 s)) plus the 1.5 s left of epoch 1, never the 30 s HTTP timeout
+    assert waited < 0.5 + 1.5 + 0.3 and r["status"] == "decided"
+
+
+@pytest.mark.parametrize("arm", ["DEP", "MKT0"])
+def test_decision_arriving_during_a_tick_is_logged_once_in_its_tag_epoch(tmp_path, arm):
+    """V15 compose MKT0 smoke: an arrival whose admission begins while the broker is inside its tick (the closed
+    line written, the new one not yet open) was dropped from the epoch log (its pipeline ran with no arrival
+    logged) or written to a line other than the epoch whose tag it reserved under (a false V-6). Every decision
+    is logged exactly once, in the line of its tag."""
+    import threading
+
+    from src.market.ablation import Flags
+
+    flags = {"DEP": Flags(), "MKT0": Flags(allocator="capacity_first_fit")}[arm]
+
+    async def go():
+        fed = Fed(tmp_path, flags=flags, workers=())
+        await fed.start()
+        await fed.tick(0)
+        e1 = fed.brokers["E1"]
+        raw, entered = e1.domain_host.tick, threading.Event()
+
+        def slow_tick(*a, **kw):
+            entered.set()
+            time.sleep(0.3)
+            return raw(*a, **kw)
+
+        e1.domain_host.tick = slow_tick
+        fed.clock.t = T0 + DELTA
+        ticking = asyncio.gather(*(b.epoch_tick(1) for b in fed.brokers.values()))
+        await asyncio.to_thread(entered.wait, 5)
+        replies = await asyncio.gather(*(fed.submit(offered(f"r{i}")) for i in range(3)))
+        await ticking
+        e1.domain_host.tick = raw
+        await fed.tick(2)
+        await fed.close()
+        return replies
+
+    import time
+
+    replies = asyncio.run(go())
+    lines = {r.epoch: r for r in read_run(tmp_path) if r.domain == "E1"}
+    logged = [(k, d.req_id) for k, r in lines.items() for d in r.decisions]
+    assert sorted(x for _, x in logged) == ["r0", "r1", "r2"], logged  # each exactly once, none lost
+    for k, r in lines.items():
+        assert [a.req_id for a in r.arrivals] == [d.req_id for d in r.decisions]
+        for d in r.decisions:
+            assert d.reject_reason != "epoch_skew" or k == 0, (k, d)
+    assert {x["decision"]["req_id"] for x in replies} == {"r0", "r1", "r2"}
+    from scripts.replay import replay
+    results, totals = replay.replay_run(tmp_path, tokens_per_demand=TPD)
+    assert totals["epochs_failed"] == 0, [(r.epoch, r.failures) for r in results if r.failures]
