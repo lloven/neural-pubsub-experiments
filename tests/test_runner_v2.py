@@ -373,6 +373,12 @@ def test_b1_rr_rows_no_longer_refused(tmp_path, monkeypatch, n_w):
     assert not any("src.workload.generator " in c for _, c in calls)
     assert starts[0]["oracle_mode"] and starts[0]["extra_env"]["EPOCH_LOG_DIR"] == "/results/v2/B1-v2_seed-7"
     assert starts[0]["extra_env"]["RUN_ID"] == "B1-v2_seed-7"
+    # the v1 path relays every stage through its broker: DATA_PLANE=broker, sent and recorded; direct is refused
+    assert starts[0]["extra_env"]["DATA_PLANE"] == "broker"
+    with pytest.raises(ValueError, match="DATA_PLANE"):
+        run_single(config="RR", seed=7, placement_mode="rr_global", governance_config="all", warmup_s=0,
+                   measurement_s=5, workload_env=W, results_subdir="v2", wan_emulation=False, session="NPS-test",
+                   oracle_mode=True, extra_env={"DATA_PLANE": "direct"})
     import json
     flags = json.loads((tmp_path / "results" / "v2" / "B1-v2_seed-7" / "flags.json").read_text())
     assert (flags["placement_mode"], flags["capacity_semantics"]) == ("b1_v2", "epoch")
