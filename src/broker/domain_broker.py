@@ -337,7 +337,17 @@ class PeerHost:
             log.warning("Abort %s at %s failed: %s", hid, self.domain, exc)
 
     def commit(self, hid: str, stages) -> dict[str, str] | None:
-        return self.call("/v2/commit", {"hold": hid, "stages": [dataclasses.asdict(s) for s in stages]})["stage_vms"]
+        try:
+            return self.call("/v2/commit", {"hold": hid, "stages": [dataclasses.asdict(s) for s in stages]})["stage_vms"]
+        except httpx.HTTPError as exc:  # a lost Commit fails the route (reserve_route unwinds the others)
+            log.warning("Commit %s at %s failed: %s", hid, self.domain, exc)
+            return None
+
+    def uncommit(self, req_id: str) -> None:
+        try:
+            self.call("/v2/uncommit", {"req_id": req_id})
+        except httpx.HTTPError as exc:
+            log.warning("Uncommit %s at %s failed: %s", req_id, self.domain, exc)
 
 
 # ------------------------------------------------------------------ run state
@@ -1247,6 +1257,11 @@ class DomainBroker:
         async def commit(body: dict) -> dict:
             vms = await broker._thread(broker.host.commit, body["hold"], [dec_stage(s) for s in body["stages"]])
             return {"stage_vms": vms}
+
+        @app.post("/v2/uncommit")
+        async def uncommit(body: dict) -> dict:
+            await broker._thread(broker.host.uncommit, body["req_id"])
+            return {"status": "ok"}
 
         @app.post("/v2/release")
         async def release(body: dict) -> dict:

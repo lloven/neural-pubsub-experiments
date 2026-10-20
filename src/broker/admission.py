@@ -7,10 +7,14 @@ block, ``full`` = used + the exported count, u = used / full)
 and opens the epoch-k budget = the count.
 
 F-1: a hold decrements the budget; only the abort of an uncommitted hold (or
-its ttl lapse) restores it; a completion frees O_v for the next export and
-never raises the current budget. An uncommitted hold does not survive its
-epoch's tick. A Reserve whose tag is not the host's epoch is refused with
-``epoch_skew``. Commit writes O_v and assigns each model stage its VM.
+its ttl lapse, an explicit abort) restores it; a completion frees O_v for the
+next export and never raises the current budget. A hold carries its epoch tag
+and survives the host's tick until it is committed or aborted: the new epoch's
+budget is taken by it (V4c binding addition), so a tick between Alive and
+Commit cannot break a route. A Reserve whose tag is not the host's epoch is
+refused with ``epoch_skew``. Commit writes O_v and assigns each model stage its
+VM; it is never partial: if any host's Commit fails, every host that committed
+unwinds it (``uncommit``) and the rest abort.
 
 The origin edge broker coordinates (``DomainHost.admit``): snapshot menu,
 posted choice, then Reserve on every block of the route (edge first, then C)
@@ -163,7 +167,8 @@ class _Hold:
     block: Block | None
     req_id: str
     expires: float
-    placed: dict | None = None  # SL: stage id -> (vm, seconds) held on the thread-seconds budget
+    placed: dict | None = None
+    tag: int | None = None  # the epoch whose budget the hold was taken from  # SL: stage id -> (vm, seconds) held on the thread-seconds budget
 
 
 class DomainHost:
@@ -206,9 +211,22 @@ class DomainHost:
 
     def tick(self, epoch: int, weights: tuple[float, float] = (1.0, 1.0), fragments=()) -> EpochRecord:
         """``fragments``: the epoch's pending appends; those on this host's blocks join the recipe sets."""
-        self._holds.clear()  # never restored into the new budget
+        self._expire()  # lapsed holds abort into the old budget, before the new one is opened
         if self.flags.sl:
-            return self._tick_sl(epoch)
+            return self._carry(self._tick_sl(epoch))
+        return self._carry(self._tick_blocks(epoch, weights, fragments))
+
+    def _carry(self, rec: EpochRecord) -> EpochRecord:
+        """Open holds survive the tick: each takes its unit (or its seconds) of the new epoch's budget."""
+        for h in self._holds.values():
+            if h.placed is not None:
+                for v, sec in h.placed.values():
+                    self.budget_s[v] -= sec
+            elif not self.flags.led0:
+                self.budget[h.block] -= 1
+        return rec
+
+    def _tick_blocks(self, epoch: int, weights, fragments) -> EpochRecord:
         self._s = {v: dict(self.table[v]) for v in self.vms}
         recipes = {b: list(r) for b, r in self.recipes.items()}
         for b, rs in block_recipes(self.topology, {}, self.tpd, [(f.route, f.stages) for f in fragments]).items():
@@ -273,7 +291,7 @@ class DomainHost:
             placed[s.id] = (v, self._s[v][k])
         self.budget_s = left
         hid = f"{self.domain}/{next(self._ids)}"
-        self._holds[hid] = _Hold(None, req_id, self.now() + self.ttl_s, placed)
+        self._holds[hid] = _Hold(None, req_id, self.now() + self.ttl_s, placed, tag)
         return hid, None
 
     # ------------------------------------------------------------ two phase
@@ -298,13 +316,13 @@ class DomainHost:
             if self.counts.get(block, 0) <= 0:
                 return None, "capacity"
             hid = f"{self.domain}/{next(self._ids)}"
-            self._holds[hid] = _Hold(block, req_id, float("inf"))
+            self._holds[hid] = _Hold(block, req_id, float("inf"), tag=tag)
             return hid, None
         if self.budget_of(block) <= 0:
             return None, "capacity"
         self.budget[block] -= 1
         hid = f"{self.domain}/{next(self._ids)}"
-        self._holds[hid] = _Hold(block, req_id, self.now() + self.ttl_s)
+        self._holds[hid] = _Hold(block, req_id, self.now() + self.ttl_s, tag=tag)
         return hid, None
 
     def alive(self, hid: str) -> bool:
@@ -343,6 +361,17 @@ class DomainHost:
             left[v] -= self._s[v][k]
             out[s.id] = (v, self._s[v][k])
         return out
+
+    def uncommit(self, req_id: str) -> None:
+        """Unwind a commit whose route failed to commit elsewhere: as if it had been aborted (budget back)."""
+        # ponytail: restores into the current budget even after a tick (that export already excluded the work).
+        for v, sec in (self.work._open.get(req_id) or {}).values():
+            if v in self.budget_s:
+                self.budget_s[v] += sec
+        for b, s in self.live.items():
+            if req_id in s and not self.flags.led0:
+                self.budget[b] += 1
+        self.release(req_id)
 
     # ------------------------------------------------------------- release
 
@@ -411,18 +440,33 @@ def reserve_route(route: Route, req_id: str, epoch: int, hosts: Mapping[str, Dom
     for b in route.blocks:
         hid, why = hosts[b[0]].reserve(b, req_id, epoch, request=request, route=route)
         if hid is None:
-            break
-        held.append((hosts[b[0]], hid))
-    else:
-        if all(h.alive(x) for h, x in held):
-            vms: dict[str, str] = {}
-            for h, x in held:
-                vms.update(h.commit(x, stages.get(h.domain, [])))
-            return vms, None
-        why = "capacity"  # a hold lapsed before commit
-    for h, x in held:
-        h.abort(x)
-    return None, why
+            for h, x, _ in held:
+                h.abort(x)
+            return None, why or "capacity"
+        held.append((hosts[b[0]], hid, b[0]))
+    return _commit_all(held, stages, req_id)
+
+
+def _commit_all(held, stages: Mapping[str, list], req_id: str) -> tuple[dict[str, str] | None, str | None]:
+    """Commit every hold once all are alive; a failed Commit unwinds the hosts that committed, aborts the rest."""
+    if not all(h.alive(x) for h, x, _ in held):
+        for h, x, _ in held:
+            h.abort(x)
+        return None, "capacity"  # a hold lapsed before commit
+    vms: dict[str, str] = {}
+    for n, (h, x, d) in enumerate(held):
+        try:
+            got = h.commit(x, stages.get(d, []))
+        except Exception:  # noqa: BLE001 (a lost Commit is a failed one)
+            got = None
+        if got is None:
+            for h2, _, _ in held[:n]:
+                h2.uncommit(req_id)
+            for h2, x2, _ in held[n:]:
+                h2.abort(x2)
+            return None, "capacity"
+        vms.update(got)
+    return vms, None
 
 
 def reserve_stage_items(domains, stages: Mapping[str, list], req_id: str, epoch: int, hosts: Mapping[str, DomainHost],
@@ -433,18 +477,11 @@ def reserve_stage_items(domains, stages: Mapping[str, list], req_id: str, epoch:
     for d in domains:
         hid, why = hosts[d].reserve_stages(stages[d], req_id, epoch, request=request)
         if hid is None:
-            break
+            for h, x, _ in held:
+                h.abort(x)
+            return None, why or "capacity"
         held.append((hosts[d], hid, d))
-    else:
-        if all(h.alive(x) for h, x, _ in held):
-            vms: dict[str, str] = {}
-            for h, x, d in held:
-                vms.update(h.commit(x, stages[d]))
-            return vms, None
-        why = "capacity"
-    for h, x, _ in held:
-        h.abort(x)
-    return None, why
+    return _commit_all(held, stages, req_id)
 
 
 def epoch_view(hosts: Mapping[str, DomainHost], topology: Topology, table: ServiceTable,
