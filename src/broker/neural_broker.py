@@ -670,6 +670,9 @@ class NeuralBroker:
 
         Placement draws on the current epoch's snapshot (F-1); ``decide(plan, reason)`` (the v2 path) logs the
         decision in the same synchronous step, on that epoch: no tick can fall between them."""
+        if pipeline_type not in b1_v2.TEMPLATES:   # the route menu is defined over these templates only
+            raise HTTPException(status_code=422, detail=f"centralised arm {self.central.mode} places "
+                                f"{sorted(b1_v2.TEMPLATES)}, not {pipeline_type!r}")
         if request.origin not in self.central.topology.edges:
             raise HTTPException(status_code=422, detail=f"unknown origin {request.origin!r}")
         async with self._workers_lock:
