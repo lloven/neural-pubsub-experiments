@@ -412,7 +412,8 @@ class BaseBroker(abc.ABC):
                 event="stage_result_received",
                 timestamp=time.time(),
                 node_id=req.node_id,
-                metadata={"compute_backend": req.compute_backend},
+                metadata={"compute_backend": req.compute_backend,
+                          "model_sha256": req.model_sha256},
             )
         )
 

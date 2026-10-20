@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from src.worker.backends import BackendResult, ServiceCurve
 from src.worker.worker import StageAssignment, Worker, WorkerConfig
 
 
@@ -26,6 +27,11 @@ def _config(**kw) -> WorkerConfig:
         broker_url="http://broker:8080",
     )
     base.update(kw)
+    if base.get("compute_backend") == "endpoint":
+        # endpoint mode needs the bench's service curve; tests inject a table
+        # (1 s per demand unit at the default 256 tokens per demand)
+        base.setdefault("service_curve", ServiceCurve({"m": [(256, 1.0)]}))
+        base.setdefault("inference_model", "m")
     return WorkerConfig(**base)
 
 
@@ -180,7 +186,8 @@ class TestBackendIsRecorded:
             compute_backend="endpoint",
             inference_endpoint="http://localhost:8971",
         ))
-        with patch.object(Worker, "_infer", new=AsyncMock()):
+        with patch.object(Worker, "_infer", new=AsyncMock(
+                return_value=BackendResult("endpoint", "", 0.0))):
             result = asyncio.run(worker.execute_stage(_assignment()))
         wire = StageResultModel(**{
             k: v for k, v in vars(result).items()

@@ -72,6 +72,9 @@ class StageResultRequest(BaseModel):
     # to sleep so a fleet of pre-fork workers still parses. The rung-3
     # admissibility gate reads this from the exported CSV.
     compute_backend: str = "sleep"
+    # sha256 of the model that served an endpoint stage ("" otherwise); the
+    # V-7 gate checks it against deploy/models.yaml from the exported CSV.
+    model_sha256: str = ""
 
 
 class HealthResponse(BaseModel):

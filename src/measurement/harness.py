@@ -87,6 +87,7 @@ class PipelineTrace:
         timestamps:    Ordered list of TimestampRecord objects.
         placement:     Map of stage_id to the node_id it ran on.
         backends:      Map of stage_id to the compute backend that served it.
+        models:        Map of stage_id to the model sha256 that served it.
         success:       Whether the pipeline completed successfully.
         error:         Error message if success is False, else None.
     """
@@ -96,6 +97,7 @@ class PipelineTrace:
     timestamps: list[TimestampRecord] = field(default_factory=list)
     placement: dict[str, str] = field(default_factory=dict)
     backends: dict[str, str] = field(default_factory=dict)
+    models: dict[str, str] = field(default_factory=dict)
     success: bool = False
     error: Optional[str] = None
     partial: bool = False
@@ -375,6 +377,9 @@ class MetricsCollector:
             backend = record.metadata.get("compute_backend")
             if backend and record.stage_id:
                 trace.backends[record.stage_id] = backend
+            sha = record.metadata.get("model_sha256")
+            if sha and record.stage_id:
+                trace.models[record.stage_id] = sha
 
     async def complete_pipeline(
         self,
@@ -595,6 +600,7 @@ class MetricsCollector:
             # PipelineTrace.placement already holds it on every dispatch.
             + [f"worker_{sid}" for sid in all_stage_ids]
             + [f"backend_{sid}" for sid in all_stage_ids]
+            + [f"model_sha256_{sid}" for sid in all_stage_ids]
         )
 
         # Compute completion rate
@@ -648,6 +654,7 @@ class MetricsCollector:
                     row[f"stage_{sid}_ms"] = stage_lats.get(sid, "")
                     row[f"worker_{sid}"] = t.placement.get(sid, "")
                     row[f"backend_{sid}"] = t.backends.get(sid, "")
+                    row[f"model_sha256_{sid}"] = t.models.get(sid, "")
                 writer.writerow(row)
 
     async def export_json(self, path: str) -> None:
