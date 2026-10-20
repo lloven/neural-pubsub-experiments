@@ -123,6 +123,11 @@ def _starts_a_broker(service: dict) -> bool:
     Matching "broker" anywhere in the command is wrong: every worker carries
     --broker-url and would be misclassified, making this test demand a broker
     switch on services that have no use for one.
+
+    Matching it anywhere in the MODULE PATH is wrong for the same reason one
+    level down: `src.broker.kafka_consumer` lives in the broker package but is a
+    dispatch sidecar with no placement of its own, so a placement switch means
+    nothing to it. The module itself must be a broker.
     """
     for key in ("command", "entrypoint"):
         raw = service.get(key)
@@ -131,8 +136,10 @@ def _starts_a_broker(service: dict) -> bool:
         parts = raw if isinstance(raw, list) else str(raw).split()
         parts = [str(x) for x in parts]
         for i, tok in enumerate(parts):
-            if tok == "-m" and i + 1 < len(parts) and "broker" in parts[i + 1]:
-                return True
+            if tok == "-m" and i + 1 < len(parts):
+                module = parts[i + 1].rsplit(".", 1)[-1]
+                if module.endswith("broker"):
+                    return True
     return False
 
 

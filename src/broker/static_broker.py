@@ -694,11 +694,41 @@ _kafka_bootstrap = os.environ.get("KAFKA_BOOTSTRAP", "kafka:9092")
 _peer_urls_raw = os.environ.get("PEERS", "")
 _peer_urls = [u.strip() for u in _peer_urls_raw.split(",") if u.strip()]
 
-_broker = StaticBroker(
-    domain_id=_domain, broker_id=_broker_id, placement=_placement,
-    transport=_transport,
-    kafka_bootstrap=_kafka_bootstrap if _transport == "kafka" else None,
-    peer_urls=_peer_urls,
+from src.broker.transport_guard import assert_transport  # noqa: E402
+
+
+def broker_from_env(*, domain: str, broker_id: str, placement: str,
+                    peers: list[str], health_interval: float,
+                    health_failures: int) -> "StaticBroker":
+    """Build the broker that will actually be SERVED, from the environment.
+
+    One resolution path, used by both the module-level ASGI app and `main()`.
+    They used to differ: the module read TRANSPORT and validated it, and then
+    `main()` constructed a second broker without passing transport at all and
+    served that one. A deployment could declare Kafka, deliver the variable,
+    satisfy the guard, and run HTTP -- producing a complete, plausible corpus of
+    a different experiment.
+
+    The requirement is therefore checked here, against the object that does the
+    work, rather than against a value some other object happened to read.
+    """
+    transport = os.environ.get("TRANSPORT", "http")
+    assert_transport(actual=transport,
+                     required=os.environ.get("REQUIRE_TRANSPORT"))
+    bootstrap = os.environ.get("KAFKA_BOOTSTRAP", "kafka:9092")
+    return StaticBroker(
+        domain_id=domain, broker_id=broker_id, placement=placement,
+        transport=transport,
+        kafka_bootstrap=bootstrap if transport == "kafka" else None,
+        peer_urls=peers,
+        health_check_interval_s=health_interval,
+        health_check_max_failures=health_failures,
+    )
+
+
+_broker = broker_from_env(
+    domain=_domain, broker_id=_broker_id, placement=_placement,
+    peers=_peer_urls, health_interval=5.0, health_failures=3,
 )
 app = _broker.build_app()
 
@@ -740,14 +770,16 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO)
     args = _parse_args()
     broker_id = args.broker_id or f"static-{args.domain}"
-    broker = StaticBroker(
-        domain_id=args.domain,
-        broker_id=broker_id,
-        placement=args.placement,
-        peer_urls=args.peers if args.peers else [],
-        health_check_interval_s=args.health_check_interval_s,
-        health_check_max_failures=args.health_check_max_failures,
+    # Same resolution path as the module-level app: the served broker must
+    # carry the transport the deployment asked for.
+    broker = broker_from_env(
+        domain=args.domain, broker_id=broker_id, placement=args.placement,
+        peers=args.peers if args.peers else [],
+        health_interval=args.health_check_interval_s,
+        health_failures=args.health_check_max_failures,
     )
+    logger.info("Serving StaticBroker '%s' with transport=%s.",
+                broker_id, broker.transport)
     local_app = broker.build_app()
     uvicorn.run(local_app, host="0.0.0.0", port=args.port)
 

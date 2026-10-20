@@ -47,4 +47,6 @@ scripts/multi_vm_config_local.py
 # rsynced platform (which has files but no history) can prove which commit it
 # came from. In a real checkout git history is the authority, so the marker is
 # an artifact here and must not make the tree read as dirty to the pin gate.
+# Deployment-state marker: which commit is live on the VM. Environment
+# state, not source -- rsync carries files, not history.
 .deployed-commit

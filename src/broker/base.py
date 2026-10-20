@@ -561,6 +561,11 @@ class BaseBroker(abc.ABC):
                 )
                 await broker._producer.start()
                 logger.info("Kafka producer started (bootstrap=%s).", broker.kafka_bootstrap)
+            # Selecting Kafka without a live producer is not a degraded mode:
+            # every dispatch raises and is re-placed, which is
+            # indistinguishable from substrate saturation.
+            from src.broker.transport_guard import assert_producer_ready
+            assert_producer_ready(broker.transport, broker._producer)
             # Periodic partial CSV export for crash resilience
             broker._snapshot_task = asyncio.create_task(broker._periodic_snapshot())
 
