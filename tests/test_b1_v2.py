@@ -368,7 +368,7 @@ def test_stage_rows_follow_v2_schema(tmp_path, mode):
 
 
 @pytest.mark.parametrize("mode", ["b1_v2", "rr_global", "b1_continuous"])
-def test_ledger_changes_logged_on_tick_line(tmp_path, mode, monkeypatch):
+def test_ledger_changes_logged_on_tick_line(tmp_path, mode):
     """Every O_v change (commit, complete, revoke, release) goes on the next tick line of the domain whose VM it
     touches, in the DomainBroker's event schema, under the arrival's req_id; G-c recomputes O_v from them."""
     from scripts.replay import gates
@@ -417,6 +417,5 @@ def test_ledger_changes_logged_on_tick_line(tmp_path, mode, monkeypatch):
     assert ("complete", "r1") in ops[first] and ("revoke", "r2") in ops[second]
     assert {d for d, o in ops.items() if ("release", "r1") in o} == {dom[plan[s]] for s in model}
     assert not any(rid == "r2" and op != "revoke" for o in ops.values() for op, rid in o)
-    monkeypatch.setattr(gates, "CENTRAL_ARMS", ())   # stream A's G-c still skips the centralised arms
     gc = gates.g_c(tmp_path, TPD)
-    assert gc["failures"] == [] and gc["checks"] == 3 * 4
+    assert gc["failures"] == [] and gc["checks"] == 3 * 4  # G-c runs on the centralised arms (no skip)
