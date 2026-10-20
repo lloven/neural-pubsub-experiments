@@ -74,6 +74,7 @@ async def run_edge(origin: str, requests, post: Post, *, t0: float, clock: Epoch
         try:
             reply = await post({"request": enc_request(r)})
         except Exception as exc:  # noqa: BLE001 - a failed post is a logged outcome, not a generator crash
+            log.warning("%s: submit of %s failed", origin, r.req_id, exc_info=True)
             return [{**row, "error": repr(exc)}]
         t_admit = admission_time(reply, now(), clock)
         row.update(status=reply.get("status"), route_id=(reply.get("decision") or {}).get("route_id"),
@@ -84,6 +85,7 @@ async def run_edge(origin: str, requests, post: Post, *, t0: float, clock: Epoch
             t_fire = await w5.admitted(r, t_admit)
             ev = {"reply": w5.replies[-1]}
         except Exception as exc:  # noqa: BLE001
+            log.warning("%s: event of %s failed", origin, r.req_id, exc_info=True)
             t_fire, ev = None, {"error": repr(exc)}
         return [row, {"kind": "event", "req_id": r.req_id, "event_kind": r.event.kind, "t_fire": t_fire,
                       "t_sent": now(), **ev}]
