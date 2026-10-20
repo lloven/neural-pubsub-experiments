@@ -459,3 +459,70 @@ def test_decision_spanning_a_tick_is_logged_in_its_tag_epoch(tmp_path):
     lines = {r.epoch: r for r in read_epochs(tmp_path / "epochs-E1.jsonl")}
     assert [x.req_id for x in lines[0].decisions] == ["r1"] and not lines[1].decisions
     assert [a.req_id for a in lines[0].arrivals] == ["r1"]
+
+
+# ------------------------------------------------------------------ 12-PLAN ruling 1: overrun ticks skip epochs
+
+
+def _wait_submit(fed, req):
+    from tests.federation_http import _enc
+
+    return asyncio.create_task(fed.client.post(f"http://{req.origin.lower()}/v2/submit",
+                                               json={"request": _enc(req), "wait": True}))
+
+
+@pytest.mark.parametrize("arm", ["EXA", "CBBA", "HBA"])
+def test_held_arrivals_of_skipped_epochs_all_get_a_reply(tmp_path, arm):
+    """Tick 0, then the brokers overrun to tick 3 (epochs 1 and 2 skipped): every held arrival of epochs 0 and 1
+    is decided by the arm at tick 3 if it can still be cleared within its deadline, else rejected with reason
+    ``epoch_skipped``; no ``"wait"`` reply hangs, and the skipped epochs are on each broker's tick-3 line."""
+    async def go():
+        fed = Fed(tmp_path, flags=ARMS[arm], workers=())
+        await fed.start()
+        await fed.tick(0)
+        ok0 = _wait_submit(fed, offered("r0"))  # epoch 0: its tick 1 is skipped
+        late = _wait_submit(fed, offered("r-late", deadline_ms=1500.0))  # lapses before tick 3
+        await asyncio.sleep(0.05)
+        fed.clock.t = 1002.5  # epoch 1, skipped too
+        ok1 = _wait_submit(fed, offered("r1", origin="E2"))
+        await asyncio.sleep(0.05)
+        await fed.tick(3)
+        replies = [(await asyncio.wait_for(t, 5)).json() for t in (ok0, late, ok1)]
+        await fed.tick(4)
+        await fed.close()
+        return replies
+
+    r0, late, r1 = asyncio.run(go())
+    assert all(r["status"] == "decided" for r in (r0, late, r1))
+    assert r0["decision"]["route_id"] and r1["decision"]["route_id"]
+    assert late["decision"]["route_id"] is None and late["decision"]["reject_reason"] == "epoch_skipped"
+    recs = read_run(tmp_path)
+    for d in URL:
+        lines = {r.epoch: r for r in recs if r.domain == d}
+        assert lines[3].skipped_epochs == [1, 2] and lines[0].skipped_epochs == [] == lines[4].skipped_epochs, d
+    assert sorted(x.req_id for r in recs for x in r.decisions) == ["r-late", "r0", "r1"]  # each decided once
+
+
+def test_wait_reply_never_outlives_its_deadline_plus_one_epoch():
+    """A held arrival whose decision tick never comes (the broker is stuck past it): the ``"wait"`` reply comes
+    by its deadline plus one epoch, rejected ``epoch_skipped``, and the arrival is withdrawn (no later tick
+    decides it)."""
+    import time
+
+    from src.measurement.epoch_clock import EpochClock
+    from tests.federation_http import T0
+
+    async def go():
+        fed = Fed(flags=ARMS["CBBA"], workers=(), epoch_clock=EpochClock(T0, 0.1))
+        await fed.start()
+        await fed.tick(0)
+        t = time.monotonic()
+        reply = (await asyncio.wait_for(_wait_submit(fed, offered("r0", deadline_ms=100.0)), 5)).json()
+        waited = time.monotonic() - t
+        held = list(fed.brokers["E1"].ingress._held)
+        await fed.close()
+        return reply, waited, held
+
+    reply, waited, held = asyncio.run(go())
+    assert reply["decision"]["reject_reason"] == "epoch_skipped" and reply["decision"]["route_id"] is None
+    assert 0.15 <= waited < 1.0 and held == []

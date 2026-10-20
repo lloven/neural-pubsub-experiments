@@ -36,6 +36,13 @@ the epoch's leaf family laminar and the LP vertex integral; V-6 per-block
 admissions within the count, the admitted mix packs on the tick residuals,
 logged counts within the exact count.
 
+SL2 (12-PLAN ruling 3): an SL2 epoch (stage items, no counts) replays W*(F) only, on the route-level menus
+rebuilt from the logged arrivals on the tick snapshot (the region every arm is measured against), and the
+realised comparison W*(F) - W_SL2, which may be negative (stage placement is outside the proved region).
+W*(P), its exact count, W_post and the exposure, certification, rule and staleness terms are not applicable
+(None per epoch, "n/a" in the totals); the route-level gates are not run; results keep
+``outside_proved_region``.
+
 Epoch-myopia (E-G, ``--hindsight-k K``): M_K = W_hind - W_myo and W_hind - W_dep over K-epoch
 windows, outside the identity (``scripts.replay.hindsight``; planning/16 section 3 item 2).
 
@@ -46,6 +53,7 @@ manifest supplies tokens_per_demand and the service-curve sha256, the flag only 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import math
 import statistics
@@ -58,14 +66,18 @@ import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, milp
 
 from src.broker.route_dispatch import segments
+from pathlib import Path
+
 from src.market import exact
+from src.market.ablation import Flags
 from src.market.allocators import EpochView, PostedAllocator
 from src.market.export import cloud_count, stage_key
-from src.market.routes import TEMPLATES, Route, is_laminar, stage_class
+from src.market.routes import TEMPLATES, Route, admissible_routes, is_laminar, load_topology, stage_class
 from src.measurement.epoch_log import Arrival, EpochRecord, MenuEntry, read_manifest, read_run
 from scripts.replay.v1_integrator import composite_capacity
 
 TOL = 1e-6
+TOPOLOGY = Path(__file__).resolve().parents[2] / "deploy" / "topology.yaml"
 
 
 @dataclass(frozen=True)
@@ -277,14 +289,40 @@ class EpochResult:
     staleness_by_age: dict[str, float] = field(default_factory=dict)  # price-age bin -> share of W_post - W_dep
     v1_overcommit: bool = False  # v1's scalar admits a set that does not pack
 
-    exposure = property(lambda s: s.w_f - s.w_p)
-    inner = property(lambda s: s.w_f - s.w_p_exact)
-    certification = property(lambda s: s.w_p_exact - s.w_p)
-    rule = property(lambda s: s.w_p - s.w_post)
-    staleness = property(lambda s: s.w_post - s.w_dep)
+    outside_proved_region: bool = False  # SL2: W*(P) and the terms below are None (not applicable)
+
+    exposure = property(lambda s: _minus(s.w_f, s.w_p))
+    inner = property(lambda s: _minus(s.w_f, s.w_p_exact))
+    certification = property(lambda s: _minus(s.w_p_exact, s.w_p))
+    rule = property(lambda s: _minus(s.w_p, s.w_post))
+    staleness = property(lambda s: _minus(s.w_post, s.w_dep))
 
 
-def replay_epoch(ep: Epoch, tpd: float, time_limit_s: float | None = None) -> EpochResult:
+def _minus(a, b):
+    return None if a is None or b is None else a - b
+
+
+def is_sl2(ep: Epoch) -> bool:
+    return any(h.outside_proved_region for h in ep.hosts.values())
+
+
+def replay_sl2_epoch(ep: Epoch, tpd: float, topology, time_limit_s: float | None = None) -> EpochResult:
+    """W*(F) on the route-level menus of the logged arrivals (deadline-feasible on the tick snapshot) and W_SL2."""
+    flags = Flags.from_env(next(iter(ep.hosts.values())).flags)
+    view = _view(ep, {}, tpd)  # ponytail: default light/device s per demand, as the deployment's defaults
+    arrivals = [dataclasses.replace(a, menu=[MenuEntry("/".join(r.key), r.blocks) for r in view.menu(
+        a, admissible_routes(a, topology, gov0=flags.gov0, fed0=flags.fed0))])
+                for h in ep.hosts.values() for a in h.arrivals]
+    value = {a.req_id: a.value for a in arrivals}
+    wdep = sum(value[d.req_id] for h in ep.hosts.values() for d in h.decisions if d.route_id is not None)
+    wf, bracket, solve_s = w_star_f(arrivals, ep.hosts, tpd, time_limit_s=time_limit_s)
+    return EpochResult(ep.epoch, "SL2", wf, None, None, None, wdep, True, bracket, solve_s,
+                       outside_proved_region=True)
+
+
+def replay_epoch(ep: Epoch, tpd: float, time_limit_s: float | None = None, topology=None) -> EpochResult:
+    if is_sl2(ep):
+        return replay_sl2_epoch(ep, tpd, topology or load_topology(TOPOLOGY), time_limit_s)
     line = ep.exa
     arrivals = list(line.arrivals) if line else [a for h in ep.hosts.values() for a in h.arrivals]
     decisions = list(line.decisions) if line else [d for h in ep.hosts.values() for d in h.decisions]
@@ -355,7 +393,7 @@ SUMMED = ("w_f", "w_p", "w_p_exact", "w_post", "w_dep", "exposure", "inner", "ce
 
 
 def replay_run(run_dir, tokens_per_demand: float | None = None, time_limit_s: float | None = None,
-               hindsight_k: int | None = None):
+               hindsight_k: int | None = None, topology=None):
     """(per-epoch results, run totals); tokens_per_demand defaults to the run manifest's.
 
     ``hindsight_k`` (E-G): over consecutive windows of K epochs (the last may be shorter), the totals
@@ -366,8 +404,13 @@ def replay_run(run_dir, tokens_per_demand: float | None = None, time_limit_s: fl
     if tpd is None:
         raise ValueError(f"{run_dir}: no tokens_per_demand in the run manifest and none given")
     epochs = load_epochs(run_dir)
-    results = [replay_epoch(ep, tpd, time_limit_s) for ep in epochs]
-    totals = {k: sum(getattr(r, k) for r in results) for k in SUMMED}
+    topology = topology or load_topology(TOPOLOGY)
+    results = [replay_epoch(ep, tpd, time_limit_s, topology) for ep in epochs]
+    totals = {k: sum(x for r in results if (x := getattr(r, k)) is not None) for k in SUMMED}
+    sl2 = any(r.outside_proved_region for r in results)
+    if sl2:  # no counts: W*(P) and every term measured against it are not applicable
+        totals.update({k: "n/a" for k in SUMMED if k not in ("w_f", "w_dep")})
+    totals.update(outside_proved_region=sl2, w_f_minus_w_dep=totals["w_f"] - totals["w_dep"])
     by_age: dict[str, float] = defaultdict(float)
     for r in results:
         for k, x in r.staleness_by_age.items():

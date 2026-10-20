@@ -286,3 +286,24 @@ def test_staleness_split_by_price_age(tmp_path):
     assert r2.staleness_by_age == pytest.approx({"1000-2000": r2.staleness})
     _, totals = replay.replay_run(tmp_path, tokens_per_demand=TPD)
     assert sum(totals["staleness_by_price_age_ms"].values()) == pytest.approx(totals["staleness"])
+
+
+def test_sl2_run_replays_wstar_f_and_marks_p_not_applicable(tmp_path):
+    """12-PLAN ruling 3: an SL2 run replays W*(F) (the route-level realisable region, menus rebuilt from the
+    logged arrivals on the tick snapshot) and the realised welfare comparison W*(F) - W_SL2; W*(P), the
+    exposure and certification split and the posted-rule terms are not applicable (SL2 exports no counts), the
+    route-level gates are not run, and every SL2 record keeps ``outside_proved_region: true``."""
+    from src.market.ablation import Flags
+    from tests.federation_http import Fed, drive
+
+    asyncio.run(drive(Fed(tmp_path, flags=Flags(arm="SL2")), epochs=10, per_epoch=6, seed=11))
+    results, totals = replay.replay_run(tmp_path, tokens_per_demand=TPD)
+    assert results and all(r.arm == "SL2" and r.outside_proved_region is True and r.failures == [] for r in results)
+    for r in results:
+        assert r.w_f is not None and r.w_f >= 0 and r.w_dep >= 0
+        assert (r.w_p, r.w_p_exact, r.w_post) == (None, None, None)
+        assert (r.exposure, r.inner, r.certification, r.rule, r.staleness) == (None,) * 5
+    assert totals["w_f"] > 0 and totals["w_dep"] > 0 and totals["outside_proved_region"] is True
+    assert totals["w_f_minus_w_dep"] == pytest.approx(totals["w_f"] - totals["w_dep"])
+    for k in ("w_p", "w_p_exact", "w_post", "exposure", "inner", "certification", "rule", "staleness"):
+        assert totals[k] == "n/a", k

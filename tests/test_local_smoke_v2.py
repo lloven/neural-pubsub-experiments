@@ -111,6 +111,23 @@ def test_summary_counts_the_measured_window_and_checks_the_inference_gate(tmp_pa
                         replayed=[])["inference_gate"].startswith("FAIL vm2")
 
 
+def test_summary_counts_skipped_epochs_and_their_rejections(tmp_path):
+    """12-PLAN ruling 1: the run summary counts the epochs the brokers skipped (from the epoch log) and the
+    measured requests rejected ``epoch_skipped``."""
+    from src.measurement.epoch_log import EpochLog, EpochRecord
+
+    for d, skipped in (("E1", [[], [2, 3]]), ("C", [[], [5]])):
+        for k, s in zip((1, 4), skipped):
+            EpochLog(tmp_path, d).write(EpochRecord("t", d, k, T0 + k, skipped_epochs=s))
+    _gen_rows(tmp_path, "E1", [{"kind": "request", "req_id": "a", "t_offered": 1010.0, "route_id": None,
+                                "reject_reason": "epoch_skipped"},
+                               {"kind": "request", "req_id": "b", "t_offered": 1010.0, "route_id": None,
+                                "reject_reason": "capacity"}])
+    _gen_rows(tmp_path, "E2", [])
+    row = ls.summarize(tmp_path, {}, t_measure=1010.0, epoch_t0=T0, epoch_s=DELTA, replayed=[])
+    assert (row["skipped_epochs"], row["epoch_skipped"]) == (3, 1)
+
+
 def test_summary_reports_replay_gates_on_measured_epochs_only(tmp_path):
     from scripts.replay.replay import EpochResult
     _gen_rows(tmp_path, "E1", [])
