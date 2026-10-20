@@ -527,3 +527,25 @@ def test_wait_reply_never_outlives_its_deadline_plus_one_epoch():
     reply, waited, held = asyncio.run(go())
     assert reply["decision"]["reject_reason"] == "epoch_skipped" and reply["decision"]["route_id"] is None
     assert 0.15 <= waited < 1.0 and held == []
+
+
+# ------------------------------------------------------------------ V15: host-side calls never wait on admissions
+
+
+def test_host_side_calls_do_not_share_the_admission_threads():
+    """An admission blocks its thread on its peers' Reserve/Commit; a host serving those calls must not need a
+    thread from the same pool, or two edges buying each other's blocks under burst load deadlock until the HTTP
+    timeout (found by V15's 200-reservation acceptance run). One admission thread, one in-process federation:
+    the decision still comes at once."""
+    import concurrent.futures
+
+    async def go():
+        asyncio.get_running_loop().set_default_executor(concurrent.futures.ThreadPoolExecutor(1))
+        fed = Fed(workers=(), http_timeout_s=3.0)
+        await fed.start()
+        await fed.tick(0)
+        d = (await asyncio.wait_for(fed.submit(offered("r1")), 2.0))["decision"]
+        await fed.close()
+        return d
+
+    assert asyncio.run(go())["route_id"] == "cqi_chain/E1/E1/cb"

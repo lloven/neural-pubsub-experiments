@@ -46,6 +46,7 @@ three brokers and their workers in one process over an ASGI router.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import csv
 import dataclasses
@@ -409,6 +410,7 @@ class DomainBroker:
             onset=c.onset, max_factor=c.max_factor, count_budget_s=c.count_budget_s if c.role == "cloud" else None,
             ttl_s=c.ttl_s, now=now, run_id=c.run_id, epoch_s=c.clock.delta_s, flags=c.flags)
         self.host = LockedHost(self.domain_host)
+        self._host_pool = concurrent.futures.ThreadPoolExecutor(4, thread_name_prefix=f"host-{self.domain}")
         self.peers = {d: PeerHost(d, u, c.topology, c.flags, self._call_sync) for d, u in c.peers.items()}
         self.workers: dict[str, WorkerRef] = {}
         self._rr = itertools.count()
@@ -477,6 +479,13 @@ class DomainBroker:
     async def _thread(self, fn, *a, **kw):
         self._bind()
         return await asyncio.to_thread(fn, *a, **kw)
+
+    async def _host_call(self, fn, *a, **kw):
+        """A host-side two-phase call served for a peer's admission. It never waits on a peer, so it runs on its
+        own pool: on the admissions' pool, two edges buying each other's blocks under burst load would each hold
+        every thread waiting for the other's Reserve and deadlock until the HTTP timeout."""
+        self._bind()
+        return await asyncio.get_running_loop().run_in_executor(self._host_pool, lambda: fn(*a, **kw))
 
     def _hosts(self) -> dict:
         return {self.domain: self.host, **self.peers}
@@ -1334,31 +1343,31 @@ class DomainBroker:
         async def reserve(body: dict) -> dict:
             req = SimpleNamespace(**body["request"]) if body.get("request") else None
             if "stages" in body:  # SL stage items
-                hid, why = await broker._thread(broker.host.reserve_stages, [dec_stage(s) for s in body["stages"]],
+                hid, why = await broker._host_call(broker.host.reserve_stages, [dec_stage(s) for s in body["stages"]],
                                                 body["req_id"], body["tag"], request=req)
                 return {"hold": hid, "reason": why}
             route = dec_route(body["route"]) if body.get("route") else None
-            hid, why = await broker._thread(broker.host.reserve, parse_block(body["block"]), body["req_id"],
+            hid, why = await broker._host_call(broker.host.reserve, parse_block(body["block"]), body["req_id"],
                                             body["tag"], request=req, route=route)
             return {"hold": hid, "reason": why}
 
         @app.post("/v2/alive")
         async def alive(body: dict) -> dict:
-            return {"alive": await broker._thread(broker.host.alive, body["hold"])}
+            return {"alive": await broker._host_call(broker.host.alive, body["hold"])}
 
         @app.post("/v2/abort")
         async def abort(body: dict) -> dict:
-            await broker._thread(broker.host.abort, body["hold"])
+            await broker._host_call(broker.host.abort, body["hold"])
             return {"status": "ok"}
 
         @app.post("/v2/commit")
         async def commit(body: dict) -> dict:
-            vms = await broker._thread(broker.host.commit, body["hold"], [dec_stage(s) for s in body["stages"]])
+            vms = await broker._host_call(broker.host.commit, body["hold"], [dec_stage(s) for s in body["stages"]])
             return {"stage_vms": vms}
 
         @app.post("/v2/uncommit")
         async def uncommit(body: dict) -> dict:
-            await broker._thread(broker.host.uncommit, body["req_id"])
+            await broker._host_call(broker.host.uncommit, body["req_id"])
             return {"status": "ok"}
 
         @app.post("/v2/release")
