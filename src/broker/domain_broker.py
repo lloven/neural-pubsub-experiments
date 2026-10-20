@@ -50,6 +50,7 @@ import contextlib
 import dataclasses
 import itertools
 import logging
+import os
 import threading
 import time
 from collections import defaultdict
@@ -58,6 +59,7 @@ from types import SimpleNamespace
 from typing import Callable, Mapping, Optional
 
 import httpx
+import uvicorn
 from fastapi import FastAPI, HTTPException
 
 from src.broker import admission as adm
@@ -1068,5 +1070,61 @@ class DomainBroker:
         return app
 
 
+# ------------------------------------------------------------------ CLI (V4c item 1)
+
+
+def config_from_args(argv=None, env: Mapping[str, str] = os.environ) -> tuple[DomainConfig, int, str]:
+    """(config, port, host) from the deploy files (topology, ``<capacity-dir>/<vm>.json`` for every VM, models.yaml)
+    and the env: EPOCH_T0 (required), EPOCH_S, the section 3.3 flags, WORKER_INFERENCE_TOKENS_PER_DEMAND and
+    WORKER_LIGHT_MS_PER_DEMAND. C_v = P*_v x Delta; s-hat from each VM's bench curve at its stage models."""
+    import argparse
+    import json
+    from pathlib import Path
+
+    from src.broker.b1_v2 import service_table_from_curves
+    from src.inference.server import load_models_yaml
+    from src.market.export import capacities
+    from src.market.routes import load_topology
+
+    ap = argparse.ArgumentParser(prog="python -m src.broker.domain_broker")
+    ap.add_argument("--domain", required=True)
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--self-url", required=True, help="this broker's URL as peers and workers reach it")
+    ap.add_argument("--peers", nargs="+", default=[], metavar="DOMAIN=URL", help="every other domain's broker")
+    ap.add_argument("--topology", default=env.get("TOPOLOGY_FILE", "deploy/topology.yaml"))
+    ap.add_argument("--capacity-dir", default=env.get("CAPACITY_DIR", "deploy/capacity"))
+    ap.add_argument("--models", default=env.get("WORKER_INFERENCE_MODEL_MAP", "deploy/models.yaml"))
+    ap.add_argument("--run-dir", default=env.get("RUN_DIR") or None)
+    ap.add_argument("--run-id", default=env.get("RUN_ID", ""))
+    a = ap.parse_args(argv)
+    topo = load_topology(a.topology)
+    peers = dict(p.split("=", 1) for p in a.peers)
+    want = (set(topo.edges) | set(topo.clouds)) - {a.domain}
+    if set(peers) != want:
+        ap.error(f"--peers must name exactly {sorted(want)}, got {sorted(peers)}")
+    clock = EpochClock.from_env(env)
+    vms = sorted({e.vm for e in topo.edges.values()} | {v for c in topo.clouds.values() for v in c.vms})
+    paths = {vm: Path(a.capacity_dir) / f"{vm}.json" for vm in vms}
+    p_star = {vm: float(json.loads(p.read_text())["p_star"]) for vm, p in paths.items()}
+    tpd = float(env.get("WORKER_INFERENCE_TOKENS_PER_DEMAND") or 256.0)
+    table = service_table_from_curves(paths, load_models_yaml(a.models).stage_types, tpd)
+    cfg = DomainConfig(domain=a.domain, topology=topo, capacity_s=capacities(p_star, clock.delta_s), table=table,
+                       tokens_per_demand=tpd, peers=peers, self_url=a.self_url, clock=clock,
+                       flags=Flags.from_env(env), run_dir=a.run_dir, run_id=a.run_id,
+                       light_s_per_demand=float(env.get("WORKER_LIGHT_MS_PER_DEMAND") or 100.0) / 1000)
+    return cfg, a.port, a.host
+
+
+def main(argv=None, env: Mapping[str, str] = os.environ) -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    cfg, port, host = config_from_args(argv, env)
+    uvicorn.run(DomainBroker(cfg).build_app(), host=host, port=port, log_level="info")
+
+
 __all__ = ["DomainBroker", "DomainConfig", "PeerHost", "LockedHost", "vm_of_label", "domain_of_vm", "route_of",
            "enc_request", "dec_request", "enc_item", "dec_item", "enc_route", "dec_route", "dec_event"]
+
+
+if __name__ == "__main__":
+    main()
