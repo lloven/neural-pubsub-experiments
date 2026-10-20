@@ -499,7 +499,7 @@ class DomainBroker:
         """Tick k: close epoch k - 1's line, compute export and prices, push one Export per peer, run the arm."""
         self._bind()
         self.close_record()
-        due = [SimpleNamespace(route=r, stages=s) for t, r, s in self._fragments if t == k]
+        due = [SimpleNamespace(route=r, stages=s) for t, r, s in self._fragments if t <= k]  # t < k: tick t skipped
         self._fragments = [x for x in self._fragments if x[0] > k]
         rec = await self._thread(self.host.tick, k, self.split_weights(k), due)
         rtt_min, rtt_ewma = self.rtt.snapshot()
@@ -542,33 +542,47 @@ class DomainBroker:
 
     async def _run_arm(self, k: int) -> None:
         await self.await_exports(k, adm.exa_wait_s(self.config.clock.delta_s))
-        due = [f for f in self._due if f.epoch <= k]
+        due = [self._live_fragment(f, k) for f in self._due if f.epoch <= k]
         self._due = [f for f in self._due if f.epoch > k]
-        for f in [f for f in due if f.epoch < k]:  # a fragment is bid only in its own epoch, which was skipped
-            self._reject_skipped(f, self.now())
-        due = [f for f in due if f.epoch == k]
+        due = [x for x in due if x is not None]
+        if self.flags.allocator in BATCHED:  # a re-bid fragment clears one tick later than its leaf was told
+            await asyncio.gather(*(self._send_recipe(f) for f, t in due if t < self.config.clock.start(k)))
         if self.flags.allocator == "exact":
-            self.ingress._held += [adm.HeldArrival(f, self.now(), k) for f in due]
+            self.ingress._held += [adm.HeldArrival(f, t, k) for f, t in due]
             await self._exa_ingress(k - 1)
         elif self.flags.allocator in ("cbba", "hormone"):
-            self.ingress._held += [adm.HeldArrival(f, self.now(), k) for f in due]
+            self.ingress._held += [adm.HeldArrival(f, t, k) for f, t in due]
             await (self._cbba_epoch(k - 1) if self.flags.allocator == "cbba" else self._hba_epoch(k - 1))
         else:
-            for f in due:
-                await self._decide(f)
+            for f, t in due:  # the wait for a live epoch is charged to the deadline, as a batching wait (F-12)
+                await self._decide(_remaining(f, 1000 * (self.now() - t)))
 
     def _take_held(self, k: int) -> list:
         """Tick k + 1: the held arrivals of epoch k and of every skipped epoch before it (12-PLAN ruling 1). A
-        skipped epoch's arrival goes to the arm if its deadline has not lapsed; else it is rejected ``epoch_skipped``,
-        as is a skipped epoch's fragment (bid only in its own epoch)."""
+        skipped epoch's arrival or fragment goes to the arm, as a bid of epoch k, if its deadline has not lapsed;
+        else it is rejected ``epoch_skipped``."""
         out = []
         for h in self.ingress.take(k):
-            if h.epoch < k and (isinstance(h.request, adm.Fragment)
-                                or 1000 * (self.now() - h.t_arrival) >= _req(h.request).deadline_ms):
+            if h.epoch == k:
+                out.append(h)
+            elif 1000 * (self.now() - h.t_arrival) >= _req(h.request).deadline_ms:
                 self._reject_skipped(h.request, h.t_arrival)
             else:
-                out.append(h)
+                f = h.request
+                out.append(dataclasses.replace(
+                    h, epoch=k, request=dataclasses.replace(f, epoch=k) if isinstance(f, adm.Fragment) else f))
         return out
+
+    def _live_fragment(self, f, k: int):
+        """(fragment, start of its bid) at tick k. A fragment whose epoch was skipped is re-bid in epoch k while its
+        deadline allows, like any request (F-3; 12-PLAN ruling after 52d8e76); else rejected ``epoch_skipped``."""
+        if f.epoch == k:
+            return f, self.now()
+        t = self.config.clock.start(f.epoch)
+        if 1000 * (self.now() - t) >= f.deadline_ms:
+            self._reject_skipped(f, t)
+            return None
+        return dataclasses.replace(f, epoch=k), t
 
     def _reject_skipped(self, item, t_arrival: float) -> None:
         req = _req(item)
@@ -788,15 +802,19 @@ class DomainBroker:
         if self.flags.sl:
             return {"status": "refused", "reason": "no appends under SL (it runs W0)"}
         frag = adm.append_fragment(ev, p.route, self.host.epoch, self.topology)
-        tick = frag.epoch + (1 if self.flags.allocator in BATCHED else 0)  # the tag its Reserve will carry
+        await self._send_recipe(frag)
+        self._due.append(frag)
+        return {"status": "applied", "fragment": frag.request.req_id, "epoch": frag.epoch}
+
+    async def _send_recipe(self, frag) -> None:
+        """Tell the fragment's leaf host to add its recipe at the tick whose tag its Reserve will carry."""
+        tick = frag.epoch + (1 if self.flags.allocator in BATCHED else 0)
         leaf = frag.route.domains[0]
         body = {"route": enc_route(frag.route), "stages": [dataclasses.asdict(s) for s in frag.stages], "tick": tick}
         if leaf == self.domain:
             self._fragment_in(body)
         else:
             await self._post(self.url_of(leaf), "/v2/fragment", body)
-        self._due.append(frag)
-        return {"status": "applied", "fragment": frag.request.req_id, "epoch": frag.epoch}
 
     def _fragment_in(self, body: Mapping) -> None:
         self._fragments.append((body["tick"], dec_route(body["route"]), tuple(dec_stage(s) for s in body["stages"])))
