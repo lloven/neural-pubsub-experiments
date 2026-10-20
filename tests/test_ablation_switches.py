@@ -167,7 +167,7 @@ def test_switches_recorded_in_flags_and_log(tmp_path):
     epoch_log.write_flags(tmp_path, flags.record())
     on_disk = json.loads((tmp_path / "flags.json").read_text())
     assert on_disk == {"ALLOCATOR": "capacity_first_fit", "FEDERATION": "on", "RESERVATION_LEDGER": "on",
-                       "GOVERNANCE": "off", "PRICES": "fixed", "ARM": ""}
+                       "GOVERNANCE": "off", "PRICES": "fixed", "ARM": "", "DATA_PLANE": "direct"}
     hosts = hosts_with(flags)
     rec = hosts["C"].tick(1)
     assert rec.flags == flags.record() and rec.reserve_prices == hosts["C"].reserve_prices

@@ -39,6 +39,15 @@ slot when its segment ends and hands the rest to the next host, the last one
 reporting to the origin (``/v2/complete``). A failed stage is re-placed once
 inside its host domain, the re-placement logged.
 
+Data plane (12-PLAN section 13 package 1; ``DATA_PLANE``). The above is ``broker``. Under ``direct`` (the default)
+the origin builds the committed route plan at launch (every market stage with its host domain, its host broker and a
+reserved worker on the VM its commit assigned; peers' workers come with their Exports) and, after the DU segment,
+sends it to the first stages' workers. Each worker forwards its output straight to its successors' workers and
+reports the stage to its host broker, which keeps the ledger (``complete_stage``), the stage CSV, the release at the
+segment's end and the completion to the origin. A fragment still waits at its leaf host for the parent's ``after``
+stages, which then sends its plan. A revocation asks the stage's worker to skip it (refused once started). A worker
+that cannot reach the next hop reports it, and the host runs the failure release.
+
 Inter-broker calls go through the injected ``httpx.AsyncClient``, so tests run
 three brokers and their workers in one process over an ASGI router.
 """
@@ -68,7 +77,7 @@ from fastapi import FastAPI, HTTPException
 from src.broker import admission as adm
 from src.broker.b1_v2 import DISPATCH_COLUMNS
 from src.broker.models import RegisterRequest, RegisterResponse, StageResultRequest
-from src.broker.route_dispatch import segments
+from src.broker.route_dispatch import segments, stage_assignment
 from src.market.ablation import Flags
 from src.market.allocators import DEFAULT_LIGHT_S_PER_DEMAND, EpochView
 from src.market.cbba import DEFAULT_MAX_ROUNDS
@@ -295,6 +304,7 @@ class PeerHost:
         self.rtt_min_ms: dict[str, float] = {}
         self.stage_prices: dict[str, float] = {}  # SL
         self.residual_at_tick: dict[str, float] = {}  # SL
+        self.workers: dict[str, list] = {}  # direct data plane: node -> [vm, url]
 
     def update(self, msg: Mapping) -> None:
         if self.epoch is not None and msg["epoch"] < self.epoch:
@@ -308,6 +318,7 @@ class PeerHost:
         self.rtt_min_ms = dict(msg.get("rtt_min_ms") or {})
         self.stage_prices = dict(msg.get("stage_type_posted_price") or {})
         self.residual_at_tick = dict(msg.get("residuals_s") or {})
+        self.workers = dict(msg.get("workers") or {})
 
     def call(self, path: str, body: dict) -> dict:
         return self._call(self.url, path, body)
@@ -378,6 +389,7 @@ class Pipeline:
     segments: list  # [(domain, [Stage])], route order, "local" first if any
     edges: list  # [(source, target)] intra-pipeline
     t_admit: float
+    plan: Optional[dict] = None  # direct data plane: the committed route plan (route_dispatch.stage_assignment)
 
 
 @dataclass
@@ -402,6 +414,8 @@ class SegmentRun:
     rows: dict = field(default_factory=dict)
     failed: bool = False
     over: bool = False
+    plan: Optional[dict] = None  # direct data plane: the workers run the stages, this host keeps the books
+    sent: bool = False  # direct: the plan went to the segment's first workers
 
 
 # ------------------------------------------------------------------ the broker
@@ -452,6 +466,7 @@ class DomainBroker:
         self._done: dict[str, dict] = defaultdict(dict)
         self._failed: set = set()  # parents released after a failure
         self._waiting: dict[str, list] = defaultdict(list)  # parent id -> [(SegmentRun, after stage ids)]
+        self._ended: set = set()  # direct: segments ended here (a late report does not reopen one)
         # clearer
         self._bids: dict[int, dict[str, list]] = defaultdict(dict)
         self._clearing: dict[int, asyncio.Future] = {}
@@ -505,6 +520,10 @@ class DomainBroker:
     def _hosts(self) -> dict:
         return {self.domain: self.host, **self.peers}
 
+    @property
+    def direct(self) -> bool:
+        return self.flags.data_plane == "direct"
+
     def url_of(self, domain: str) -> str:
         return self.config.self_url if domain == self.domain else self.config.peers[domain]
 
@@ -544,6 +563,8 @@ class DomainBroker:
         self._close(closing)
         msg = export_message(self.domain, k, rec.t_tick, rec.export, rec.full, rec.prices, rtt_min, rtt_ewma,
                              rec.reserve_prices)
+        if self.direct:  # the data plane's next hops: this domain's workers (counted as cross-domain information)
+            msg["workers"] = {n: [w.vm, w.url] for n, w in self.workers.items()}
         if self.flags.sl:  # stage items: the posted stage-type prices and the residual thread-seconds per VM
             msg.update(stage_type_posted_price=rec.stage_type_posted_price, residuals_s=rec.residuals_s,
                        outside_proved_region=True)
@@ -851,7 +872,8 @@ class DomainBroker:
             dom = next((d for d, st in p.segments if any(s.id == ev.stage_id for s in st)), None)
             if dom in (None, "local"):
                 return {"status": "refused", "revoked": False}
-            r = await self._revoke_at(dom, req_id, ev.stage_id)
+            worker = p.plan["stages"][ev.stage_id]["url"] if p.plan else None
+            r = await self._revoke_at(dom, req_id, ev.stage_id, worker)
             return {"status": "applied", "revoked": r}
         if self.flags.sl:
             return {"status": "refused", "reason": "no appends under SL (it runs W0)"}
@@ -873,13 +895,28 @@ class DomainBroker:
     def _fragment_in(self, body: Mapping) -> None:
         self._fragments.append((body["tick"], dec_route(body["route"]), tuple(dec_stage(s) for s in body["stages"])))
 
-    async def _revoke_at(self, domain: str, req_id: str, stage_id: str) -> bool:
+    async def _revoke_at(self, domain: str, req_id: str, stage_id: str, worker: Optional[str] = None) -> bool:
         if domain == self.domain:
-            return await self.revoke(req_id, stage_id)
-        return (await self._post(self.url_of(domain), "/v2/revoke", {"req_id": req_id, "stage_id": stage_id}))["revoked"]
+            return await self.revoke(req_id, stage_id, worker)
+        return (await self._post(self.url_of(domain), "/v2/revoke",
+                                 {"req_id": req_id, "stage_id": stage_id, "worker": worker}))["revoked"]
 
-    async def revoke(self, req_id: str, stage_id: str) -> bool:
-        """Skip a committed stage that has not been dispatched: it leaves O_v now (F-3)."""
+    def _open_stage(self, req_id: str, stage_id: str) -> bool:
+        with self.host._lock:
+            return stage_id in (self.domain_host.work._open.get(req_id) or {})
+
+    async def revoke(self, req_id: str, stage_id: str, worker: Optional[str] = None) -> bool:
+        """Skip a committed stage that has not been dispatched: it leaves O_v now (F-3). Direct data plane
+        (``worker``: the stage's reserved worker): the worker skips it unless it already started."""
+        if worker is not None:
+            if not await self._thread(self._open_stage, req_id, stage_id):
+                return False
+            try:
+                ok = (await self._post(worker, "/v2/skip", {"pipeline_id": req_id, "stage_id": stage_id}))["skipped"]
+            except httpx.HTTPError as exc:
+                log.warning("%s: skip of %s/%s at %s failed: %s", self.domain, req_id, stage_id, worker, exc)
+                return False
+            return bool(ok) and await self._thread(self.host.revoke, req_id, stage_id)
         run = self.segs.get(req_id)
         if run is not None and (stage_id in run.started or stage_id not in run.stages):
             return False
@@ -905,8 +942,50 @@ class DomainBroker:
             dag = TEMPLATES[req.template]()
             segs = [(d, [dag.get_stage(s) for s in ids]) for d, ids in segments(dag, route)]
             edges = [(e.source_id, e.target_id) for e in dag.edges]
-        self.pipelines[req.req_id] = Pipeline(item, route, segs, edges, self.now())
+        p = self.pipelines[req.req_id] = Pipeline(item, route, segs, edges, self.now())
+        if self.direct:  # built now, so a revocation during the DU segment finds the stage's worker
+            p.plan = self._route_plan(req.req_id, p, stage_vms)
         self._spawn(self._run_origin(req.req_id, dict(stage_vms)))
+
+    def _route_plan(self, req_id: str, p: Pipeline, stage_vms: Mapping[str, str]) -> Optional[dict]:
+        """The committed route plan (route_dispatch.stage_assignment): each market stage on a worker of the VM its
+        commit assigned (a light stage: any worker of its domain), round robin; None if a domain has no worker."""
+        stages = {}
+        for d, st in p.segments:
+            if d == "local":
+                continue
+            pool = ([(n, w.vm, w.url) for n, w in self.workers.items()] if d == self.domain
+                    else [(n, v, u) for n, (v, u) in self.peers[d].workers.items()])
+            for s in st:
+                vm = stage_vms.get(s.id)
+                cands = [w for w in pool if w[1] == vm] or pool
+                if not cands:
+                    log.warning("%s: no worker known in %s for %s/%s", self.domain, d, req_id, s.id)
+                    return None
+                n, v, u = cands[next(self._rr) % len(cands)]
+                stages[s.id] = {"stage": dataclasses.asdict(s), "domain": d, "broker": self.url_of(d), "vm": v,
+                                "node": n, "url": u}
+        after = None
+        if isinstance(p.item, adm.Fragment):
+            after = {"req_id": p.item.request.parent_id, "stages": list(p.item.after)}
+        return {"req_id": req_id, "origin": self.domain, "t_admit": p.t_admit, "edges": [list(e) for e in p.edges],
+                "segments": [[d, [s.id for s in st]] for d, st in p.segments if d != "local"], "stages": stages,
+                "t_done": {}, "after": after}
+
+    async def _send_plan(self, plan: dict, extra: Optional[Mapping[str, float]] = None) -> None:
+        """Send the plan to the workers of its first stages (no market predecessor); raises on a refused hop."""
+        roots = [s for s in plan["stages"] if not any(b == s and a in plan["stages"] for a, b in plan["edges"])]
+
+        async def one(sid: str) -> None:
+            t_in = {a: plan["t_done"][a] for a, b in plan["edges"] if b == sid and a in plan["t_done"]}
+            await self._send_stage(plan, sid, {**t_in, **(extra or {})}, plan["stages"][sid]["url"])
+
+        await asyncio.gather(*(one(s) for s in roots))
+
+    async def _send_stage(self, plan: dict, sid: str, t_done_in: Mapping[str, float], url: str) -> None:
+        body = {**stage_assignment(plan, sid, t_done_in), "t_send": self.now()}
+        r = await self.client.post(f"{url.rstrip('/')}/execute", json=body, timeout=self.config.http_timeout_s)
+        r.raise_for_status()
 
     async def _run_origin(self, req_id: str, stage_vms: dict) -> None:
         p = self.pipelines[req_id]
@@ -923,6 +1002,20 @@ class DomainBroker:
                "segments": [[d, [dataclasses.asdict(s) for s in st]] for d, st in segs]}
         if isinstance(p.item, adm.Fragment):
             msg["after"] = {"req_id": p.item.request.parent_id, "stages": list(p.item.after)}
+        if self.direct:
+            if p.plan is None:
+                await self.complete({"req_id": req_id, "success": False, "error": "no worker for a planned stage"})
+                return
+            p.plan["t_done"] = msg["t_done"]
+            if msg.get("after"):  # a fragment: its leaf host holds it for the parent's stages, then sends the plan
+                msg["plan"] = p.plan
+            else:
+                try:
+                    await self._send_plan(p.plan)
+                except httpx.HTTPError as exc:
+                    log.warning("%s: plan of %s not delivered: %s", self.domain, req_id, exc)
+                    await self.complete({"req_id": req_id, "success": False, "error": f"hand-off failed: {exc}"})
+                return
         await self._forward(msg)
 
     async def _forward(self, msg: dict) -> None:
@@ -955,7 +1048,7 @@ class DomainBroker:
         preds = {s: {a for a, b in msg["edges"] if b == s and a in st} for s in st}
         run = SegmentRun(msg["req_id"], msg["origin"], st, preds, dict(msg["stage_vms"]), rest, msg["edges"],
                          self.now(), msg.get("t_admit", 0.0), dict(msg.get("t_done", {})), msg.get("after"),
-                         skipped=set(self._skip.pop(msg["req_id"], set())) & set(st))
+                         skipped=set(self._skip.pop(msg["req_id"], set())) & set(st), plan=msg.get("plan"))
         self.segs[run.req_id] = run
         dep = msg.get("after")
         if dep and not set(dep["stages"]) <= self._done[dep["req_id"]].keys():
@@ -977,14 +1070,30 @@ class DomainBroker:
             self._waiting.pop(req_id, None)
 
     async def release_failed(self, req_id: str) -> None:
-        """A pipeline failed: release it here; fragment segments waiting for it fail without dispatch."""
+        """A pipeline failed: release it here; fragment segments waiting for it fail without dispatch. Direct data
+        plane: a segment still running here ends now (its later reports are ignored)."""
         await self._thread(self.host.release, req_id)
         self._failed.add(req_id)
+        run = self.segs.get(req_id)
+        if run is not None and run.plan is not None and not run.over:
+            run.over = run.failed = True
+            self.segs.pop(req_id, None)
+            self._ended.add(req_id)
+            self._write_stages(run)
         for run, _ in self._waiting.pop(req_id, []):
             await self._stage_failed(run, next(iter(run.stages)), f"parent {req_id} failed")
 
     async def _advance(self, run: SegmentRun) -> None:
         if run.over:
+            return
+        if run.plan is not None:  # direct: the workers run the stages; this host only starts a held fragment
+            if not run.sent:
+                run.sent = True
+                extra = {s: self._done[run.after["req_id"]][s] for s in run.after["stages"]} if run.after else {}
+                try:
+                    await self._send_plan(run.plan, extra)
+                except httpx.HTTPError as exc:
+                    await self._stage_failed(run, next(iter(run.stages)), f"hand-off failed: {exc}")
             return
         changed = True
         while changed:
@@ -1022,14 +1131,17 @@ class DomainBroker:
                 self._rec.replacements.append({"req_id": run.req_id, "stage_id": sid, "to": w.node_id,
                                                "excluded": sorted(tried), "t": self.now()})
             run.attempts[sid] += 1
-            run.rows[sid] = {"node": w.node_id, "vm": w.vm, "t_dispatch": self.now(),
-                             "t_ready": self._t_ready(run, sid)}
+            t_ready = run.rows.get(sid, {}).get("t_ready") if run.plan else self._t_ready(run, sid)
+            run.rows[sid] = {"node": w.node_id, "vm": w.vm, "t_dispatch": self.now(), "t_ready": t_ready}
             payload = {"pipeline_id": run.req_id, "stage_id": sid, "stage_type": stage.stage_type,
                        "computational_demand": stage.computational_demand, "input_data": "",
                        "metadata": {"broker_id": self.domain, "pipeline_type": "v2",
                                     "tier": (stage.metadata or {}).get("domain", "")},
                        "result_url": self.config.self_url}
-            run.rows[sid]["t_send"] = self.now()
+            if run.plan is not None:  # direct: a re-placement carries the plan; its inputs are in
+                payload = stage_assignment(run.plan, sid, {a: t_ready for a, b in run.edges
+                                                           if b == sid and a in run.plan["stages"]})
+            run.rows[sid]["t_send"] = payload["t_send"] = self.now()
             try:
                 r = await self.client.post(f"{w.url.rstrip('/')}/execute", json=payload,
                                            timeout=self.config.dispatch_timeout_s)
@@ -1049,6 +1161,8 @@ class DomainBroker:
         return max([run.t_admit, *done])
 
     async def stage_result(self, req: StageResultRequest) -> dict:
+        if req.route_plan is not None:
+            return await self._direct_result(req)
         run = self.segs.get(req.pipeline_id)
         if run is None or req.stage_id not in run.stages or run.over:
             return {"status": "unknown_pipeline", "pipeline_id": req.pipeline_id}
@@ -1068,6 +1182,50 @@ class DomainBroker:
         await self._advance(run)
         return {"status": "ok"}
 
+    def _run_from_plan(self, plan: Mapping) -> SegmentRun:
+        segs = plan["segments"]
+        i = next(j for j, (d, _) in enumerate(segs) if d == self.domain)
+        st = {s: dec_stage(plan["stages"][s]["stage"]) for s in segs[i][1]}
+        preds = {s: {a for a, b in plan["edges"] if b == s and a in st} for s in st}
+        return SegmentRun(plan["req_id"], plan["origin"], st, preds, {s: plan["stages"][s]["vm"] for s in st},
+                          segs[i + 1:], plan["edges"], self.now(), plan["t_admit"], after=plan.get("after"),
+                          plan=dict(plan), sent=True)
+
+    async def _direct_result(self, req: StageResultRequest) -> dict:
+        """Direct data plane: a worker's completion event. The segment's books open with its first report."""
+        pid, sid, plan = req.pipeline_id, req.stage_id, req.route_plan
+        run = self.segs.get(pid)
+        mine = (plan["stages"].get(sid) or {}).get("domain") == self.domain
+        if run is None and mine and pid not in self._ended and pid not in self._failed:
+            run = self.segs[pid] = self._run_from_plan(plan)
+        if run is None or sid not in run.stages or run.over:
+            return {"status": "unknown_pipeline", "pipeline_id": pid}
+        run.attempts[sid] = max(run.attempts[sid], 1)
+        w = self.workers.get(req.node_id)
+        row = run.rows.setdefault(sid, {})
+        row.update(node=req.node_id, vm=w.vm if w else plan["stages"][sid]["vm"], t_dispatch=req.t_send,
+                   t_ready=req.t_ready, t_send=req.t_send)
+        if not req.skipped:  # a skipped stage never ran: no stage row
+            row.update(ms=req.processing_time_ms, backend=req.compute_backend, model_sha256=req.model_sha256,
+                       server_ms=req.server_ms, success=req.success, server_t0=req.server_t0,
+                       server_t1=req.server_t1)
+        if not req.success:
+            if run.attempts[sid] < 2:  # re-placed once inside the host domain
+                self._spawn(self._dispatch(run, sid, exclude={req.node_id}))
+            else:
+                await self._stage_failed(run, sid, req.error or "stage failed")
+            return {"status": "ok"}
+        run.finished.add(sid)
+        run.t_done[sid] = self.now()
+        self._mark_done(pid, sid)
+        if not req.skipped:
+            await self._thread(self._complete_stage, pid, sid)
+        if req.next_hop_error:
+            await self._stage_failed(run, sid, req.next_hop_error)
+        elif len(run.finished) == len(run.stages):
+            await self._end_segment(run)
+        return {"status": "ok"}
+
     def _complete_stage(self, req_id: str, stage_id: str) -> None:
         with contextlib.suppress(KeyError):  # light stages are not in O_v
             self.host.complete_stage(req_id, stage_id)
@@ -1082,6 +1240,7 @@ class DomainBroker:
             return
         run.over = True
         self.segs.pop(run.req_id, None)
+        self._ended.add(run.req_id)
         await self._thread(self.host.release, run.req_id)
         if self._rec is not None:
             self._rec.segments.append({"req_id": run.req_id, "domain": self.domain, "stages": run.rows,
@@ -1096,6 +1255,8 @@ class DomainBroker:
             else:
                 with contextlib.suppress(httpx.HTTPError):
                     await self._post(self.url_of(run.origin), "/v2/complete", body)
+            return
+        if run.plan is not None and run.rest:  # direct: the next segment's workers already have the data
             return
         await self._forward(msg)
 
@@ -1451,7 +1612,7 @@ class DomainBroker:
 
         @app.post("/v2/revoke")
         async def revoke(body: dict) -> dict:
-            return {"revoked": await broker.revoke(body["req_id"], body["stage_id"])}
+            return {"revoked": await broker.revoke(body["req_id"], body["stage_id"], body.get("worker"))}
 
         @app.post("/v2/fragment")
         def fragment(body: dict) -> dict:

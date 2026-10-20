@@ -31,9 +31,10 @@ def _current_loop_after():
     asyncio.set_event_loop(asyncio.new_event_loop())
 
 
-def test_revocation_skips_the_stage_at_its_host(tmp_path):
+@pytest.mark.parametrize("plane", ["direct", "broker"])
+def test_revocation_skips_the_stage_at_its_host(tmp_path, plane):
     async def go():
-        fed = Fed(tmp_path, device_s=0.05)  # the DU segment takes ~0.1 s: the event lands before the edge segment
+        fed = Fed(tmp_path, device_s=0.05, flags=Flags(data_plane=plane))  # the DU segment takes ~0.1 s: the event lands before the edge segment
         await fed.start()
         await fed.tick(0)
         d = (await fed.submit(offered("r1")))["decision"]
@@ -42,7 +43,9 @@ def test_revocation_skips_the_stage_at_its_host(tmp_path):
         assert out == {"status": "applied", "revoked": True}
         assert "ric_validate" not in fed.brokers["E1"].domain_host.work._open["r1"]  # left O_v at once
         await fed.drain()
-        ran = {e["stage_id"] for w in VM_OF_WORKER for e in fed.router.calls(w, "/execute") if e["pipeline_id"] == "r1"}
+        # ran: reported as executed (direct: the skipped stage's worker passes its input through, skipped=True)
+        ran = {e["stage_id"] for e in fed.router.calls(path="/result") if e["pipeline_id"] == "r1"
+               and not e.get("skipped")}
         assert "ric_validate" not in ran and {"ric_predict", "nrt_aggregate", "smo_report"} <= ran
         assert fed.brokers["E1"].completed["r1"]["success"] is True
         # A second revocation of a stage that already ran is refused.

@@ -379,7 +379,7 @@ _WORKER_VARS = (
     "WORKER_LIGHT_MS_PER_DEMAND")
 #: 15 section 3.3 flags plus the role variables, on broker and workers.
 _SHARED_VARS = ("ALLOCATOR", "FEDERATION", "RESERVATION_LEDGER", "GOVERNANCE",
-                "PRICES", "ARM", "DEVICE_BACKEND", "ROLE", "CLEARER")
+                "PRICES", "ARM", "DATA_PLANE", "DEVICE_BACKEND", "ROLE", "CLEARER")
 #: The epoch clock: broker only since V14 (workers hold no epoch account).
 _BROKER_VARS = ("EPOCH_S", "EPOCH_T0")
 

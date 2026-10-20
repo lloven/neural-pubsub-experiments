@@ -1,0 +1,243 @@
+"""Control/data-plane split (12-PLAN section 13, approved package 1).
+
+Brokers price, admit and reserve once per epoch (control plane). Under ``DATA_PLANE=direct`` (the default) the
+origin sends the committed route plan (stage list, reserved VM and worker address per stage, the route's segments)
+to the first stage's worker; each worker forwards its stage's output straight to the next reserved worker and
+reports the stage to its own domain's broker, which keeps the ledger, the stage CSV, fragments, revocations and the
+failure release. ``DATA_PLANE=broker`` is the earlier path: every stage dispatched by its host broker, segments
+handed broker to broker.
+"""
+
+import asyncio
+import csv
+import dataclasses
+import json
+
+import httpx
+import pytest
+
+from src.market import routes
+from src.market.ablation import Flags
+from src.measurement.epoch_log import read_run
+from src.workload.schedules import DynamicEvent
+from tests.federation_http import TPD, URL, VM_OF_WORKER, Fed, drive, offered
+
+DIRECT, BROKER = Flags(), Flags(data_plane="broker")
+BROKER_HOSTS = {u[len("http://"):] for u in URL.values()}
+
+
+@pytest.fixture(autouse=True)
+def _current_loop_after():
+    yield
+    asyncio.set_event_loop(asyncio.new_event_loop())
+
+
+def _tap(fed, server=None):
+    """Every request through the router as (sender, host, path, body); a worker's requests carry its node id.
+    ``server``: a booked server interval (t0, t1) put on every result, as an endpoint worker reports it."""
+    for w in fed.workers:
+        w._http_client = httpx.AsyncClient(transport=fed.router, headers={"x-src": w.config.node_id}, timeout=30.0)
+    seen, handle = [], fed.router.handle_async_request
+
+    async def rec(request):
+        body = json.loads(request.content) if request.content else None
+        if server and request.url.path == "/result":
+            body.update(server_t0=server[0], server_t1=server[1])
+            request = httpx.Request(request.method, request.url, json=body, headers=request.headers)
+        seen.append((request.headers.get("x-src"), request.url.host, request.url.path, body))
+        return await handle(request)
+
+    fed.router.handle_async_request = rec
+    return seen
+
+
+def _execs(seen, pid):
+    return {b["stage_id"]: (src, host, b) for src, host, p, b in seen if p == "/execute" and b["pipeline_id"] == pid}
+
+
+def _preds(template):
+    dag = routes.TEMPLATES[template]()
+    return {s: {e.source_id for e in dag.edges if e.target_id == s} for s in dag.stages}
+
+
+async def _one(fed, *reqs):
+    await fed.start()
+    await fed.tick(0)
+    out = [await fed.submit(r) for r in reqs]
+    await fed.drain()
+    return out
+
+
+def test_stage_output_goes_worker_to_worker(tmp_path):
+    fed = Fed(tmp_path, flags=DIRECT)
+    seen = _tap(fed)
+    (a,) = asyncio.run(_one(fed, offered("r1")))
+    assert a["decision"]["route_id"] == "cqi_chain/E1/E1/cb"
+    assert fed.brokers["E1"].completed["r1"]["success"] is True
+    ex = _execs(seen, "r1")
+    preds = _preds("cqi_chain")
+    market = [s for s in routes.TEMPLATES["cqi_chain"]().stages if routes.stage_class(
+        routes.TEMPLATES["cqi_chain"]().get_stage(s)) != "device"]
+    assert sorted(ex) == sorted(market)
+    plan = ex["cu_normalize"][2]["route_plan"]
+    assert set(plan["stages"]) == set(market)
+    for sid, (src, host, body) in ex.items():
+        assert host == plan["stages"][sid]["node"]  # the reserved worker of the plan
+        assert body["route_plan"]["stages"] == plan["stages"]  # the whole plan travels with the data
+        market_preds = preds[sid] & set(market)
+        if not market_preds:  # the root market stage: the origin broker sends the plan
+            assert src is None
+        else:  # every other stage: straight from the worker that ran its predecessor
+            (p,) = market_preds
+            assert src == ex[p][1], sid
+    # the edge-to-cloud hop is worker to worker, no broker-to-broker segment hand-off
+    assert VM_OF_WORKER[ex["nrt_aggregate"][0]] == "vm1" and VM_OF_WORKER[ex["nrt_aggregate"][1]] in ("vm3", "vm4")
+    assert not [b for _, _, p, b in seen if p == "/v2/segment"]
+    # the model stages run on the VM their commit reserved
+    for sid, vm in a["decision"]["stage_vms"].items():
+        assert VM_OF_WORKER[ex[sid][1]] == vm
+    assert plan["stages"]["nrt_aggregate"]["vm"] == a["decision"]["stage_vms"]["nrt_aggregate"]
+
+
+def test_completion_reported_to_broker_for_ledger(tmp_path):
+    fed = Fed(tmp_path, flags=DIRECT)
+    seen = _tap(fed, server=(7.0, 8.5))
+
+    async def go():
+        await _one(fed, offered("r1"), offered("r2", template="anomaly_sp", origin="E2"))
+        await fed.tick(1)
+        await fed.close()
+
+    asyncio.run(go())
+    host_of = {"E1": "e1", "E2": "e2", "C": "c"}
+    results = {(b["pipeline_id"], b["stage_id"]): (src, host) for src, host, p, b in seen if p == "/result"}
+    assert len(results) == len([p for _, _, p, _ in seen if p == "/result"])  # once per stage, a join included
+    assert len([1 for _, _, p, b in seen if p == "/execute" and b["stage_id"] == "ric_fuse"]) == 2  # its 2 inputs
+    for _, _, p, b in seen:  # the broker dispatched none of them: the worker reports its own G-e timestamps
+        if p == "/result":
+            assert b["t_ready"] is not None and b["t_send"] is not None and b["route_plan"], b["stage_id"]
+    for pid, origin, template in (("r1", "E1", "cqi_chain"), ("r2", "E2", "anomaly_sp")):
+        assert fed.brokers[origin].completed[pid]["success"] is True
+        dag = routes.TEMPLATES[template]()
+        route = fed.brokers[origin].pipelines[pid].route
+        for dom, ids in routes_segments(dag, route):
+            for sid in ids:
+                if dom == "local":
+                    continue
+                src, host = results[(pid, sid)]
+                assert host == host_of[dom] and src in VM_OF_WORKER, (pid, sid)  # the worker reports to its broker
+    recs = read_run(tmp_path)
+    completes = {(r.domain, x["req_id"], x["stage_id"]) for r in recs for x in r.ledger if x["op"] == "complete"}
+    commits = {(r.domain, x["req_id"], s) for r in recs for x in r.ledger if x["op"] == "commit" for s in x["stages"]}
+    assert commits and completes == commits  # every committed model stage completed in its host's ledger
+    for b in fed.brokers.values():
+        assert not b.segs and not b.domain_host._holds and not any(b.domain_host.work._open.values())
+    rows = {}
+    for d in ("E1", "E2", "C"):
+        with open(tmp_path / f"stages-{d}.csv") as f:
+            rows.update({(x["pipeline"], x["stage"]): x for x in csv.DictReader(f) if x["backend"] != "device"})
+    assert {k for k in results} == set(rows)
+    clock = fed.brokers["E1"].config.clock
+    for x in rows.values():  # G-e inputs: the worker-side ready and send times, the server's booked interval
+        assert float(x["t_ready"]) <= float(x["t_send"]) and x["success"] == "True"
+        assert (float(x["server_t0"]), float(x["server_t1"])) == (7.0, 8.5)
+        assert x["epoch"] == str(clock.index(float(x["t_send"])))  # the dispatch epoch
+
+
+def routes_segments(dag, route):
+    from src.broker.route_dispatch import segments
+
+    return segments(dag, route)
+
+
+def test_next_hop_failure_triggers_release(tmp_path):
+    fed = Fed(tmp_path, flags=DIRECT)
+    seen = _tap(fed)
+
+    async def go():
+        await fed.start()
+        await fed.tick(0)
+        fed.router.down |= {"w3a", "w4a"}  # C's workers: the edge's last stage cannot reach the next hop
+        assert (await fed.submit(offered("r1")))["decision"]["route_id"] == "cqi_chain/E1/E1/cb"
+        await fed.drain()
+
+    asyncio.run(go())
+    e1 = fed.brokers["E1"]
+    assert e1.completed["r1"]["success"] is False
+    (rep,) = [b for src, host, p, b in seen if p == "/result" and b["stage_id"] == "ric_validate"]
+    assert rep["success"] is True and "nrt_aggregate" in rep["next_hop_error"]
+    assert [b for _, host, p, b in seen if p == "/v2/release" and host == "c"] == [{"req_id": "r1"}]
+    for b in fed.brokers.values():  # the existing release path ran at every host on the route
+        assert not b.segs and not b.domain_host.work._open.get("r1") and not b.domain_host._holds
+        assert all("r1" not in s for s in b.domain_host.live.values())
+
+
+def test_fragment_waits_for_parent_stage_on_direct_path(tmp_path):
+    fed = Fed(tmp_path, flags=DIRECT, device_s=0.02, speed=0.02)  # the parent runs ~1 s: the fragment is early
+    seen = _tap(fed)
+    dag = routes.TEMPLATES["cqi_chain"]()
+    last = dag.get_stage("smo_report")
+    new = dataclasses.replace(last, id="smo_report_app", metadata=dict(last.metadata))
+    frag = dataclasses.replace(offered("r1.a", value=50.0, agent="r1"), t=None, parent_id="r1")
+    ev = DynamicEvent("append", 0.0, stages=(new,), after=("smo_report",), fragment=frag)
+
+    async def go():
+        await fed.start()
+        await fed.tick(0)
+        await fed.submit(offered("r1"))
+        r = await fed.client.post(f"{URL['E1']}/v2/submit", json={"req_id": "r1", "event": dataclasses.asdict(ev)})
+        assert r.json()["status"] == "applied"
+        await fed.tick(1)
+        assert "r1.a" in fed.brokers["E1"].pipelines and "r1" not in fed.brokers["E1"].completed
+        await fed.drain()
+
+    asyncio.run(go())
+    assert fed.brokers["E1"].completed["r1.a"]["success"] is True
+    idx = {(p, b["pipeline_id"], b["stage_id"]): i for i, (_, _, p, b) in enumerate(seen)
+           if p in ("/execute", "/result")}
+    sent = idx[("/execute", "r1.a", "smo_report_app")]
+    assert sent > idx[("/result", "r1", "smo_report")]  # precedence unchanged: after the parent's stage reported
+    src, host, body = next((s, h, b) for s, h, p, b in seen if p == "/execute" and b["pipeline_id"] == "r1.a")
+    assert src is None and body["route_plan"]["stages"].keys() == {"smo_report_app"}  # the leaf host's gate sends it
+    assert VM_OF_WORKER[host] in ("vm3", "vm4")
+    # the parent itself ran on the data plane
+    assert _execs(seen, "r1")["nrt_aggregate"][0] in VM_OF_WORKER
+
+
+def test_flag_broker_reproduces_old_path(tmp_path):
+    assert Flags().data_plane == "direct" and Flags().record()["DATA_PLANE"] == "direct"
+    assert Flags.from_env({"DATA_PLANE": "broker"}) == BROKER
+    with pytest.raises(ValueError):
+        Flags(data_plane="p2p")
+    fed = Fed(tmp_path, flags=BROKER)
+    seen = _tap(fed)
+
+    async def go():
+        out = await _one(fed, offered("r1"))
+        await fed.close()
+        return out
+
+    (a,) = asyncio.run(go())
+    assert a["decision"]["route_id"] and fed.brokers["E1"].completed["r1"]["success"] is True
+    ex = _execs(seen, "r1")
+    assert ex and all(src is None and "route_plan" not in b for src, _, b in ex.values())  # every stage from a broker
+    assert [b["req_id"] for _, host, p, b in seen if p == "/v2/segment" and host == "c"] == ["r1"]
+    assert fed.brokers["E1"].config.resolved()["flags"]["DATA_PLANE"] == "broker"
+    tick = next(r for r in read_run(tmp_path) if r.domain == "E1")
+    assert tick.flags["DATA_PLANE"] == "broker"
+
+
+@pytest.mark.parametrize("arm", ["DEP", "EXA"])
+def test_replay_identities_hold_on_direct(tmp_path, arm):
+    from scripts.replay import replay
+
+    flags = DIRECT if arm == "DEP" else Flags(allocator="exact")
+    fed = Fed(tmp_path, flags=flags)
+    seen = _tap(fed)
+    asyncio.run(drive(fed, epochs=12, per_epoch=8, seed=3, drain_each=False))
+    assert any(src in VM_OF_WORKER for src, _, p, _ in seen if p == "/execute")  # it ran on the data plane
+    results, totals = replay.replay_run(tmp_path, tokens_per_demand=TPD)
+    for r in results:
+        assert r.failures == [], (r.epoch, r.failures)  # V-1, V-2, V-6
+        assert r.exposure + r.rule + r.staleness == pytest.approx(r.w_f - r.w_dep)
+    assert totals["epochs_failed"] == 0 and totals["w_dep"] > 0

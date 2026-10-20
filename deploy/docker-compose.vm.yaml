@@ -51,6 +51,7 @@ x-worker-common: &worker-common
     - ALLOCATOR=${ALLOCATOR:-}
     - FEDERATION=${FEDERATION:-}
     - RESERVATION_LEDGER=${RESERVATION_LEDGER:-}
+    - DATA_PLANE=${DATA_PLANE:-}
     - GOVERNANCE=${GOVERNANCE:-}
     - PRICES=${PRICES:-}
     - ARM=${ARM:-}
@@ -107,6 +108,7 @@ services:
       - ALLOCATOR=${ALLOCATOR:-}
       - FEDERATION=${FEDERATION:-}
       - RESERVATION_LEDGER=${RESERVATION_LEDGER:-}
+      - DATA_PLANE=${DATA_PLANE:-}
       - GOVERNANCE=${GOVERNANCE:-}
       - PRICES=${PRICES:-}
       - ARM=${ARM:-}

@@ -10,6 +10,9 @@
 | SL2  | ``ARM=SL2``                | stage items on the v2 broker (``market.stage_level``; V10s ruling 3) |
 |      | ``ARM=SL``                 | the v1-path SL (stream B's V10s), development only                 |
 
+``DATA_PLANE=direct|broker`` (default ``direct``) selects the data plane of every arm (the
+DomainBroker's worker-to-worker route plan, or the broker-dispatched path); it is recorded like the switches.
+
 F2-off is not built (12:103; 15 F-8). ``ALLOCATOR=exact`` selects the batched arm,
 ``cbba`` and ``hormone`` are later packages. Every switch is written to the run's
 ``flags.json`` (C-S7, ``epoch_log.write_flags``) and to every tick line of the epoch log.
@@ -27,6 +30,7 @@ _VALUES = {
     "reservation_ledger": ("on", "off"),
     "governance": ("on", "off"),
     "prices": ("posted", "fixed"),
+    "data_plane": ("direct", "broker"),
 }
 
 
@@ -38,6 +42,9 @@ class Flags:
     governance: str = "on"
     prices: str = "posted"
     arm: str = ""  # "SL2": the v2 stage-level arm, outside the proved region (src.market.stage_level)
+    # 12-PLAN section 13 package 1: "direct" = workers forward stage outputs to the next reserved worker; "broker" =
+    # every stage dispatched by its host broker. A run-level switch, not an arm: every arm runs on either plane.
+    data_plane: str = "direct"
 
     def __post_init__(self) -> None:
         for name, allowed in _VALUES.items():

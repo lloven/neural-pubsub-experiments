@@ -15,7 +15,7 @@ import yaml
 from scripts import multi_vm_runner as m
 from src.market.ablation import Flags
 
-SWITCHES = ("ALLOCATOR", "FEDERATION", "RESERVATION_LEDGER", "GOVERNANCE", "PRICES", "ARM")
+SWITCHES = ("ALLOCATOR", "FEDERATION", "RESERVATION_LEDGER", "GOVERNANCE", "PRICES", "ARM", "DATA_PLANE")
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -86,6 +86,18 @@ def test_arms_cover_the_ablations_and_reject_conflicts(quiet_run):
     assert Flags.from_env(m.ARMS["DEP"]) == Flags()
     with pytest.raises(ValueError, match="ALLOCATOR"):
         _run(run_id="x", arm="DEP", extra_env={"ALLOCATOR": "exact"})
+
+
+def test_data_plane_is_a_run_switch_on_every_arm(quiet_run):
+    """12-PLAN section 13 package 1: DATA_PLANE is not an arm; any v2 arm runs on either plane, recorded and sent to
+    every VM. The v1 path (centralised arms) relays every stage through its broker, so it records ``broker`` and
+    refuses ``direct`` until it offers one."""
+    results, starts = quiet_run
+    for arm, plane in (("DEP", "broker"), ("EXA", "direct"), ("MKT0", None)):
+        _run(run_id=f"dp-{arm}", arm=arm, extra_env={"DATA_PLANE": plane} if plane else {})
+        flags = json.loads((results / "v2" / f"dp-{arm}" / "flags.json").read_text())
+        assert flags["DATA_PLANE"] == (plane or "direct") == starts[-1]["extra_env"]["DATA_PLANE"], arm
+    # the v1 path: tests/test_runner_v2.py (centralised run_single)
 
 
 def test_v1_runs_still_record_the_switches(quiet_run):

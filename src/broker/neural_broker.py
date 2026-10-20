@@ -721,7 +721,8 @@ class NeuralBroker:
             self.central_log = b1_v2.CentralEpochLog(
                 self.central, env.get("EPOCH_LOG_DIR") or None, env.get("RUN_ID") or self.central.mode,
                 EpochClock(float(env.get("EPOCH_T0") or 0.0), float(env.get("EPOCH_S") or 2.0)),
-                Flags.from_env(env).record())
+                # this v1 path dispatches every stage itself: its data plane is the broker's whatever the env says
+                {**Flags.from_env(env).record(), "DATA_PLANE": "broker"})
         return self.central_log
 
     async def _central_tick_loop(self) -> None:
