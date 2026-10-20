@@ -299,3 +299,30 @@ def test_freed_work_does_not_return_to_a_vm_within_the_epoch():
         i += 1
     got = _epoch_commits(h)
     assert i > 1 and all(o_tick[v] + got[v] <= h.capacity[v] + 1e-9 for v in h.vms), (o_tick, got, h.capacity)
+
+
+def test_server_is_work_conserving():
+    """A1 / G-d: one FIFO queue in front of exactly P* threads; a thread that finishes a call takes the next queued
+    one itself, so threads idle while calls wait only for the in-thread hand-off (microseconds), not an event-loop
+    round trip per call."""
+    from httpx import ASGITransport, AsyncClient
+
+    class Fixed(_MixModel):
+        def decide(self, n_tokens, seed):
+            time.sleep(0.01)
+            return {"label": 0, "probs": [1.0], "n_tokens": n_tokens, "model_sha256": self.sha256, "service_ms": 10.0}
+
+    server = srv.InferenceServer({"m": Fixed()}, p=1, epoch_s=1000.0, epoch_t0=0.0)
+
+    async def main():
+        async with AsyncClient(transport=ASGITransport(app=server.app), base_url="http://t") as c:
+            rs = await asyncio.gather(*(c.post("/v1/decide", json={"model": "m", "n_tokens": 8, "seed": i})
+                                        for i in range(40)))
+            assert all(r.status_code == 200 for r in rs)
+            return (await c.get("/metrics")).json()
+
+    m = asyncio.run(main())
+    busy = sum(e["busy_s"] for e in m["epochs"])
+    idle = sum(e["idle_queued_s"] for e in m["epochs"])
+    assert m["max_concurrency"] == 1 and busy >= 0.4
+    assert idle <= 0.02 * busy, (idle, busy)

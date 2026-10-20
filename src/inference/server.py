@@ -8,7 +8,8 @@ averaged over passes. ``service_ms`` is the time spent in the passes, without
 the wait for a pool thread.
 
 The server owns the VM's capacity: at most P calls run at once (P from the
-bench, P*), and every call's busy time is booked per epoch into an
+bench, P*). Calls wait in the pool's one FIFO queue, and a thread that
+finishes a call takes the next one itself (work conservation, A1), and every call's busy time is booked per epoch into an
 ``EpochWorkAccount`` of P x epoch_s thread-seconds, with the thread-seconds
 idle while a call waited for a thread. ``GET /metrics`` exposes the
 concurrency counter and the per-epoch accounts (gates G-a and G-d).
@@ -41,7 +42,7 @@ import yaml
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
-from src.worker.capacity import EpochWorkAccount, ServerSlots
+from src.worker.capacity import EpochWorkAccount
 
 MODELS_SCHEMA = "nps.models/1"
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -182,7 +183,6 @@ class InferenceServer:
         self.p = p
         self.epoch_s = epoch_s
         self.epoch_t0 = epoch_t0
-        self._slots = ServerSlots(p)
         self._pool = ThreadPoolExecutor(max_workers=p, thread_name_prefix="decide")
         self._lock = threading.Lock()
         self._in_flight = 0
@@ -234,8 +234,9 @@ class InferenceServer:
         self._change(t, queued=delta)
 
     def _call(self, model, n_tokens: int, seed: int) -> dict:
+        """On a pool thread: the call leaves the queue and starts in one step."""
         t0 = time.time()
-        self._running(+1, t0)
+        self._change(t0, running=+1, queued=-1)
         try:
             return model.decide(n_tokens, seed)
         finally:
@@ -252,16 +253,8 @@ class InferenceServer:
         if req.n_tokens < 1:
             raise HTTPException(422, "n_tokens must be >= 1")
         self._queued(+1, time.time())
-        queued = True
-        try:
-            async with self._slots:
-                self._queued(-1, time.time())
-                queued = False
-                return await asyncio.get_running_loop().run_in_executor(
-                    self._pool, self._call, model, req.n_tokens, req.seed)
-        finally:
-            if queued:  # cancelled while waiting for a slot
-                self._queued(-1, time.time())
+        fut = asyncio.get_running_loop().run_in_executor(self._pool, self._call, model, req.n_tokens, req.seed)
+        return await asyncio.shield(fut)  # a cancelled request still runs and books: the queue count stays exact
 
     def metrics(self) -> dict:
         with self._lock:
