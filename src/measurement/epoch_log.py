@@ -1,0 +1,170 @@
+"""Epoch log (07b:163): one JSONL line per (broker, epoch), each carrying its epoch index.
+
+Lines live under ``<run_dir>/epochs-<domain>.jsonl``. A record holds what the
+replay (V8) needs to rebuild W*(F), W*(P) and the posted welfare of the epoch:
+capacities, committed work O_v, residuals and per-VM mean service times at the
+tick; block recipes, exported counts, full counts and posted prices; RTT
+minima and EWMA; peer-export ages; arrivals with their snapshot menus; the
+decisions (admissions with each stage's VM, prices paid, VCG payments, reject
+reasons); segment schedules, re-placements and releases (F-4, V9).
+
+JSON encoding: a block ("E1", "cb") is "E1/cb"; a stage key ("aggregate", 52)
+is "aggregate:52"; ``read_epochs`` decodes both back.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Mapping, Optional
+
+Block = tuple[str, str]
+StageKey = tuple[str, int]
+
+
+def block_id(b: Block) -> str:
+    return f"{b[0]}/{b[1]}"
+
+
+def parse_block(s: str) -> Block:
+    d, kind = s.split("/")
+    return (d, kind)
+
+
+def _key_id(k: StageKey) -> str:
+    return f"{k[0]}:{k[1]}"
+
+
+def _parse_key(s: str) -> StageKey:
+    t, n = s.rsplit(":", 1)
+    return (t, int(n))
+
+
+def _enc_blocks(m: Mapping[Block, object]) -> dict:
+    return {block_id(b): v for b, v in m.items()}
+
+
+def _dec_blocks(m: Mapping[str, object]) -> dict:
+    return {parse_block(b): v for b, v in m.items()}
+
+
+@dataclass(frozen=True)
+class MenuEntry:
+    route_id: str
+    blocks: tuple[Block, ...]
+
+
+@dataclass(frozen=True)
+class Arrival:
+    req_id: str
+    agent_id: str
+    template: str
+    origin: str
+    value: float
+    deadline_ms: float
+    sovereign: bool
+    menu: list[MenuEntry]  # admissible routes at the tick-k snapshot
+    parent_id: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class Decision:
+    req_id: str
+    route_id: Optional[str]  # None = rejected
+    price_paid: Optional[float]
+    vcg_payment: Optional[float]
+    reject_reason: Optional[str]
+    stage_vms: dict[str, str] = field(default_factory=dict)  # stage_id -> VM committed to O_v
+
+
+@dataclass(frozen=True)
+class EpochRecord:
+    run_id: str
+    domain: str
+    epoch: int
+    t_tick: float
+    epoch_s: float = 2.0
+    capacity_s: dict[str, float] = field(default_factory=dict)        # C_v = P*_v x Delta
+    outstanding_s: dict[str, float] = field(default_factory=dict)     # O_v at the tick
+    residuals_s: dict[str, float] = field(default_factory=dict)       # C_v - O_v, floored at 0
+    service_s: dict[str, dict[StageKey, float]] = field(default_factory=dict)  # s-hat per VM and key
+    recipes: dict[Block, list[Counter]] = field(default_factory=dict)
+    export: dict[Block, int] = field(default_factory=dict)
+    full: dict[Block, int] = field(default_factory=dict)              # count at zero committed work
+    prices: dict[Block, float] = field(default_factory=dict)
+    rtt_min_ms: dict[str, float] = field(default_factory=dict)
+    rtt_ewma_ms: dict[str, float] = field(default_factory=dict)
+    peer_export_age_ms: dict[str, float] = field(default_factory=dict)
+    arrivals: list[Arrival] = field(default_factory=list)
+    decisions: list[Decision] = field(default_factory=list)
+    segments: list[dict] = field(default_factory=list)
+    replacements: list[dict] = field(default_factory=list)
+    releases: list[dict] = field(default_factory=list)
+    loadavg: tuple[float, ...] = ()
+    weights: tuple[float, ...] = ()                                   # F2 split weights (logged tie rule)
+
+
+REPLAY_FIELDS = ("epoch", "domain", "capacity_s", "outstanding_s", "residuals_s", "service_s", "recipes",
+                 "export", "full", "prices", "rtt_min_ms", "arrivals", "decisions", "releases")
+
+
+def to_json(r: EpochRecord) -> dict:
+    d = dataclasses.asdict(r)
+    d["service_s"] = {v: {_key_id(k): s for k, s in t.items()} for v, t in r.service_s.items()}
+    d["recipes"] = {block_id(b): [{_key_id(k): n for k, n in c.items()} for c in cs] for b, cs in r.recipes.items()}
+    for f in ("export", "full", "prices"):
+        d[f] = _enc_blocks(getattr(r, f))
+    for a in d["arrivals"]:
+        for m in a["menu"]:
+            m["blocks"] = [block_id(b) for b in m["blocks"]]
+    return d
+
+
+def from_json(d: dict) -> EpochRecord:
+    d = dict(d)
+    d["service_s"] = {v: {_parse_key(k): s for k, s in t.items()} for v, t in d["service_s"].items()}
+    d["recipes"] = {parse_block(b): [Counter({_parse_key(k): n for k, n in c.items()}) for c in cs]
+                    for b, cs in d["recipes"].items()}
+    for f in ("export", "full", "prices"):
+        d[f] = _dec_blocks(d[f])
+    d["arrivals"] = [Arrival(**{**a, "menu": [MenuEntry(m["route_id"], tuple(parse_block(b) for b in m["blocks"]))
+                                              for m in a["menu"]]}) for a in d["arrivals"]]
+    d["decisions"] = [Decision(**x) for x in d["decisions"]]
+    d["loadavg"], d["weights"] = tuple(d["loadavg"]), tuple(d["weights"])
+    return EpochRecord(**d)
+
+
+class EpochLog:
+    """Appends one line per epoch to ``<run_dir>/epochs-<domain>.jsonl``."""
+
+    def __init__(self, run_dir, domain: str) -> None:
+        self.path = Path(run_dir) / f"epochs-{domain}.jsonl"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+
+    def write(self, record: EpochRecord) -> None:
+        if not isinstance(record.epoch, int) or isinstance(record.epoch, bool):
+            raise ValueError(f"epoch index must be an int, got {record.epoch!r}")
+        with self.path.open("a") as f:
+            f.write(json.dumps(to_json(record), sort_keys=True) + "\n")
+
+
+def read_epochs(path) -> list[EpochRecord]:
+    return [from_json(json.loads(line)) for line in Path(path).read_text().splitlines() if line.strip()]
+
+
+def read_run(run_dir) -> list[EpochRecord]:
+    """Every domain's records, merged by epoch index (then domain)."""
+    recs = [r for p in sorted(Path(run_dir).glob("epochs-*.jsonl")) for r in read_epochs(p)]
+    return sorted(recs, key=lambda r: (r.epoch, r.domain))
+
+
+def export_message(domain: str, epoch: int, t_sent: float, counts: Mapping[Block, int], full: Mapping[Block, int],
+                   prices: Mapping[Block, float], rtt_min_ms: Mapping[str, float],
+                   rtt_ewma_ms: Mapping[str, float]) -> dict:
+    """The /v2/export body (07b:87), tagged with the epoch index."""
+    return {"domain_id": domain, "epoch": epoch, "t_sent": t_sent,
+            "blocks": {block_id(b): {"count": n, "full": full.get(b), "price": prices.get(b)} for b, n in counts.items()},
+            "rtt_min_ms": dict(rtt_min_ms), "rtt_ewma_ms": dict(rtt_ewma_ms)}
