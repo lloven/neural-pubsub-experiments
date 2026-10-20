@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import time
 from dataclasses import dataclass, field
@@ -22,6 +23,9 @@ import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
+
+from src.worker import backends
+from src.worker.capacity import EpochWorkAccount, ServerSlots, ServiceEwma
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +182,15 @@ class WorkerConfig:
     # the default is deliberately not a calibrated value.
     inference_tokens_per_demand: float = 256.0
 
+    # --- capacity: thread-seconds per epoch -----------------------------
+    # P concurrent model calls (set from the bench); the epoch offers
+    # P x epoch_s thread-seconds to endpoint stages. Light stages
+    # (data_collect) sleep demand x light_ms_per_demand and take no slot.
+    server_slots: int = 1
+    epoch_s: float = 2.0
+    epoch_t0: float = 0.0
+    light_ms_per_demand: float = 100.0
+
     def __post_init__(self) -> None:
         if self.compute_backend not in COMPUTE_BACKENDS:
             raise ValueError(
@@ -288,6 +301,12 @@ class HealthModel(BaseModel):
     capacity: float
     current_load: float
     registered: bool
+    server_slots: int = 0
+    slots_in_use: int = 0
+    epoch_capacity_thread_s: float = 0.0
+    busy_s: float = 0.0
+    residual_s: float = 0.0
+    service_ewma_s: dict[str, float] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -316,6 +335,10 @@ class Worker:
         self._registered: bool = False
         self._shutdown_event = asyncio.Event()
         self._http_client: Optional[httpx.AsyncClient] = None
+        self._slots = ServerSlots(config.server_slots)
+        self._work = EpochWorkAccount(config.server_slots * config.epoch_s)
+        self._service = ServiceEwma()
+        self._epoch: Optional[int] = None
         self._app = self._build_app()
 
     @property
@@ -387,6 +410,7 @@ class Worker:
 
         @app.get("/health", response_model=HealthModel)
         async def health() -> HealthModel:
+            self._tick_epoch()
             return HealthModel(
                 node_id=self.config.node_id,
                 domain_id=self.config.domain_id,
@@ -394,6 +418,12 @@ class Worker:
                 capacity=self.config.capacity,
                 current_load=self._current_load,
                 registered=self._registered,
+                server_slots=self._slots.p,
+                slots_in_use=self._slots.in_use,
+                epoch_capacity_thread_s=self._work.capacity_thread_s,
+                busy_s=self._work.busy_s,
+                residual_s=self._work.residual_s,
+                service_ewma_s=self._service.as_dict(),
             )
 
         @app.post("/shutdown")
@@ -493,69 +523,48 @@ class Worker:
     # ------------------------------------------------------------------
 
     def endpoint_for_this_worker(self) -> str:
-        """This worker's inference endpoint, from a single URL or a list.
+        """This worker's inference endpoint (see ``backends.endpoint_for_worker``)."""
+        return backends.endpoint_for_worker(self.config)
 
-        The rung-3 heterogeneity lever is HOW MANY WORKERS SHARE A SERVER, and
-        compose gives every worker on a VM the same environment. Accepting a
-        comma-separated list and splitting it here lets one VM's workers span
-        several servers, which is what makes the registered 8-per-server fast
-        tier expressible at all -- per-VM assignment could only reach 12.
-
-        The split is by the trailing integer of the node id when there is one,
-        so a 12-worker VM lands 4/4/4 across three servers rather than however
-        a hash happened to fall. Deterministic: a run must be reproducible from
-        its config.
-        """
-        endpoints = [e.strip() for e in
-                     self.config.inference_endpoint.split(",") if e.strip()]
-        if len(endpoints) <= 1:
-            return endpoints[0] if endpoints else ""
-        tail = self.config.node_id.rsplit("-", 1)[-1]
-        index = int(tail) if tail.isdigit() else abs(hash(self.config.node_id))
-        return endpoints[index % len(endpoints)]
-
-    async def _infer(self, assignment: StageAssignment) -> None:
-        """Run the stage as a real model call. Service time is what it takes.
+    async def _infer(self, assignment: StageAssignment) -> backends.BackendResult:
+        """Run an endpoint stage as a real model call through the backend seam.
 
         Under this backend ``processing_speed`` no longer sets the service-time
-        law -- the model and the hardware do -- so a campaign that varies
-        capacity must do so through the fleet's endpoints, not through the
-        multiplier. The multiplier still scales the advertised bid, which keeps
-        the placement signal well defined.
-
-        The prompt is taken from the assignment's metadata when the workload
-        supplies one, so a measured agent's real prompts can be driven through
-        without a further platform change.
+        law -- the model and the hardware do. The multiplier still scales the
+        advertised bid, which keeps the placement signal well defined.
         """
-        import math
+        return await backends.run(assignment, self.config, self._http_client)
 
-        prompt = assignment.metadata.get("prompt") or (
-            f"[{assignment.stage_type}] stage {assignment.stage_id} "
-            f"of pipeline {assignment.pipeline_id}"
-        )
-        max_tokens = max(
-            1,
-            math.ceil(
-                assignment.computational_demand
-                * self.config.inference_tokens_per_demand
-            ),
-        )
-        payload = {
-            "model": self.config.inference_model,
-            "prompt": prompt,
-            "max_tokens": max_tokens,
-            "temperature": 0.0,   # deterministic: seed-to-seed variation must
-                                  # come from the system, not from sampling
-        }
-        client = self._http_client or httpx.AsyncClient(
-            timeout=self.config.inference_timeout_s
-        )
-        response = await client.post(
-            f"{self.endpoint_for_this_worker().rstrip('/')}/v1/completions",
-            json=payload,
-            timeout=self.config.inference_timeout_s,
-        )
-        response.raise_for_status()
+    def _tick_epoch(self) -> None:
+        """Roll the work account over when the epoch index has advanced."""
+        k = math.floor((time.time() - self.config.epoch_t0) / self.config.epoch_s)
+        if k != self._epoch:
+            self._work.rollover()
+            self._epoch = k
+
+    async def _run_endpoint(self, assignment: StageAssignment) -> None:
+        """Admit against the epoch residual, then hold a slot for the call."""
+        self._tick_epoch()
+        expected_s = self._service.get(assignment.stage_type)
+        if expected_s is None:   # prior until the first measurement
+            expected_s = assignment.computational_demand * self.config.processing_speed
+        if not self._work.admit(expected_s):
+            raise RuntimeError(
+                f"epoch_capacity: expected {expected_s:.3f} thread-s exceeds "
+                f"residual {self._work.residual_s:.3f}"
+            )
+        service_s = 0.0
+        try:
+            async with self._slots:
+                t0 = time.perf_counter()
+                try:
+                    await self._infer(assignment)
+                finally:
+                    service_s = time.perf_counter() - t0
+            self._service.update(assignment.stage_type, service_s)
+        finally:
+            self._tick_epoch()
+            self._work.record(service_s, expected_service_s=expected_s)
 
     async def execute_stage(self, assignment: StageAssignment) -> StageResult:
         """Simulate execution of a pipeline stage.
@@ -590,14 +599,19 @@ class Worker:
 
         try:
             if self.config.compute_backend == "endpoint":
-                backend_used = "endpoint"
+                backend_used = backends.backend_for(
+                    assignment.stage_type, assignment.metadata.get("tier", ""))
                 logger.debug(
-                    "Executing stage '%s' (pipeline=%s, demand=%.3f) as inference.",
+                    "Executing stage '%s' (pipeline=%s, demand=%.3f) as %s.",
                     assignment.stage_id,
                     assignment.pipeline_id,
                     assignment.computational_demand,
+                    backend_used,
                 )
-                await self._infer(assignment)
+                if backend_used == "endpoint":
+                    await self._run_endpoint(assignment)
+                else:
+                    await backends.run(assignment, self.config, self._http_client)
             else:
                 backend_used = "sleep"
                 logger.debug(
@@ -855,6 +869,23 @@ def _parse_args():
         dest="inference_timeout_s",
         help="Per-call inference timeout in seconds, or $WORKER_INFERENCE_TIMEOUT_S.",
     )
+    parser.add_argument(
+        "--epoch-s", type=float,
+        default=float(os.environ.get("EPOCH_S", "2.0")), dest="epoch_s",
+        help="Epoch length in seconds, or $EPOCH_S.",
+    )
+    parser.add_argument(
+        "--epoch-t0", type=float,
+        default=float(os.environ.get("EPOCH_T0", "0.0")), dest="epoch_t0",
+        help="Epoch origin (unix seconds), or $EPOCH_T0.",
+    )
+    parser.add_argument(
+        "--light-ms-per-demand", type=float,
+        default=float(os.environ.get("WORKER_LIGHT_MS_PER_DEMAND", "100.0")),
+        dest="light_ms_per_demand",
+        help="Light-stage sleep per demand unit in ms, or "
+             "$WORKER_LIGHT_MS_PER_DEMAND.",
+    )
     return parser.parse_args()
 
 
@@ -877,6 +908,9 @@ def main() -> None:
         inference_model=args.inference_model,
         inference_tokens_per_demand=args.inference_tokens_per_demand,
         inference_timeout_s=args.inference_timeout_s,
+        epoch_s=args.epoch_s,
+        epoch_t0=args.epoch_t0,
+        light_ms_per_demand=args.light_ms_per_demand,
     )
     worker = Worker(config)
     asyncio.run(worker.run())
