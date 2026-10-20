@@ -1131,25 +1131,6 @@ def _git_commit() -> str:
         return ""
 
 
-class W5Events:
-    """W5 event timing (M-4; V9 applies the event): an admitted parent's
-    revoke or append fires ``delay_frac`` x its deadline after its admission.
-    ``admitted`` arms one timer and returns the fire time (None: no event)."""
-
-    def __init__(self, fire, timer=None, now=time.time):
-        import threading
-        self._fire, self._timer, self._now = fire, timer or threading.Timer, now
-
-    def admitted(self, req, t_admit: float) -> float | None:
-        if req.event is None:
-            return None
-        t_fire = t_admit + req.event.delay_frac * req.deadline_ms / 1000
-        t = self._timer(max(0.0, t_fire - self._now()), self._fire, [req])
-        t.daemon = True
-        t.start()
-        return t_fire
-
-
 def run_single(
     config: str,
     seed: int,

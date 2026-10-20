@@ -1,6 +1,7 @@
 """V14 runner records: the run manifest and flags.json on every run, no epoch
-variables in the worker environment, W5 event timing (12-PLAN, queued after V9
-and V10). No real ssh, Docker or HTTP."""
+variables in the worker environment (12-PLAN, queued after V9 and V10; W5 event
+timing moved to the per-edge generator, tests/test_edge_generator.py). No real
+ssh, Docker or HTTP."""
 
 from __future__ import annotations
 
@@ -117,36 +118,6 @@ def test_worker_env_has_no_epoch_vars(name):
     for s in services:
         if "broker" in s or s == "inference":
             assert {"EPOCH_S", "EPOCH_T0"} <= _env(services[s]), (name, s)
-
-
-class FakeTimer:
-    made: list = []
-
-    def __init__(self, delay, fn, args=()):
-        self.delay, self.fn, self.args = delay, fn, args
-        FakeTimer.made.append(self)
-
-    def start(self):
-        self.started = True
-
-
-def test_w5_events_fire_delay_frac_times_deadline_after_admission():
-    from src.workload.schedules import DynamicEvent, OfferedRequest
-    ev = DynamicEvent("revoke", 0.25, stage_id="s1")
-    parent = OfferedRequest("r1", "r1", 1.0, "cqi_chain", "E1", False, 1.5, 3.0, 2000.0, event=ev)
-    plain = OfferedRequest("r2", "r2", 1.0, "cqi_chain", "E1", False, 1.5, 3.0, 2000.0)
-    fired = []
-    FakeTimer.made = []
-    w5 = m.W5Events(fire=fired.append, timer=FakeTimer, now=lambda: 10.2)
-    assert w5.admitted(parent, t_admit=10.0) == pytest.approx(10.5)   # 10 + 0.25 x 2 s
-    assert w5.admitted(plain, t_admit=10.0) is None                     # no event, no timer
-    [t] = FakeTimer.made
-    assert t.started and t.delay == pytest.approx(0.3) and t.args == [parent]
-    t.fn(*t.args)
-    assert fired == [parent]
-    late = m.W5Events(fire=fired.append, timer=FakeTimer, now=lambda: 99.0)
-    late.admitted(parent, t_admit=10.0)
-    assert FakeTimer.made[-1].delay == 0                                 # overdue fires at once
 
 
 def _inspect_reply(env: dict) -> str:
