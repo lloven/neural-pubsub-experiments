@@ -29,9 +29,9 @@ class TestRunIdDuplication:
     """multi_vm_runner.run_single must not double the seed suffix."""
 
     @patch("scripts.multi_vm_runner.collect_results")
-    @patch("scripts.multi_vm_runner.teardown_wan_emulation")
+    @patch("scripts.multi_vm_runner.stop_tc_agents")
     @patch("scripts.multi_vm_runner.wait_for_federation", return_value=True)
-    @patch("scripts.multi_vm_runner.setup_wan_emulation")
+    @patch("scripts.multi_vm_runner.start_tc_agents")
     @patch("scripts.multi_vm_runner.stop_cluster")
     @patch("scripts.multi_vm_runner.start_cluster")
     @patch("scripts.multi_vm_runner._ssh", return_value="")
@@ -56,9 +56,9 @@ class TestRunIdDuplication:
         )
 
     @patch("scripts.multi_vm_runner.collect_results")
-    @patch("scripts.multi_vm_runner.teardown_wan_emulation")
+    @patch("scripts.multi_vm_runner.stop_tc_agents")
     @patch("scripts.multi_vm_runner.wait_for_federation", return_value=True)
-    @patch("scripts.multi_vm_runner.setup_wan_emulation")
+    @patch("scripts.multi_vm_runner.start_tc_agents")
     @patch("scripts.multi_vm_runner.stop_cluster")
     @patch("scripts.multi_vm_runner.start_cluster")
     @patch("scripts.multi_vm_runner._ssh", return_value="")

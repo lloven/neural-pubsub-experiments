@@ -13,10 +13,11 @@
 # All containers use host networking. Workers get unique ports via base+offset.
 # The broker listens on ${BROKER_PORT} (default 8080).
 
+# No restart policy on any service (C-S3): a killed broker or worker stays
+# dead, and the runner asserts RestartCount 0 after every kill.
 x-worker-common: &worker-common
   image: neural-pubsub:latest
   network_mode: host
-  restart: unless-stopped
   volumes:
     # deploy/capacity/<vm>.json (service curve) and deploy/models.yaml.
     - ./:/app/deploy:ro

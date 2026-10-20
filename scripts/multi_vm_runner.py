@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import re
 import subprocess
 import sys
 import time
@@ -168,47 +169,212 @@ def _exec(
 
 
 # ---------------------------------------------------------------------------
-# WAN emulation
+# tc agent: WAN delay table, real partitions, heartbeat (V13)
 # ---------------------------------------------------------------------------
 
-WAN_DELAY_MS = 50
-WAN_JITTER_MS = 5
 WAN_INTERFACE = "enp1s0"  # Primary interface on 5GTNF VMs (not eth0)
+WAN_FILE = DEPLOY_DIR / "wan.yaml"
+TC_AGENT_PORT = 8092      # src.measurement.tc_agent.AGENT_PORT (stdlib, VM side)
+TC_HEARTBEAT_TIMEOUT_S = 180
+TC_HEARTBEAT_EVERY_S = 30.0
+TC_SESSION = "nps-tc"     # tmux session running the agent on each VM
 
-def setup_wan_emulation(vm2: VMConfig, vm3: VMConfig, dry_run: bool = False) -> None:
-    """Add tc qdisc netem delay on VM2's interface for traffic to VM3 (and vice versa).
 
-    This emulates the edge-cloud WAN link (~50ms RTT).  Requires
-    passwordless sudo for /sbin/tc on both VMs.  If sudo fails, logs
-    a clear hint and continues (best-effort; experiments run without
-    WAN shaping rather than crashing).
-    """
-    for src, dst in [(vm2, vm3), (vm3, vm2)]:
-        cmds = [
-            f"sudo tc qdisc del dev {WAN_INTERFACE} root 2>/dev/null || true",
-            f"sudo tc qdisc add dev {WAN_INTERFACE} root handle 1: prio",
-            f"sudo tc qdisc add dev {WAN_INTERFACE} parent 1:3 handle 30: netem delay {WAN_DELAY_MS}ms {WAN_JITTER_MS}ms",
-            f"sudo tc filter add dev {WAN_INTERFACE} parent 1:0 protocol ip u32 match ip dst {dst.ip}/32 flowid 1:3",
-        ]
+def _vm_domains() -> dict[str, str]:
+    """VM name -> topology domain (E1, E2, C) from deploy/topology.yaml."""
+    from src.market.routes import load_topology
+    topo = load_topology(DEPLOY_DIR / "topology.yaml")
+    dom = {e.vm: name for name, e in topo.edges.items()}
+    for name, c in topo.clouds.items():
+        dom.update({v: name for v in c.vms})
+    return dom
+
+
+def load_wan(path: Path | None = None) -> dict:
+    """deploy/wan.yaml: round-trip times per domain pair, every pair named."""
+    import yaml
+    path = Path(path or WAN_FILE)
+    doc = yaml.safe_load(path.read_text())
+    pairs = doc.get("pairs") or {}
+    doms = sorted(set(_vm_domains().values()))
+    want = {frozenset((x, y)) for i, x in enumerate(doms) for y in doms[i + 1:]}
+    got = {frozenset(k.split("-")) for k in pairs}
+    if got != want or len(got) != len(pairs):
+        raise ValueError(f"{path}: pairs must name each of "
+                         f"{sorted('-'.join(sorted(p)) for p in want)} once, got {sorted(pairs)}")
+    for k, v in pairs.items():
+        if not isinstance(v, dict) or not isinstance(v.get("rtt_ms"), (int, float)) \
+                or v["rtt_ms"] <= 0:
+            raise ValueError(f"{path}: {k}.rtt_ms must be a positive number")
+    return doc
+
+
+def delay_tables(wan: dict) -> dict[str, dict[str, dict]]:
+    """Per VM, its agent's /shape table: one-way delay rtt/2 toward every VM
+    of another domain (both ends shape, so the pair's round trip is rtt)."""
+    dom = _vm_domains()
+    rtt = {frozenset(k.split("-")): v["rtt_ms"] for k, v in wan["pairs"].items()}
+    jitter = wan.get("jitter_ms", 0)
+    return {vm.name: {peer.ip: {"delay_ms": rtt[frozenset((dom[vm.name], dom[peer.name]))] / 2,
+                                "jitter_ms": jitter}
+                      for peer in VMS if dom[peer.name] != dom[vm.name]}
+            for vm in VMS}
+
+
+def _agent_post(vm: VMConfig, path: str, body: dict | None = None,
+                timeout: float = 10.0) -> dict:
+    """POST to *vm*'s tc agent; raises unless it answers 200."""
+    import json
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(
+        f"http://{vm.ip}:{TC_AGENT_PORT}{path}", method="POST",
+        data=json.dumps(body or {}).encode(),
+        headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"tc agent {vm.name}{path}: {e.code} {e.read()!r}") from None
+
+
+def _wait_for_agents(dry_run: bool = False, timeout_s: float = 15.0) -> None:
+    if dry_run:
+        return
+    deadline = time.time() + timeout_s
+    for vm in VMS:
+        while True:
+            try:
+                _agent_post(vm, "/heartbeat", timeout=2.0)
+                break
+            except (OSError, RuntimeError):
+                if time.time() > deadline:
+                    raise RuntimeError(f"tc agent on {vm.name} not answering on "
+                                       f":{TC_AGENT_PORT}") from None
+                time.sleep(0.5)
+
+
+def start_tc_agents(dry_run: bool = False) -> None:
+    """(Re)start the agent on every VM in tmux, peers = the other VMs only.
+    The agent itself runs tc through ``sudo -n`` on its host."""
+    for vm in VMS:
+        peers = ",".join(p.ip for p in VMS if p is not vm)
+        _exec(vm, (
+            f"cd {REMOTE_PROJECT_DIR} && "
+            f"(tmux kill-session -t {TC_SESSION} 2>/dev/null; true) && "
+            f"tmux new-session -d -s {TC_SESSION} "
+            f"'NPS_TC_PEERS={peers} NPS_TC_IFACE={WAN_INTERFACE} "
+            f"NPS_TC_TIMEOUT={TC_HEARTBEAT_TIMEOUT_S} "
+            f"python3 -m src.measurement.tc_agent >> tc-agent.log 2>&1'"),
+            dry_run=dry_run, check=True)
+    _wait_for_agents(dry_run=dry_run)
+
+
+def stop_tc_agents(dry_run: bool = False) -> None:
+    """Remove every tree (read back by the agent), then stop the agents.
+    Every VM is attempted; the first failure is raised after the loop."""
+    err = None
+    for vm in VMS:
         try:
-            for cmd in cmds:
-                _ssh(src.ssh_host, cmd, dry_run=dry_run)
-        except subprocess.CalledProcessError as exc:
-            logger.error(
-                "tc setup failed on %s: %s. WAN emulation will not be active. "
-                "To fix, run on each VM: "
-                "echo 'lloven ALL=(ALL) NOPASSWD: /sbin/tc' | "
-                "sudo tee /etc/sudoers.d/tc-netem && sudo chmod 440 /etc/sudoers.d/tc-netem",
-                src.name,
-                exc.stderr or exc,
-            )
-            return
+            if not dry_run:
+                _agent_post(vm, "/heal", {})
+        except Exception as e:                          # noqa: BLE001
+            err = err or e
+            logger.error("tc heal on %s failed: %s (by hand: sudo tc qdisc del "
+                         "dev %s root)", vm.name, e, WAN_INTERFACE)
+        _exec(vm, f"tmux kill-session -t {TC_SESSION} 2>/dev/null || true",
+              dry_run=dry_run)
+    if err:
+        raise err
 
 
-def teardown_wan_emulation(vm2: VMConfig, vm3: VMConfig, dry_run: bool = False) -> None:
-    """Remove tc qdisc rules."""
-    for vm in [vm2, vm3]:
-        _ssh(vm.ssh_host, f"sudo tc qdisc del dev {WAN_INTERFACE} root 2>/dev/null || true", dry_run=dry_run)
+class _Heartbeat:
+    """Beats every agent until stopped; if the orchestrator dies the beats
+    stop and each agent removes its tree after TC_HEARTBEAT_TIMEOUT_S."""
+
+    def __init__(self, dry_run: bool = False):
+        import threading
+        self._stop = threading.Event()
+        self._t = threading.Thread(target=self._loop, daemon=True)
+        self._dry = dry_run
+
+    def _loop(self):
+        while True:
+            for vm in VMS:
+                try:
+                    _agent_post(vm, "/heartbeat", timeout=5.0)
+                except Exception as e:                  # noqa: BLE001
+                    logger.warning("heartbeat to %s failed: %s", vm.name, e)
+            if self._stop.wait(TC_HEARTBEAT_EVERY_S):
+                return
+
+    def __enter__(self):
+        if not self._dry:
+            self._t.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        if self._t.is_alive():
+            self._t.join(timeout=10)
+
+
+def shape_wan(dry_run: bool = False) -> dict:
+    """Install deploy/wan.yaml's delay table on every VM; returns the run record."""
+    wan = load_wan()
+    tables = delay_tables(wan)
+    record = {"pairs": wan["pairs"], "jitter_ms": wan.get("jitter_ms", 0),
+              "tables": tables, "readback": {}}
+    for vm in VMS:
+        if dry_run:
+            logger.info("[DRY RUN] tc agent %s /shape %s", vm.name, tables[vm.name])
+            continue
+        record["readback"][vm.name] = _agent_post(vm, "/shape", {"delays": tables[vm.name]})
+    return record
+
+
+def inject_partition(
+    side_a: list[VMConfig],
+    side_b: list[VMConfig],
+    delay_s: float = 0,
+    duration_s: float = 120,
+    dry_run: bool = False,
+) -> list[dict]:
+    """Cut every VM of *side_a* from every VM of *side_b* for *duration_s*.
+
+    A real network cut (11b row 14): each VM's agent drops its egress to the
+    other side's /32s on ports 8080-8091, read back by the agent; 8092 and 22
+    stay up, the delay table stays installed. Heals (keeping the shaping) on
+    every VM even when a cut fails. Returns the agents' read-backs.
+    """
+    if delay_s > 0 and not dry_run:
+        time.sleep(delay_s)
+    cuts = [(vm, [p.ip for p in side_b]) for vm in side_a] \
+        + [(vm, [p.ip for p in side_a]) for vm in side_b]
+    events = []
+    try:
+        for vm, peers in cuts:
+            if dry_run:
+                logger.info("[DRY RUN] tc agent %s /isolate %s", vm.name, peers)
+                continue
+            events.append({"t": time.time(), "vm": vm.name, "isolate": peers,
+                           "readback": _agent_post(vm, "/isolate", {"peer_ips": peers})})
+        if not dry_run:
+            time.sleep(duration_s)
+    finally:
+        err = None
+        for vm, _ in cuts:
+            if dry_run:
+                continue
+            try:
+                events.append({"t": time.time(), "vm": vm.name, "heal": True,
+                               "readback": _agent_post(vm, "/heal", {"keep_shape": True})})
+            except Exception as e:                      # noqa: BLE001
+                err = err or e
+                logger.error("partition heal on %s failed: %s", vm.name, e)
+        if err:
+            raise err
+    return events
 
 # ---------------------------------------------------------------------------
 # Failure injection (SSH-based, no sudo needed)
@@ -241,37 +407,71 @@ def inject_remote_kill(
     else:
         containers_str = container
     _ssh(vm.ssh_host, f"docker kill {containers_str}", dry_run=dry_run, check=True)
+    assert_not_restarted(vm, containers_str.split(), dry_run=dry_run)
 
 
-def assert_cluster_idle(vm: VMConfig, dry_run: bool = False) -> None:
-    """Refuse to start a campaign while another one is using the cluster.
+def assert_not_restarted(vm: VMConfig, names: list[str], dry_run: bool = False) -> None:
+    """C-S3: a killed container must stay dead. The deploy composes carry no
+    restart policy; this reads Docker's own count to prove it."""
+    if dry_run:
+        return
+    out = _ssh(vm.ssh_host,
+               "docker inspect -f '{{.Name}} {{.RestartCount}} {{.State.Status}}' "
+               + " ".join(names), check=True)
+    for line in out.splitlines():
+        parts = line.strip().lstrip("/").split()
+        if len(parts) == 3 and (parts[1] != "0" or parts[2] == "running"):
+            raise RuntimeError(
+                f"{parts[0]} on {vm.name} restarted after the kill "
+                f"(RestartCount {parts[1]}, {parts[2]}): the cell is invalid")
 
-    Two campaigns were once launched a few minutes apart against the same four
-    hosts. One campaign's ``compose down`` tears down the other's containers
-    mid-measurement, and the corpus that results is well-formed and wrong --
-    the same shape of failure as a treatment that never fires.
 
-    Checks for RUNNING containers rather than for a lock file, deliberately:
-    a lock goes stale after a crash and then blocks work that should proceed,
-    while a running broker or workload is the resource itself and cannot lie.
-    It also catches a campaign started by another person or another tool, which
-    a lock of ours would not.
+LOCK_PATH = "~/5GTN-LOCK"
+LOCK_OWNER = "NPS-v2"
+#: The inter-VM band (broker, workers, tc agent): nothing may listen there
+#: before our start (MELD's brain and watchdog use 8080 and 8090).
+BAND = range(8080, 8093)
+
+
+def assert_cluster_idle(vm: VMConfig, session: str, dry_run: bool = False) -> None:
+    """Refuse to start while anyone else, or a run of ours, uses *vm* (G-6).
+
+    Refuses on a running ``meld-brain`` or campaign container, on any
+    listener in 8080-8092, and on a ``~/5GTN-LOCK`` that is not this
+    session's (12-PLAN section 8: one study holds the four VMs at a time).
+    Two campaigns once ran a few minutes apart on the same hosts; one's
+    ``compose down`` tore down the other's containers mid-measurement and the
+    corrupted corpus looked normal.
     """
     if dry_run:
         return
-    busy = _ssh(
-        vm.ssh_host,
-        "docker ps --format '{{.Names}}' "
-        "| grep -E 'broker|npubsub-workload' || true",
-    )
-    names = [n.strip() for n in busy.splitlines() if n.strip()]
-    if names:
+    out = _exec(vm, "docker ps --format '{{.Names}}'; echo ---; ss -ltnH; "
+                    f"echo ---; cat {LOCK_PATH} 2>/dev/null || true")
+    containers, listeners, lock = (out.split("---", 2) + ["", ""])[:3]
+    busy = [n for n in containers.split() if re.search(r"meld-brain|broker|npubsub-workload", n)]
+    ports = sorted({int(p) for p in re.findall(r"\S*:(\d+)\s", listeners + " ")
+                    if int(p) in BAND})
+    held = lock.strip() and f"session={session}" not in lock.split()
+    if busy or ports or held:
         raise RuntimeError(
-            f"{vm.ssh_host} is already running a campaign: {names}. Refusing to "
-            f"start a second one -- concurrent campaigns tear down each other's "
-            f"containers mid-measurement and the corrupted corpus looks normal. "
-            f"Wait for it to finish, or bring it down deliberately."
-        )
+            f"{vm.name} is in use: containers {busy}, band listeners {ports}, "
+            f"lock {lock.strip()!r}. Refusing to start; wait for its owner's "
+            f"teardown (5GTN lock protocol).")
+
+
+def write_lock(vm: VMConfig, session: str, expected_end: float,
+               dry_run: bool = False) -> None:
+    import datetime as _dt
+    iso = lambda t: _dt.datetime.fromtimestamp(t, _dt.timezone.utc).isoformat(timespec="seconds")  # noqa: E731
+    text = (f"owner={LOCK_OWNER}\nsession={session}\nstart={iso(time.time())}\n"
+            f"expected_end={iso(expected_end)}\n")
+    _exec(vm, f"printf '%s' '{text}' > {LOCK_PATH}", dry_run=dry_run, check=True)
+
+
+def remove_lock(vm: VMConfig, session: str, dry_run: bool = False) -> None:
+    """Remove the lock only if it is this session's."""
+    _exec(vm, f"grep -qx 'session={session}' {LOCK_PATH} 2>/dev/null && "
+              f"rm -f {LOCK_PATH} || true", dry_run=dry_run)
 
 
 def assert_containers_exist(vm: VMConfig, names: list[str],
@@ -301,23 +501,6 @@ def assert_containers_exist(vm: VMConfig, names: list[str],
             f"{vm.ssh_host}: {missing}. Refusing to run: a kill list that "
             f"resolves to nothing yields a clean corpus with no treatment in it."
         )
-
-
-def inject_remote_partition(
-    vm_src: VMConfig,
-    vm_dst: VMConfig,
-    delay_s: int = 0,
-    dry_run: bool = False,
-) -> None:
-    """Simulate a network partition by stopping the broker on vm_dst.
-
-    Uses docker stop (no sudo needed) to make vm_dst's broker unreachable
-    from vm_src's perspective. This is a coarse partition (full broker down)
-    rather than a selective network drop.
-    """
-    if delay_s > 0 and not dry_run:
-        time.sleep(delay_s)
-    _ssh(vm_dst.ssh_host, "docker stop deploy-broker-1", dry_run=dry_run)
 
 
 # ---------------------------------------------------------------------------
@@ -391,6 +574,10 @@ _RSYNC_EXCLUDES = [
     # deploy replaced the remote log with an April snapshot and silently
     # destroyed entries that had been verified present hours earlier.
     "OPERATIONS_LOG.md",
+    # The S-2 bench writes deploy/capacity/<vm>.json ON the VM; --delete from a
+    # tree without it would erase the result. fetch_capacity copies it back
+    # for commit (V1p ruling 3); the VM keeps its own file.
+    "deploy/capacity/",
 ]
 
 
@@ -420,6 +607,32 @@ def _write_deploy_marker(dry_run: bool = False) -> str:
     return sha
 
 
+_RSYNC_SSH = "ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10"
+
+
+def _rsync_target(vm: VMConfig) -> str:
+    return vm.ssh_host if "@" in vm.ssh_host else f"lloven@{vm.ssh_host}"
+
+
+def fetch_capacity(vm: VMConfig, dry_run: bool = False) -> list[str] | None:
+    """Copy ``deploy/capacity/<vm>.json`` back from *vm* after the S-2 bench.
+
+    Returns the rsync argv (None for the local VM, whose file is already in
+    place). The fetched file is committed (scrubbed) before any campaign.
+    """
+    if is_local_vm(vm):
+        return None
+    argv = ["rsync", "-az", "-e", _RSYNC_SSH,
+            f"{_rsync_target(vm)}:{REMOTE_PROJECT_DIR}/deploy/capacity/{vm.name}.json",
+            str(CAPACITY_DIR / f"{vm.name}.json")]
+    if dry_run:
+        logger.info("[DRY RUN] %s", " ".join(argv))
+        return argv
+    CAPACITY_DIR.mkdir(parents=True, exist_ok=True)
+    subprocess.run(argv, check=True, capture_output=True, text=True)
+    return argv
+
+
 def deploy_code(dry_run: bool = False) -> None:
     """Rsync the codebase from the local VM to all remote VMs.
 
@@ -441,16 +654,12 @@ def deploy_code(dry_run: bool = False) -> None:
         # Use vm.ssh_host for rsync — it respects SSH config aliases
         # (e.g. a proxied alias when run from a workstation) and direct
         # user@host when run from inside the testbed.
-        ssh_target = vm.ssh_host
-        if "@" not in ssh_target:
-            ssh_target = f"lloven@{ssh_target}"
-        dst = f"{ssh_target}:{REMOTE_PROJECT_DIR}/"
+        dst = f"{_rsync_target(vm)}:{REMOTE_PROJECT_DIR}/"
         exclude_flags = []
         for pattern in _RSYNC_EXCLUDES:
             exclude_flags.extend(["--exclude", pattern])
         full_cmd = [
-            "rsync", "-az", "--delete",
-            "-e", "ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10",
+            "rsync", "-az", "--delete", "-e", _RSYNC_SSH,
         ] + exclude_flags + [src, dst]
         if dry_run:
             logger.info("[DRY RUN] rsync code to %s", vm.name)
@@ -807,9 +1016,16 @@ def run_single(
     oracle_mode: bool = False,
     oracle_sharded_mode: bool = False,
     run_id: str | None = None,
+    session: str | None = None,
     dry_run: bool = False,
 ) -> None:
-    """Execute a single experiment run on the 4-VM cluster."""
+    """Execute a single experiment run on the 4-VM cluster.
+
+    ``wan_emulation`` starts the per-VM tc agents, installs deploy/wan.yaml's
+    delay table (recorded in ``<run dir>/wan.json``) and heartbeats the agents
+    for the run; ``failure_fn`` may cut the network through them
+    (``inject_partition``). ``session`` names our ``~/5GTN-LOCK``.
+    """
     run_id = run_id or f"{config}_seed-{seed}"
     logger.info(
         "=== Run: %s (placement=%s, governance=%s, broker=%s, "
@@ -826,58 +1042,92 @@ def run_single(
     # for the multi-VM path; docker-compose.oracle-sharded.yaml at the
     # repo root is the LOCAL-Docker smoke variant.
 
-    # 1. Start cluster
-    start_cluster(
-        placement_mode, governance_config,
-        broker_module=broker_module,
-        placement=placement,
-        extra_env=extra_env,
-        per_vm_env=per_vm_env,
-        compose_file=compose_file,
-        oracle_mode=oracle_mode,
-        oracle_sharded_mode=oracle_sharded_mode,
-        dry_run=dry_run,
-    )
+    session = session or os.environ.get("NPS_SESSION", LOCK_OWNER)
+    for vm in VMS:
+        assert_cluster_idle(vm, session, dry_run=dry_run)
+    for vm in VMS:
+        write_lock(vm, session, time.time() + warmup_s + measurement_s + 900,
+                   dry_run=dry_run)
+    failure_errors: list[BaseException] = []
+    try:
+        # 1. tc agents and the WAN delay table (deploy/wan.yaml), recorded per run
+        if wan_emulation:
+            start_tc_agents(dry_run=dry_run)
+        with _Heartbeat(dry_run=dry_run or not wan_emulation):
+            if wan_emulation:
+                wan_record = shape_wan(dry_run=dry_run)
+                if not dry_run:
+                    import json
+                    run_dir = RESULTS_BASE / results_subdir / run_id
+                    run_dir.mkdir(parents=True, exist_ok=True)
+                    (run_dir / "wan.json").write_text(json.dumps(wan_record, indent=1))
 
-    # 2. Setup WAN emulation (skip if no sudo or explicitly disabled)
-    if wan_emulation:
-        setup_wan_emulation(VMS[1], VMS[2], dry_run=dry_run)
+            # 2. Start cluster
+            start_cluster(
+                placement_mode, governance_config,
+                broker_module=broker_module,
+                placement=placement,
+                extra_env=extra_env,
+                per_vm_env=per_vm_env,
+                compose_file=compose_file,
+                oracle_mode=oracle_mode,
+                oracle_sharded_mode=oracle_sharded_mode,
+                dry_run=dry_run,
+            )
 
-    # 3. Wait for federation (oracle: only VM1 broker)
-    if not wait_for_federation(oracle_mode=oracle_mode, dry_run=dry_run):
-        logger.error("Federation failed, skipping run %s", run_id)
-        stop_cluster(compose_file=compose_file, dry_run=dry_run)
-        return {"run_id": run_id, "status": "failed", "error": "federation_timeout"}
+            # 3. Wait for federation (oracle: only VM1 broker)
+            if not wait_for_federation(oracle_mode=oracle_mode, dry_run=dry_run):
+                logger.error("Federation failed, skipping run %s", run_id)
+                stop_cluster(compose_file=compose_file, dry_run=dry_run)
+                return {"run_id": run_id, "status": "failed", "error": "federation_timeout"}
 
-    # 4. Start failure injection if configured (runs in background thread)
-    if failure_fn and not dry_run:
-        import threading
-        t = threading.Thread(target=failure_fn, daemon=True)
-        t.start()
+            # 4. Failure injection in a background thread; its error fails the run
+            injector = None
+            if failure_fn and not dry_run:
+                import threading
 
-    # 5. Start workload on VM1 via Docker (blocks until done)
-    workload_cmd = _build_workload_cmd(
-        run_id=run_id,
-        results_subdir=results_subdir,
-        seed=seed,
-        warmup_s=warmup_s,
-        measurement_s=measurement_s,
-        workload_env=workload_env,
-    )
-    _exec(VMS[0], workload_cmd, dry_run=dry_run, timeout=warmup_s + measurement_s + 120)
+                def _inject():
+                    try:
+                        failure_fn()
+                    except BaseException as e:          # noqa: BLE001
+                        failure_errors.append(e)
+                injector = threading.Thread(target=_inject, daemon=True)
+                injector.start()
 
-    # 6. Fix result file ownership (Docker writes as root)
-    if not dry_run:
-        _exec(VMS[0], f"docker run --rm -v $PWD/results:/results alpine "
-              f"chown -R $(id -u):$(id -g) /results/{results_subdir}/ 2>/dev/null || true")
+            # 5. Start workload on VM1 via Docker (blocks until done)
+            workload_cmd = _build_workload_cmd(
+                run_id=run_id,
+                results_subdir=results_subdir,
+                seed=seed,
+                warmup_s=warmup_s,
+                measurement_s=measurement_s,
+                workload_env=workload_env,
+            )
+            _exec(VMS[0], workload_cmd, dry_run=dry_run,
+                  timeout=warmup_s + measurement_s + 120)
+            if injector is not None:
+                injector.join(timeout=300)   # a partition heals before it returns
 
-    # 7. Collect results
-    collect_results(run_id, results_subdir=results_subdir, dry_run=dry_run)
+            # 6. Fix result file ownership (Docker writes as root)
+            if not dry_run:
+                _exec(VMS[0], f"docker run --rm -v $PWD/results:/results alpine "
+                      f"chown -R $(id -u):$(id -g) /results/{results_subdir}/ 2>/dev/null || true")
 
-    # 8. Teardown
-    if wan_emulation:
-        teardown_wan_emulation(VMS[1], VMS[2], dry_run=dry_run)
-    stop_cluster(compose_file=compose_file, dry_run=dry_run)
+            # 7. Collect results
+            collect_results(run_id, results_subdir=results_subdir, dry_run=dry_run)
+
+            # 8. Teardown
+            stop_cluster(compose_file=compose_file, dry_run=dry_run)
+    finally:
+        try:
+            if wan_emulation:
+                stop_tc_agents(dry_run=dry_run)
+        finally:
+            for vm in VMS:
+                remove_lock(vm, session, dry_run=dry_run)
+    if failure_errors:
+        raise RuntimeError(f"run {run_id}: failure injection failed: "
+                           f"{failure_errors[0]!r}") from failure_errors[0]
 
     logger.info("=== Completed: %s ===", run_id)
     return {"run_id": run_id, "status": "completed"}
@@ -918,6 +1168,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Multi-VM experiment runner")
     parser.add_argument("--stop", action="store_true",
                         help="Stop all containers on all VMs and exit")
+    parser.add_argument("--fetch-capacity", action="store_true",
+                        help="copy deploy/capacity/<vm>.json back from every VM and exit")
     parser.add_argument("--config", default=None, choices=list(CONFIG_MAP.keys()))
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--dry-run", action="store_true")
@@ -934,6 +1186,11 @@ def main() -> None:
     if args.stop:
         logger.info("Stopping all containers on all VMs...")
         stop_cluster(dry_run=args.dry_run)
+        return
+
+    if args.fetch_capacity:
+        for vm in VMS:
+            fetch_capacity(vm, dry_run=args.dry_run)
         return
 
     if not args.config or args.seed is None:

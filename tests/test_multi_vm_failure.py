@@ -7,7 +7,6 @@ import pytest
 from scripts.multi_vm_runner import (
     VMConfig,
     inject_remote_kill,
-    inject_remote_partition,
 )
 
 
@@ -32,19 +31,36 @@ def test_inject_remote_kill_targets_correct_vm(mock_ssh):
     assert mock_ssh.call_args_list[0][0][0] == "test-vm2"
 
 
-@patch("scripts.multi_vm_runner._ssh")
-def test_inject_remote_partition_dry_run(mock_ssh):
-    """inject_remote_partition with dry_run produces SSH command to stop broker."""
-    inject_remote_partition(VM1, VM2, delay_s=0, dry_run=True)
-    calls_str = " ".join(str(c) for c in mock_ssh.call_args_list)
-    # Should target one of the VMs to stop the broker
-    assert "docker" in calls_str
-    assert "stop" in calls_str or "kill" in calls_str
+def test_kill_cell_aborts_on_restart():
+    """C-S3: after `docker kill`, a container Docker restarted fails the cell."""
+    def fake(host, cmd, **kw):
+        return "deploy-broker-1 1 running\n" if "inspect" in cmd else ""
+    with patch("scripts.multi_vm_runner._ssh", side_effect=fake) as ssh:
+        with pytest.raises(RuntimeError, match="restarted"):
+            inject_remote_kill(VM2, "deploy-broker-1")
+    cmds = [c.args[1] for c in ssh.call_args_list]
+    assert cmds[0] == "docker kill deploy-broker-1"
+    assert "RestartCount" in cmds[1]
 
 
-@patch("scripts.multi_vm_runner._ssh")
-def test_inject_remote_partition_targets_correct_vm(mock_ssh):
-    """inject_remote_partition targets the destination VM."""
-    inject_remote_partition(VM1, VM2, delay_s=0, dry_run=True)
-    hosts_called = [c[0][0] for c in mock_ssh.call_args_list]
-    assert "test-vm2" in hosts_called
+def test_kill_cell_passes_when_the_container_stays_dead():
+    def fake(host, cmd, **kw):
+        return "deploy-worker-0-1 0 exited\ndeploy-worker-1-1 0 exited\n" if "inspect" in cmd else ""
+    with patch("scripts.multi_vm_runner._ssh", side_effect=fake):
+        inject_remote_kill(VM1, ["deploy-worker-0-1", "deploy-worker-1-1"])
+
+
+def test_failure_thread_error_fails_the_run(monkeypatch, tmp_path):
+    """An injector that raised in its thread must not leave a clean-looking run."""
+    from scripts import multi_vm_runner as m
+    for f in ("start_cluster", "stop_cluster", "collect_results"):
+        monkeypatch.setattr(m, f, lambda *a, **k: None)
+    monkeypatch.setattr(m, "wait_for_federation", lambda **k: True)
+    monkeypatch.setattr(m, "_exec", lambda *a, **k: "")
+
+    def boom():
+        raise RuntimeError("deploy-broker-1 restarted")
+    with pytest.raises(RuntimeError, match="failure injection failed"):
+        m.run_single(config="t", seed=1, placement_mode="market", governance_config="all",
+                     warmup_s=0, measurement_s=0, workload_env={"ARRIVAL_RATE": "1"},
+                     failure_fn=boom, wan_emulation=False, run_id="r", session="NPS-test")
