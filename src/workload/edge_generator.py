@@ -6,10 +6,10 @@ requests whose origin is its own site to its own ingress broker's ``POST /v2/sub
 origin shares (0.55 / 0.45, W4's shift) are applied inside the sequence, so they hold across the two.
 
 W5 (M-4): an admitted parent's revoke or append is posted to the same endpoint (``{"req_id", "event"}``)
-``delay_frac`` x its deadline after admission. A posted arm's reply carries the decision, so admission is the
-reply time; a batched arm (EXA, CBBA) only says "held in epoch k", and the request is admitted at tick k + 1
-after the clearer's wait, which is the time used. An event for a request that was not admitted reaches the
-broker as ``not_running`` and is logged.
+``delay_frac`` x its deadline after admission. Every submit carries ``"wait": true``: a batched arm (EXA, CBBA,
+HBA) then replies when tick k + 1 decides the request (a posted arm decides at arrival and ignores it), and every
+reply carries ``t_admit``, the origin's launch time, which anchors the event (V4c ruling 1). An event for a
+request that was not admitted reaches the broker as ``not_running`` and is logged.
 """
 
 from __future__ import annotations
@@ -23,9 +23,7 @@ import time
 from pathlib import Path
 from typing import Awaitable, Callable, Optional
 
-from src.broker.admission import exa_wait_s
 from src.broker.domain_broker import enc_request
-from src.measurement.epoch_clock import EpochClock
 from src.workload import schedules as ws
 
 log = logging.getLogger(__name__)
@@ -38,11 +36,10 @@ def enc_event(ev: ws.DynamicEvent) -> dict:
     return dataclasses.asdict(ev)
 
 
-def admission_time(reply: dict, t_reply: float, clock: EpochClock) -> Optional[float]:
-    """When the ingress admitted the request, from its ``/v2/submit`` reply; None if it was rejected."""
-    if reply.get("status") == "held":
-        return clock.start(reply["epoch"] + 1) + exa_wait_s(clock.delta_s)
-    return t_reply if (reply.get("decision") or {}).get("route_id") else None
+def admission_time(reply: dict) -> Optional[float]:
+    """When the ingress admitted the request (its launch at the origin), from the ``/v2/submit`` reply; None if
+    it was rejected."""
+    return reply.get("t_admit")
 
 
 class W5Events:
@@ -62,7 +59,7 @@ class W5Events:
         return t_fire
 
 
-async def run_edge(origin: str, requests, post: Post, *, t0: float, clock: EpochClock, now=time.time,
+async def run_edge(origin: str, requests, post: Post, *, t0: float, now=time.time,
                    sleep=asyncio.sleep) -> list[dict]:
     """Post *origin*'s requests at ``t0 + r.t`` (one task each, so a slow reply delays no arrival) and their
     W5 events; returns one log row per request and per fired event, in request order."""
@@ -72,11 +69,11 @@ async def run_edge(origin: str, requests, post: Post, *, t0: float, clock: Epoch
         await sleep(max(0.0, t0 + r.t - now()))
         row = {"kind": "request", "req_id": r.req_id, "t_sent": now(), "t_offered": t0 + r.t}
         try:
-            reply = await post({"request": enc_request(r)})
+            reply = await post({"request": enc_request(r), "wait": True})
         except Exception as exc:  # noqa: BLE001 - a failed post is a logged outcome, not a generator crash
             log.warning("%s: submit of %s failed", origin, r.req_id, exc_info=True)
             return [{**row, "error": repr(exc)}]
-        t_admit = admission_time(reply, now(), clock)
+        t_admit = admission_time(reply)
         row.update(status=reply.get("status"), route_id=(reply.get("decision") or {}).get("route_id"),
                    reject_reason=(reply.get("decision") or {}).get("reject_reason"), t_admit=t_admit)
         if t_admit is None or r.event is None:
@@ -166,7 +163,7 @@ def main(argv=None) -> None:
                 r.raise_for_status()
                 return r.json()
 
-            return await run_edge(args.origin, seq, post, t0=args.t0, clock=EpochClock(args.epoch_t0, args.epoch_s))
+            return await run_edge(args.origin, seq, post, t0=args.t0)
 
     rows = asyncio.run(go())
     with open(out / f"gen-{args.origin}.jsonl", "w") as f:

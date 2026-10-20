@@ -11,10 +11,8 @@ import itertools
 
 import pytest
 
-from src.broker.admission import exa_wait_s
 from src.broker.domain_broker import dec_event, enc_request
 from src.market.allocators import EpochView
-from src.measurement.epoch_clock import EpochClock
 from src.workload import edge_generator as eg
 from src.workload import schedules as ws
 from tests.test_export import TPD, _table
@@ -83,9 +81,10 @@ def test_each_generator_posts_only_its_own_origin_on_schedule():
     for origin in ("E1", "E2"):
         ft = FakeTime(400.0)
         post = Poster(ft, _decided(None))
-        ft.run(eg.run_edge(origin, seq, post, t0=t0, clock=EpochClock(t0, 2.0), now=ft.now, sleep=ft.sleep))
+        ft.run(eg.run_edge(origin, seq, post, t0=t0, now=ft.now, sleep=ft.sleep))
         mine = [r for r in seq if r.origin == origin]
-        assert [b for _, b in post.calls] == [{"request": enc_request(r)} for r in mine]
+        # "wait": a batched arm (EXA, CBBA, HBA) replies when tick k + 1 decides; a posted arm ignores it
+        assert [b for _, b in post.calls] == [{"request": enc_request(r), "wait": True} for r in mine]
         assert [t for t, _ in post.calls] == pytest.approx([t0 + r.t for r in mine])  # on the offered clock
         posted[origin] = {r.req_id for r in mine}
     assert not posted["E1"] & posted["E2"] and posted["E1"] | posted["E2"] == {r.req_id for r in seq}
@@ -124,12 +123,10 @@ def test_w5_posts_event_delay_frac_times_deadline_after_admission():
     assert post.calls[-1][0] == 99.0  # overdue fires at once
 
 
-def test_admission_time_per_reply():
-    clock = EpochClock(100.0, 2.0)
-    assert eg.admission_time({"status": "decided", "decision": {"route_id": "x"}}, 105.3, clock) == 105.3
-    assert eg.admission_time({"status": "decided", "decision": {"route_id": None}}, 105.3, clock) is None
-    # Batched arms hold epoch k's arrival and admit it at tick k + 1, after the clearer's wait.
-    assert eg.admission_time({"status": "held", "epoch": 2}, 105.3, clock) == pytest.approx(106.0 + exa_wait_s(2.0))
+def test_admission_time_is_the_brokers_t_admit():
+    # the origin's launch time (V4c ruling 1), for posted and batched arms alike; None when rejected
+    assert eg.admission_time({"status": "decided", "decision": {"route_id": "x"}, "t_admit": 104.9}) == 104.9
+    assert eg.admission_time({"status": "decided", "decision": {"route_id": None}, "t_admit": None}) is None
 
 
 def test_admitted_parents_get_their_event_and_rejected_ones_do_not():
@@ -141,15 +138,16 @@ def test_admitted_parents_get_their_event_and_rejected_ones_do_not():
         if "event" in body:
             return {"status": "applied"}
         rid = body["request"]["req_id"]
-        return {"status": "decided", "decision": {"route_id": "r" if rid in admit else None}}
+        ok = rid in admit  # admitted 0.7 s after arrival (a batched arm's tick k + 1)
+        return {"status": "decided", "decision": {"route_id": "r" if ok else None}, "t_admit": ft.t + 0.7 if ok else None}
 
     post = Poster(ft, reply)
-    out = ft.run(eg.run_edge("E1", seq, post, t0=0.0, clock=EpochClock(0.0, 2.0), now=ft.now, sleep=ft.sleep))
+    out = ft.run(eg.run_edge("E1", seq, post, t0=0.0, now=ft.now, sleep=ft.sleep))
     events = [(t, b) for t, b in post.calls if "event" in b]
     assert sorted(b["req_id"] for _, b in events) == sorted(admit)
     by_id = {r.req_id: r for r in seq}
     for t, b in events:
         r = by_id[b["req_id"]]
-        assert t == pytest.approx(r.t + r.event.delay_frac * r.deadline_ms / 1000)  # admitted at its arrival
+        assert t == pytest.approx(r.t + 0.7 + r.event.delay_frac * r.deadline_ms / 1000)  # anchored on t_admit
     assert [x["req_id"] for x in out if x["kind"] == "request"] == [r.req_id for r in seq]  # one log row each
     assert sum(x["kind"] == "event" for x in out) == len(admit)

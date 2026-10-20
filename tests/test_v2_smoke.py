@@ -72,7 +72,7 @@ async def smoke(run_dir, *, epochs: int, delta_s: float, flags: Flags = Flags(),
             return r.json()
         return post
 
-    rows = await asyncio.gather(*(eg.run_edge(o, seq, poster(o), t0=t0, clock=clock) for o in ("E1", "E2")))
+    rows = await asyncio.gather(*(eg.run_edge(o, seq, poster(o), t0=t0) for o in ("E1", "E2")))
     await asyncio.sleep(max(0.0, clock.start(clock.index(time.time()) + 2) - time.time()))  # batched arms decide
     await asyncio.gather(*(b.drain(30.0) for b in brokers.values()))
     for b in brokers.values():
