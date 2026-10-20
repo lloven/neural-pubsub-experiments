@@ -575,3 +575,54 @@ def test_consensus_wait_ends_at_the_next_tick_when_a_peer_skipped_the_epoch(arm)
     waited, r = asyncio.run(go())
     # the export wait (min(Delta / 4, 0.5 s)) plus the 1.5 s left of epoch 1, never the 30 s HTTP timeout
     assert waited < 0.5 + 1.5 + 0.3 and r["status"] == "decided"
+
+
+@pytest.mark.parametrize("arm", ["DEP", "MKT0"])
+def test_decision_arriving_during_a_tick_is_logged_once_in_its_tag_epoch(tmp_path, arm):
+    """V15 compose MKT0 smoke: an arrival whose admission begins while the broker is inside its tick (the closed
+    line written, the new one not yet open) was dropped from the epoch log (its pipeline ran with no arrival
+    logged) or written to a line other than the epoch whose tag it reserved under (a false V-6). Every decision
+    is logged exactly once, in the line of its tag."""
+    import threading
+
+    from src.market.ablation import Flags
+
+    flags = {"DEP": Flags(), "MKT0": Flags(allocator="capacity_first_fit")}[arm]
+
+    async def go():
+        fed = Fed(tmp_path, flags=flags, workers=())
+        await fed.start()
+        await fed.tick(0)
+        e1 = fed.brokers["E1"]
+        raw, entered = e1.domain_host.tick, threading.Event()
+
+        def slow_tick(*a, **kw):
+            entered.set()
+            time.sleep(0.3)
+            return raw(*a, **kw)
+
+        e1.domain_host.tick = slow_tick
+        fed.clock.t = T0 + DELTA
+        ticking = asyncio.gather(*(b.epoch_tick(1) for b in fed.brokers.values()))
+        await asyncio.to_thread(entered.wait, 5)
+        replies = await asyncio.gather(*(fed.submit(offered(f"r{i}")) for i in range(3)))
+        await ticking
+        e1.domain_host.tick = raw
+        await fed.tick(2)
+        await fed.close()
+        return replies
+
+    import time
+
+    replies = asyncio.run(go())
+    lines = {r.epoch: r for r in read_run(tmp_path) if r.domain == "E1"}
+    logged = [(k, d.req_id) for k, r in lines.items() for d in r.decisions]
+    assert sorted(x for _, x in logged) == ["r0", "r1", "r2"], logged  # each exactly once, none lost
+    for k, r in lines.items():
+        assert [a.req_id for a in r.arrivals] == [d.req_id for d in r.decisions]
+        for d in r.decisions:
+            assert d.reject_reason != "epoch_skew" or k == 0, (k, d)
+    assert {x["decision"]["req_id"] for x in replies} == {"r0", "r1", "r2"}
+    from scripts.replay import replay
+    results, totals = replay.replay_run(tmp_path, tokens_per_demand=TPD)
+    assert totals["epochs_failed"] == 0, [(r.epoch, r.failures) for r in results if r.failures]
