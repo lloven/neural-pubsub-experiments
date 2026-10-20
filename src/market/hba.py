@@ -40,7 +40,10 @@ DEVIATIONS (the paper is silent or NPS has no counterpart; the simplest reading 
    under disturbance the error only enters a bounded set (Theorem 3).
 5. d_i(t) is drawn uniform per component in [-d*/sqrt(m), d*/sqrt(m)] (Assumption 1 bounds only
    its norm); seeded.
-6. alpha_c = alpha_H = 1 (unstated). A pod moves only to unvisited neighbours on its menu, and is
+6. alpha_c, alpha_H are unstated in the TCC paper; the defaults alpha_c = 2, alpha_H = 7 are the values of the authors'
+   precursor, Wu, Varzonova and Schranz, ICAART 2026 (doi 10.5220/0014318900004052), whose eq. (15) has the same
+   move probability (eta^lambda H^gamma over the neighbours, lambda on the link term, gamma on the hormone term) and
+   states "the weighting parameters are selected as lambda = 2 and gamma = 7" for the heavily loaded case. A pod moves only to unvisited neighbours on its menu, and is
    rejected when none is left (otherwise it can cycle among full agents forever). Where (75) or
    (76) has zero total weight the draw is uniform. H starts at 0 (Algorithm 2 "Initialization").
 7. chi_ij = 1 / RTT minimum of the edge pair from the snapshot; an unprobed pair has no link.
@@ -75,8 +78,8 @@ class HbaParams:
     d_star: float = 0.1  # Assumption 1 disturbance bound, Sec. V-B1
     eps: float = 0.01  # (55) threshold, Sec. V-A2
     eps_bar: float = 0.01  # Algorithm 2 line 3; unstated (DEVIATION 4)
-    alpha_c: float = 1.0  # (76); unstated (DEVIATION 6)
-    alpha_h: float = 1.0  # (76); unstated (DEVIATION 6)
+    alpha_c: float = 2.0  # (76); unstated, precursor (15) lambda = 2 (DEVIATION 6)
+    alpha_h: float = 7.0  # (76); unstated, precursor (15) gamma = 7 (DEVIATION 6)
     max_cbra_steps: int = 10_000  # DEVIATION 4
 
 
