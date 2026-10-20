@@ -19,13 +19,22 @@ restrictions (15 section 3.3):
 B1-v2 (``b1_v2``) is capacity-aware and value-blind: each stage goes to the
 tier VM with the earliest estimated finish, queue wait O_v / P* included.
 rr-global (``rr_global``) cycles over the tier VMs with room.
+
+SL (``sl``, 15 row V10s, section 3.3) is the stage-level ablation, outside P1's
+proved region (13 I-4): each stage is bought separately at its domain's posted
+price for its stage type, v1's marginal bid (``market.compute_clearing_prices``)
+over the stage types of the active pipelines, demand = their stage counts plus
+the arrival's, each VM bidding service seconds / (1 - O_v / C_v); the stage goes
+to the tier VM minimising posted price plus hand-off RTT. Same capacity, caps and
+deadline rule as above. Prices are ``posted`` (logged as
+``stage_type_posted_price``); no existence or clearing-price claim attaches.
 """
 
 from __future__ import annotations
 
 import math
 import os
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
@@ -35,7 +44,7 @@ import yaml
 from src.market.export import CommittedWork, ServiceTable, capacities, stage_key
 from src.market.routes import TEMPLATES, Topology, load_topology, stage_class, tier_segments
 
-MODES = ("b1_v2", "rr_global")
+MODES = ("b1_v2", "rr_global", "sl")
 DEFAULT_LIGHT_S_PER_DEMAND = 0.1  # WORKER_LIGHT_MS_PER_DEMAND default, 100 ms
 
 
@@ -72,6 +81,8 @@ class CentralisedPlacer:
         for n, c in topology.clouds.items():
             self.domain_of.update({v: n for v in c.vms})
         self._rr: dict[str, int] = defaultdict(int)
+        self.active: dict[str, object] = {}                 # pipeline_id -> dag (SL's demand)
+        self.posted: dict[str, dict[str, float]] = {}       # SL: the last arrival's posted table
 
     # -- measured inputs ------------------------------------------------
 
@@ -102,6 +113,27 @@ class CentralisedPlacer:
             return [site.vm]
         return [e.vm for e in self.topology.edges.values()]
 
+    # -- SL: posted per-stage-type prices per domain ---------------------
+
+    def congestion(self, vm: str) -> float:
+        """1 - O_v / C_v (floored at 0.01): a bid is service seconds over this."""
+        return 1.0 - min(self.outstanding(vm) / self.capacity[vm], 0.99)
+
+    def posted_prices(self, arriving) -> dict[str, dict[str, float]]:
+        """{domain: {stage type: posted price}} over the active pipelines' model stages and the arrival's."""
+        from src.broker.market import WorkerBid, compute_clearing_prices
+        stages = [s for d in (*self.active.values(), arriving) for s in d.stages.values()
+                  if stage_class(s) == "model"]
+        by_type: dict[str, list] = defaultdict(list)
+        for s in stages:
+            by_type[s.stage_type].append(stage_key(s, self.tpd))
+        bids = []
+        for vm in self.capacity:
+            for st, keys in by_type.items():
+                cost = sum(self.table[vm][k] for k in keys) / len(keys) / self.congestion(vm)
+                bids.append(WorkerBid(vm, self.domain_of[vm], st, cost, cost))
+        return compute_clearing_prices(bids, Counter(s.stage_type for s in stages))
+
     # -- placement --------------------------------------------------------
 
     def place(self, pipeline_id: str, dag, request) -> tuple[dict[str, str] | None, str | None]:
@@ -113,6 +145,9 @@ class CentralisedPlacer:
         added: dict[str, float] = defaultdict(float)
         commit: dict[str, tuple[str, float]] = {}
         home = self.topology.edges[request.origin].vm
+        if self.mode == "sl":
+            self.posted = self.posted_prices(dag)
+        paid = 0.0
         for s in dag.topological_sort():
             stage, tier = dag.get_stage(s), tier_of[s]
             model = stage_class(stage) == "model"
@@ -137,6 +172,15 @@ class CentralisedPlacer:
                 return None, ("sovereignty" if any(room(v) for v in uncapped if v not in cands) else "capacity")
             if self.mode == "b1_v2":
                 vm = min(ok, key=lambda v: finish(v, fin, True))
+            elif self.mode == "sl":
+                def price(vm):
+                    return self.posted[self.domain_of[vm]][stage.stage_type] if model else 0.0
+
+                def handoff(vm):
+                    return max((self.hop_s(plan[p], vm) for p in preds), default=self.hop_s(home, vm))
+                # Within a domain (C's two VMs) the cheaper own bid wins the tie.
+                vm = min(ok, key=lambda v: (price(v) + handoff(v), self.stage_s(v, stage) / self.congestion(v)))
+                paid += price(vm)
             else:
                 vm = ok[self._rr[tier] % len(ok)]
                 self._rr[tier] += 1
@@ -149,7 +193,10 @@ class CentralisedPlacer:
             return None, "deadline"
         if not self.gov0 and cap_violations(dag, plan, request, self.topology):
             return None, "sovereignty"
+        if not dag.accepts_cost(paid):    # SL buys at posted prices; templates carry no budget (v1 rule)
+            return None, "budget"
         self.ledger.commit(pipeline_id, commit)
+        self.active[pipeline_id] = dag
         return plan, None
 
     def done(self, pipeline_id: str, stage_id: str) -> None:
@@ -161,6 +208,7 @@ class CentralisedPlacer:
 
     def release(self, pipeline_id: str) -> None:
         self.ledger.release(pipeline_id)
+        self.active.pop(pipeline_id, None)
 
 
 # ---------------------------------------------------------------------------
