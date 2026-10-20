@@ -241,3 +241,33 @@ def test_epoch_log_replays_with_identities(tmp_path, arm):
     assert totals["epochs_failed"] == 0 and totals["w_dep"] > 0 and totals["w_f"] > totals["w_dep"]
     if arm == "EXA":
         assert {r.arm for r in results if r.epoch > 0} == {"EXA"}
+
+
+# ------------------------------------------------------------------ V4c item 3: F2 split weights
+
+
+@pytest.mark.parametrize("arm", ["DEP", "EXA"])
+def test_split_weights_are_the_previous_epochs_offered_shares(tmp_path, arm):
+    from src.market.export import recipe_seconds, residuals, split_export
+
+    async def go():
+        fed = Fed(tmp_path, flags=ARMS[arm], workers=())
+        await fed.start()
+        await fed.tick(0)
+        for i, t in enumerate(["cqi_chain", "anomaly_sp", "cqi_chain", "ran_entangled"]):
+            await fed.submit(offered(f"r{i}", template=t, value=1e-9))  # offered, then priced out or held
+        await fed.tick(1)
+        await fed.tick(2)
+        await fed.close()
+
+    asyncio.run(go())
+    e1 = {r.epoch: r for r in read_epochs(tmp_path / "epochs-E1.jsonl")}
+    e2 = {r.epoch: r for r in read_epochs(tmp_path / "epochs-E2.jsonl")}
+    assert e1[0].weights == (1.0, 1.0)  # no previous epoch
+    assert e1[1].weights == (3.0, 1.0)  # epoch 0 at E1: three cloud-bound, one edge-only arrival
+    assert e1[2].weights == (1.0, 1.0) and e2[1].weights == (1.0, 1.0)  # nothing offered: the even split
+    r = e1[1]
+    cb = [recipe_seconds(x, r.service_s["vm1"]) for x in r.recipes[("E1", "cb")]]
+    eo = [recipe_seconds(x, r.service_s["vm1"]) for x in r.recipes[("E1", "eo")]]
+    want = split_export(r.residuals_s["vm1"], cb, eo, (3.0, 1.0))
+    assert (r.export[("E1", "cb")], r.export[("E1", "eo")]) == want != split_export(r.residuals_s["vm1"], cb, eo)

@@ -70,7 +70,7 @@ from src.market.allocators import DEFAULT_LIGHT_S_PER_DEMAND, EpochView
 from src.market.cbba import DEFAULT_MAX_ROUNDS
 from src.market.export import ServiceTable, block_recipes
 from src.market.pricing import DEFAULT_MAX_FACTOR
-from src.market.routes import TEMPLATES, Route, Topology
+from src.market.routes import TEMPLATES, Route, Topology, is_cloud_bound
 from src.measurement.epoch_clock import EpochClock
 from src.measurement.epoch_log import EpochLog, EpochRecord, block_id, export_message, parse_block
 from src.measurement.rtt import RttTable
@@ -379,6 +379,7 @@ class DomainBroker:
         self.pipelines: dict[str, Pipeline] = {}
         self.completed: dict[str, dict] = {}
         self._due: list[adm.Fragment] = []  # appends waiting for their bid epoch
+        self._offered: dict[int, list] = defaultdict(lambda: [0, 0])  # epoch -> [cloud-bound, edge-only] arrivals
         self.ingress = adm.ExactIngress(c.clock.index)
         # every host
         self.segs: dict[str, SegmentRun] = {}
@@ -450,7 +451,7 @@ class DomainBroker:
         self.close_record()
         due = [SimpleNamespace(route=r, stages=s) for t, r, s in self._fragments if t == k]
         self._fragments = [x for x in self._fragments if x[0] > k]
-        rec = await self._thread(self.host.tick, k, (1.0, 1.0), due)
+        rec = await self._thread(self.host.tick, k, self.split_weights(k), due)
         rtt_min, rtt_ewma = self.rtt.snapshot()
         self._rec = rec = dataclasses.replace(rec, rtt_min_ms=rtt_min, rtt_ewma_ms=rtt_ewma)
         msg = export_message(self.domain, k, rec.t_tick, rec.export, rec.full, rec.prices, rtt_min, rtt_ewma,
@@ -459,6 +460,14 @@ class DomainBroker:
         if self.config.role == "edge":
             await self._run_arm(k)
         return rec
+
+    def split_weights(self, k: int) -> tuple[float, float]:
+        """F2 split weights at tick k: the previous epoch's offered shares (cloud-bound, edge-only) at this ingress,
+        (1, 1) if it offered nothing; logged on the tick line (``weights``)."""
+        n = self._offered.pop(k - 1, None)
+        for j in [j for j in self._offered if j < k - 1]:
+            del self._offered[j]
+        return (float(n[0]), float(n[1])) if n and sum(n) else (1.0, 1.0)
 
     async def _push_export(self, url: str, msg: dict) -> None:
         try:
@@ -573,6 +582,7 @@ class DomainBroker:
         req = dec_request(body["request"])
         if req.origin != self.domain:
             raise HTTPException(422, f"{req.req_id} originates at {req.origin}, not {self.domain}")
+        self._offered[self.config.clock.index(self.now())][0 if is_cloud_bound(TEMPLATES[req.template]()) else 1] += 1
         if self.flags.allocator in BATCHED:
             self.ingress.hold(req, self.now())
             return {"status": "held", "epoch": self.config.clock.index(self.now())}
