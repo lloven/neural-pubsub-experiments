@@ -18,6 +18,13 @@ from scripts.multi_vm_runner import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _capacity_files(tmp_path, monkeypatch):
+    """deploy/capacity/<vm>.json for every VM: start_cluster reads N_w there."""
+    from tests.capacity_fixture import write_capacity_files
+    write_capacity_files(tmp_path, monkeypatch)
+
+
 # ---------------------------------------------------------------------------
 # CONFIG_MAP coverage
 # ---------------------------------------------------------------------------
@@ -155,3 +162,131 @@ def test_run_single_passes_workload_env(mock_ssh, mock_start, mock_stop,
     assert "PIPELINE_MIX_CQI" in ssh_cmds, (
         f"Workload env PIPELINE_MIX_CQI not found in SSH commands: {ssh_cmds[:300]}"
     )
+
+
+# ---------------------------------------------------------------------------
+# N_w from deploy/capacity/<vm>.json (V1p)
+# ---------------------------------------------------------------------------
+
+from tests.capacity_fixture import write_capacity_files  # noqa: E402
+
+
+@pytest.fixture
+def n_w(tmp_path, monkeypatch):
+    return write_capacity_files(tmp_path, monkeypatch)
+
+
+def _up_services(cmd: str) -> list[str]:
+    return cmd.split(" up -d ", 1)[1].split()
+
+
+def _cmds(mock_exec):
+    return {c[0][0].name: c[0][1] for c in mock_exec.call_args_list}
+
+
+@patch("scripts.multi_vm_runner._exec")
+def test_oracle_mode_starts_n_w_workers(mock_exec, n_w):
+    start_cluster(placement_mode="neural", oracle_mode=True, dry_run=True)
+    for vm, cmd in _cmds(mock_exec).items():
+        expected = [f"worker-{i}" for i in range(n_w[vm])]
+        if vm == "vm1":
+            expected = ["broker"] + expected
+        assert _up_services(cmd) == expected, (vm, cmd)
+
+
+@patch("scripts.multi_vm_runner._exec")
+def test_default_branch_lists_n_w_workers_and_no_broker_on_the_second_cloud_vm(
+        mock_exec, n_w):
+    from scripts.multi_vm_runner import VMS
+    start_cluster(placement_mode="market", dry_run=True)
+    cmds = _cmds(mock_exec)
+    for vm, cmd in cmds.items():
+        workers = [f"worker-{i}" for i in range(n_w[vm])]
+        broker = [] if vm == "vm4" else ["broker"]
+        assert _up_services(cmd) == broker + workers, (vm, cmd)
+    vm3 = next(v for v in VMS if v.name == "vm3")
+    assert f"WORKER_BROKER_URL=http://{vm3.ip}:8080" in cmds["vm4"], (
+        "the cloud's second VM registers its workers with C's broker")
+    assert "WORKER_BROKER_URL=http://localhost:8080" in cmds["vm3"]
+
+
+@patch("scripts.multi_vm_runner._exec")
+def test_every_vm_gets_its_curve_p_star_cpuset_and_one_epoch_t0(mock_exec, n_w):
+    start_cluster(placement_mode="market", dry_run=True)
+    cmds = _cmds(mock_exec)
+    t0s = set()
+    for vm, cmd in cmds.items():
+        assert f"WORKER_INFERENCE_SERVICE_CURVE=deploy/capacity/{vm}.json" in cmd
+        assert f"INFERENCE_P={n_w[vm]}" in cmd
+        assert "INFERENCE_CPUSET=1-3" in cmd
+        t0s |= {p for p in cmd.split() if p.startswith("EPOCH_T0=")}
+    assert len(t0s) == 1, f"one EPOCH_T0 for every VM, got {t0s}"
+
+
+@patch("scripts.multi_vm_runner._exec")
+def test_endpoint_runs_start_the_inference_server(mock_exec, n_w):
+    start_cluster(placement_mode="market", dry_run=True,
+                  extra_env={"WORKER_COMPUTE_BACKEND": "endpoint"})
+    for vm, cmd in _cmds(mock_exec).items():
+        assert "inference" in _up_services(cmd), vm
+        assert "WORKER_INFERENCE_MODEL_MAP=deploy/models.yaml" in cmd
+    mock_exec.reset_mock()
+    start_cluster(placement_mode="market", dry_run=True)
+    for vm, cmd in _cmds(mock_exec).items():
+        assert "inference" not in _up_services(cmd), (
+            f"{vm}: a sleep run must not start a server it never calls")
+
+
+def test_a_missing_capacity_file_fails_loudly(tmp_path, monkeypatch):
+    from scripts import multi_vm_runner as m
+    monkeypatch.setattr(m, "CAPACITY_DIR", tmp_path / "none")
+    with patch("scripts.multi_vm_runner._exec"):
+        with pytest.raises(FileNotFoundError, match="calibrate_inference"):
+            start_cluster(placement_mode="market", dry_run=True)
+
+
+def test_n_w_outside_the_port_band_is_refused(tmp_path, monkeypatch):
+    write_capacity_files(tmp_path, monkeypatch, {"vm1": 12, "vm2": 1,
+                                                 "vm3": 1, "vm4": 1})
+    with patch("scripts.multi_vm_runner._exec"):
+        with pytest.raises(ValueError, match="n_w"):
+            start_cluster(placement_mode="market", dry_run=True)
+
+
+def test_kill_sets_follow_n_w(n_w):
+    from scripts.run_ablation import SCENARIOS, kill_targets
+    one = kill_targets(SCENARIOS["failure-5-12"])
+    assert one == [(1, [f"deploy-worker-{i}-1" for i in range(n_w["vm2"])])]
+    two = kill_targets(SCENARIOS["failure-10-24"])
+    assert [(i, len(c)) for i, c in two] == [(0, n_w["vm1"]), (1, n_w["vm2"])]
+
+
+# ---------------------------------------------------------------------------
+# Cross-architecture image build (11b R-7: the laptop is arm64)
+# ---------------------------------------------------------------------------
+
+def test_image_build_targets_the_platform_flag():
+    import inspect
+    from scripts import multi_vm_runner as m
+
+    assert inspect.signature(m.deploy_image).parameters["platform"].default \
+        == "linux/amd64"
+    with patch("subprocess.run") as run, patch.object(m, "_ssh"):
+        m.deploy_image(dry_run=False, platform="linux/arm64")
+    argvs = [c[0][0] for c in run.call_args_list]
+    builds = [a for a in argvs if a[:3] == ["docker", "buildx", "build"]]
+    assert {a[a.index("-t") + 1] for a in builds} == {
+        "neural-pubsub:latest", "nps-inference:latest"}
+    for a in builds:
+        assert a[a.index("--platform") + 1] == "linux/arm64" and "--load" in a
+    inf = next(a for a in builds if "nps-inference:latest" in a)
+    assert inf[inf.index("-f") + 1] == "deploy/Dockerfile.inference"
+    save = next(a for a in argvs if a[:2] == ["docker", "save"])
+    assert "nps-inference:latest" in save and "neural-pubsub:latest" in save
+
+
+def test_the_inference_image_carries_onnxruntime_only():
+    from scripts.multi_vm_runner import DEPLOY_DIR
+    text = (DEPLOY_DIR / "Dockerfile.inference").read_text()
+    assert "requirements-inference.txt" in text
+    assert "sentence" not in text and "requirements.txt " not in text

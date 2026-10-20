@@ -27,6 +27,9 @@ from pathlib import Path
 import pytest
 import yaml
 
+from scripts.multi_vm_runner import N_W_MAX
+from tests.capacity_fixture import write_capacity_files
+
 REPO = Path(__file__).resolve().parent.parent
 COMPOSE = REPO / "deploy" / "docker-compose.vm-ablation.yaml"
 
@@ -53,12 +56,12 @@ def _compose_container_names() -> set[str]:
 def test_the_compose_file_still_names_workers_the_way_we_think():
     """Pins the premise. If Compose's naming changes, fail here, not in a campaign."""
     names = _compose_container_names()
-    assert len(names) == 12, f"expected 12 worker services, got {len(names)}"
+    assert len(names) == N_W_MAX, f"expected {N_W_MAX} worker services, got {len(names)}"
     assert "deploy-worker-0-1" in names
-    assert "deploy-worker-11-1" in names
+    assert f"deploy-worker-{N_W_MAX - 1}-1" in names
     # The historical wrong form must NOT be a real name -- except for the single
     # coincidence that made the defect survive review.
-    wrong = {f"deploy-worker-0-{i}" for i in range(12)}
+    wrong = {f"deploy-worker-0-{i}" for i in range(N_W_MAX)}
     assert wrong - names == wrong - {"deploy-worker-0-1"}, (
         "the old target form resolves to more than the one coincidental name"
     )
@@ -66,25 +69,34 @@ def test_the_compose_file_still_names_workers_the_way_we_think():
 
 class TestTargetsResolve:
 
-    def test_every_ablation_kill_target_is_a_real_container(self):
+    def test_every_ablation_kill_target_is_a_real_container(self, tmp_path,
+                                                            monkeypatch):
+        """At the band's ceiling (N_w = 11 on every VM), every name is real."""
         from scripts import run_ablation
 
+        write_capacity_files(tmp_path, monkeypatch,
+                             {f"vm{i}": N_W_MAX for i in range(1, 5)})
         real = _compose_container_names()
-        for label in ("_VM1_WORKERS", "_VM2_WORKERS"):
-            targets = getattr(run_ablation, label)
-            missing = [t for t in targets if t not in real]
-            assert not missing, (
-                f"{label} names {len(missing)} of {len(targets)} containers that "
-                f"do not exist: {missing[:3]}... A kill list that resolves to "
-                f"nothing yields a clean corpus with no treatment in it."
-            )
+        for name, scen in run_ablation.SCENARIOS.items():
+            for vm_idx, targets in run_ablation.kill_targets(scen) \
+                    if "failure_vms" in scen else []:
+                missing = [t for t in targets if t not in real]
+                assert not missing, (
+                    f"{name} names {len(missing)} of {len(targets)} containers "
+                    f"that do not exist: {missing[:3]}... A kill list that "
+                    f"resolves to nothing yields a clean corpus with no "
+                    f"treatment in it."
+                )
 
-    def test_a_full_vm_kill_targets_the_whole_vm(self):
-        """12 names, not 1. The defect reduced a 12-worker kill to a 1-worker kill."""
+    def test_a_full_vm_kill_targets_the_whole_vm(self, tmp_path, monkeypatch):
+        """N_w names, not 1. The defect reduced a 12-worker kill to a 1-worker kill."""
         from scripts import run_ablation
 
-        assert len(set(run_ablation._VM2_WORKERS)) == 12
-        assert len(set(run_ablation._VM1_WORKERS)) == 12
+        n_w = write_capacity_files(tmp_path, monkeypatch)
+        [(_, vm2)] = run_ablation.kill_targets(run_ablation.SCENARIOS["failure-5-12"])
+        assert len(set(vm2)) == n_w["vm2"]
+        (_, a), (_, b) = run_ablation.kill_targets(run_ablation.SCENARIOS["failure-5-24"])
+        assert (len(set(a)), len(set(b))) == (n_w["vm1"], n_w["vm2"])
 
 
 class TestAMissIsAnError:
@@ -158,6 +170,6 @@ class TestThePreRunGate:
     def test_a_complete_fleet_passes(self, monkeypatch):
         from scripts import multi_vm_runner as m
 
-        names = [f"deploy-worker-{i}-1" for i in range(12)]
+        names = [f"deploy-worker-{i}-1" for i in range(N_W_MAX)]
         monkeypatch.setattr(m, "_ssh", lambda host, cmd, **kw: "\n".join(names))
         m.assert_containers_exist(m.VMS[0], names)   # must not raise

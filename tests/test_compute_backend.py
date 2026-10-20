@@ -14,6 +14,9 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from pathlib import Path
+
+from scripts.multi_vm_runner import N_W_MAX as _N_W_MAX
 from src.worker.backends import BackendResult, ServiceCurve
 from src.worker.worker import StageAssignment, Worker, WorkerConfig
 
@@ -115,7 +118,7 @@ class TestEndpointFanout:
     """One VM's workers must be able to span several endpoints.
 
     The rung-3 heterogeneity lever is workers-per-server. Compose puts
-    WORKER_INFERENCE_ENDPOINT in a shared block, so a VM's 12 workers would all
+    WORKER_INFERENCE_ENDPOINT in a shared block, so a VM's N_w workers would all
     land on one server and the achievable ratio would be 12-vs-24 (=2), not the
     registered 8-vs-24 (=3). A comma-separated list, split deterministically by
     node id, expresses the registered provisioning with ONE env var and no
@@ -130,22 +133,23 @@ class TestEndpointFanout:
     def test_a_list_splits_workers_across_endpoints(self):
         eps = "http://a:11434,http://b:11435,http://c:11436"
         chosen = set()
-        for i in range(12):
+        for i in range(_N_W_MAX):
             cfg = _config(node_id=f"d3-worker-{i}", compute_backend="endpoint",
                           inference_endpoint=eps)
             chosen.add(Worker(cfg).endpoint_for_this_worker())
         assert chosen == {"http://a:11434", "http://b:11435", "http://c:11436"}
 
-    def test_the_split_is_even_across_a_twelve_worker_vm(self):
+    @pytest.mark.parametrize("n_w", range(3, _N_W_MAX + 1))
+    def test_the_split_is_even_across_n_w_workers(self, n_w):
         """Uneven spread would silently change the provisioning ratio."""
         eps = "http://a:11434,http://b:11435,http://c:11436"
         counts = {}
-        for i in range(12):
+        for i in range(n_w):
             cfg = _config(node_id=f"d3-worker-{i}", compute_backend="endpoint",
                           inference_endpoint=eps)
             e = Worker(cfg).endpoint_for_this_worker()
             counts[e] = counts.get(e, 0) + 1
-        assert sorted(counts.values()) == [4, 4, 4], counts
+        assert len(counts) == 3 and max(counts.values()) - min(counts.values()) <= 1, counts
 
     def test_the_choice_is_deterministic(self):
         eps = "http://a:11434,http://b:11435"
@@ -281,7 +285,7 @@ class TestComposeDeclaresTheInferenceEnv:
                 / "deploy" / "docker-compose.vm-ablation.yaml").read_text()
         for var, default in (
             ("WORKER_COMPUTE_BACKEND", "sleep"),
-            ("WORKER_INFERENCE_ENDPOINT", ""),
+            ("WORKER_INFERENCE_ENDPOINT", "http://127.0.0.1:18080"),
             ("WORKER_INFERENCE_MODEL", ""),
             ("WORKER_INFERENCE_TOKENS_PER_DEMAND", "256.0"),
             ("WORKER_INFERENCE_TIMEOUT_S", "120.0"),
@@ -358,3 +362,56 @@ class TestNoPseudoStageColumns:
         assert "worker___pipeline__" not in cols, cols
         assert "backend___pipeline__" not in cols, cols
         assert "worker_plan" in cols
+
+
+# ---------------------------------------------------------------------------
+# Both campaign composes declare the v2 worker env (V1p; 07b F-1: the v1 main
+# compose declared none, so a value set for a run never reached its workers)
+# ---------------------------------------------------------------------------
+
+_DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
+_CAMPAIGN = {"main": _DEPLOY / "docker-compose.vm.yaml",
+             "ablation": _DEPLOY / "docker-compose.vm-ablation.yaml"}
+_WORKER_VARS = (
+    "WORKER_COMPUTE_BACKEND", "WORKER_INFERENCE_API", "WORKER_INFERENCE_ENDPOINT",
+    "WORKER_INFERENCE_MODEL_MAP", "WORKER_INFERENCE_SERVICE_CURVE",
+    "WORKER_INFERENCE_TOKENS_PER_DEMAND", "WORKER_INFERENCE_TIMEOUT_S",
+    "WORKER_LIGHT_MS_PER_DEMAND")
+#: 15 section 3.3 flags plus the epoch and role variables, on broker and workers.
+_SHARED_VARS = ("ALLOCATOR", "FEDERATION", "RESERVATION_LEDGER", "GOVERNANCE",
+                "PRICES", "ARM", "EPOCH_S", "EPOCH_T0", "DEVICE_BACKEND", "ROLE",
+                "CLEARER")
+
+
+def _declared(svc: dict) -> set[str]:
+    """Names a service declares, each interpolated from the caller."""
+    out = set()
+    for e in svc.get("environment", []):
+        name, _, value = str(e).partition("=")
+        if name in _WORKER_VARS + _SHARED_VARS:
+            assert value.startswith(f"${{{name}"), f"{name} is pinned: {e}"
+            out.add(name)
+    return out
+
+
+def _assert_declares_inference_env(path):
+    import yaml
+    services = yaml.safe_load(path.read_text())["services"]
+    workers = [s for s in services if s.startswith("worker-")]
+    assert workers
+    for w in workers:
+        missing = set(_WORKER_VARS + _SHARED_VARS) - _declared(services[w])
+        assert not missing, f"{path.name}:{w} lacks {sorted(missing)}"
+    missing = set(_SHARED_VARS) - _declared(services["broker"])
+    assert not missing, f"{path.name}:broker lacks {sorted(missing)}"
+    assert "inference" in services
+
+
+@pytest.mark.parametrize("name", sorted(_CAMPAIGN))
+def test_both_campaign_composes_declare_inference_env(name):
+    _assert_declares_inference_env(_CAMPAIGN[name])
+
+
+def test_main_campaign_compose_declares_inference_env():
+    """The main compose, specifically: it is the one that ran with none (F-1)."""
+    _assert_declares_inference_env(_CAMPAIGN["main"])

@@ -2,7 +2,8 @@
 """Multi-VM experiment runner for 4-domain O-RAN deployment.
 
 Orchestrates experiments across 4 VMs via SSH. Each VM runs a Docker
-Compose stack with 1 broker + 12 workers. The runner:
+Compose stack with a broker (none on the cloud's second VM) and N_w workers
+(``deploy/capacity/<vm>.json``). The runner:
 1. Deploys the Docker image to all VMs
 2. Starts compose stacks on all VMs
 3. Waits for brokers to federate
@@ -63,6 +64,11 @@ except ImportError:
     pass
 
 DEPLOY_DIR = Path(__file__).parent.parent / "deploy"
+CAPACITY_DIR = DEPLOY_DIR / "capacity"  # <vm>.json, written by calibrate_inference
+
+#: The inter-VM firewall passes 8080-8092 only: broker 8080, workers 8081 to
+#: 8080 + N_w, tc agent 8092 (15 section 1, F-14). So at most 11 workers.
+N_W_MAX = 11
 RESULTS_BASE = Path(__file__).parent.parent / "results"
 REMOTE_PROJECT_DIR = "~/neural-pubsub"
 
@@ -218,7 +224,7 @@ def inject_remote_kill(
 
     Sleeps delay_s seconds, then runs ``docker kill``. Accepts a single
     container name or a list (for bulk failure injection, e.g. killing
-    all 12 workers on a VM). Designed to be called in a daemon thread
+    all N_w workers on a VM). Designed to be called in a daemon thread
     from run_single().
 
     Raises on a non-zero exit, and that is load-bearing. This ran with
@@ -456,23 +462,71 @@ def deploy_code(dry_run: bool = False) -> None:
             raise subprocess.CalledProcessError(result.returncode, full_cmd)
 
 
-def deploy_image(dry_run: bool = False) -> None:
-    """Build and push the Docker image to all VMs."""
-    logger.info("Building Docker image...")
+#: (tag, Dockerfile) built by deploy_image, both from the repo root.
+IMAGES = (("neural-pubsub:latest", "Dockerfile"),
+          ("nps-inference:latest", "deploy/Dockerfile.inference"))
+
+
+def deploy_image(dry_run: bool = False, platform: str = "linux/amd64") -> None:
+    """Build the platform and inference images for *platform*, ship them to all VMs.
+
+    buildx with an explicit platform: a plain ``docker build`` on the arm64
+    laptop yields arm64 images that do not run on amd64 VMs (11b R-7). The
+    VMs' architecture is recorded by the S-1 probe; pass it as ``--platform``.
+    """
+    logger.info("Building Docker images for %s...", platform)
     if not dry_run:
+        for tag, dockerfile in IMAGES:
+            subprocess.run(
+                ["docker", "buildx", "build", "--platform", platform,
+                 "-f", dockerfile, "-t", tag, "--load", "."],
+                cwd=DEPLOY_DIR.parent,
+                check=True,
+            )
         subprocess.run(
-            ["docker", "build", "-t", "neural-pubsub:latest", "."],
-            cwd=DEPLOY_DIR.parent,
-            check=True,
-        )
-        subprocess.run(
-            ["docker", "save", "neural-pubsub:latest", "-o", "/tmp/npubsub.tar"],
+            ["docker", "save", *(t for t, _ in IMAGES), "-o", "/tmp/npubsub.tar"],
             check=True,
         )
     for vm in VMS:
         if not dry_run:
             subprocess.run(["scp", "/tmp/npubsub.tar", f"{vm.ssh_host}:/tmp/"], check=True)
         _ssh(vm.ssh_host, "docker load -i /tmp/npubsub.tar", dry_run=dry_run)
+
+
+def capacity(vm: VMConfig) -> dict:
+    """The bench's capacity file for *vm*: P*, N_w, the cpuset and the curves."""
+    import json
+    path = CAPACITY_DIR / f"{vm.name}.json"
+    if not path.exists():
+        raise FileNotFoundError(
+            f"{path}: no capacity file for {vm.name}. Run "
+            f"scripts/calibrate_inference.py on the VM (S-2 bench) and commit "
+            f"its output; N_w, P* and the cpuset are read from it.")
+    doc = json.loads(path.read_text())
+    n_w = doc.get("n_w")
+    if not isinstance(n_w, int) or not 1 <= n_w <= N_W_MAX:
+        raise ValueError(f"{path}: n_w must be in [1, {N_W_MAX}], got {n_w!r}")
+    return doc
+
+
+def worker_services(vm: VMConfig) -> list[str]:
+    """Compose service names of *vm*'s N_w workers (ports 8081..8080 + N_w)."""
+    return [f"worker-{i}" for i in range(capacity(vm)["n_w"])]
+
+
+def worker_containers(vm: VMConfig) -> list[str]:
+    """Container names of *vm*'s workers ("{project}-{service}-{replica}")."""
+    return [f"deploy-{s}-1" for s in worker_services(vm)]
+
+
+def _broker_vm_names() -> dict[str, str]:
+    """VM name -> the VM whose broker its workers register with (topology.yaml)."""
+    from src.market.routes import load_topology
+    topo = load_topology(DEPLOY_DIR / "topology.yaml")
+    owner = {e.vm: e.vm for e in topo.edges.values()}
+    for c in topo.clouds.values():
+        owner.update({v: c.broker_vm for v in c.vms})
+    return owner
 
 
 def start_cluster(
@@ -510,6 +564,14 @@ def start_cluster(
             "oracle_mode and oracle_sharded_mode are mutually exclusive."
         )
 
+    owner = _broker_vm_names()
+    by_name = {v.name: v for v in VMS}
+    caps = {vm.name: capacity(vm) for vm in VMS}       # fail before any start
+    env_all = {**(extra_env or {})}
+    endpoint = env_all.get("WORKER_COMPUTE_BACKEND") == "endpoint"
+    # One epoch origin for every broker, worker and server (15 section 1, F-1).
+    epoch_t0 = env_all.get("EPOCH_T0") or str(int(time.time()))
+
     for vm in VMS:
         gov_enabled = _governance_for_vm(vm, governance_config)
 
@@ -519,11 +581,31 @@ def start_cluster(
             f"VM_IP={vm.ip}",
         ]
 
-        # Oracle mode: VM2-4 workers register with VM1's broker
-        if oracle_mode and vm != VMS[0]:
-            env_parts.append(f"WORKER_BROKER_URL=http://{VMS[0].ip}:8080")
+        # Oracle mode: VM2-4 workers register with VM1's broker. Otherwise a
+        # VM without a broker of its own (the cloud's second VM) registers its
+        # workers with its cloud's broker (deploy/topology.yaml).
+        if oracle_mode:
+            has_broker = vm == VMS[0]
+            broker_vm = VMS[0]
+        elif oracle_sharded_mode:
+            has_broker, broker_vm = True, vm        # v1: a state-owner per VM
         else:
+            broker_vm = by_name[owner[vm.name]]
+            has_broker = broker_vm == vm
+        if broker_vm == vm:
             env_parts.append("WORKER_BROKER_URL=http://localhost:8080")
+        else:
+            env_parts.append(f"WORKER_BROKER_URL=http://{broker_vm.ip}:8080")
+
+        cap = caps[vm.name]
+        env_parts += [
+            f"EPOCH_T0={epoch_t0}",
+            f"WORKER_INFERENCE_SERVICE_CURVE=deploy/capacity/{vm.name}.json",
+            f"INFERENCE_P={cap['p_star']}",
+            f"INFERENCE_CPUSET={cap['cpuset']}",
+        ]
+        if endpoint:
+            env_parts.append("WORKER_INFERENCE_MODEL_MAP=deploy/models.yaml")
 
         # Sharded oracle: VM1 is the coordinator; VMs 2-4 are state-owners.
         # IS_COORDINATOR is consumed by NeuralBroker via
@@ -539,28 +621,23 @@ def start_cluster(
         if placement:
             env_parts.append(f"PLACEMENT={placement}")
         if extra_env:
-            env_parts.extend(f"{k}={v}" for k, v in extra_env.items())
+            env_parts.extend(f"{k}={v}" for k, v in extra_env.items()
+                             if k != "EPOCH_T0")
         if per_vm_env and vm.name in per_vm_env:
             env_parts.extend(f"{k}={v}" for k, v in per_vm_env[vm.name].items())
 
         env_overrides = " ".join(env_parts)
 
-        if oracle_mode and vm != VMS[0]:
-            # VM2-4: start workers only (no broker)
-            worker_services = " ".join(f"worker-{i}" for i in range(12))
-            cmd = (
-                f"cd {REMOTE_PROJECT_DIR} && "
-                f"{env_overrides} "
-                f"docker compose --env-file deploy/{vm.env_file} "
-                f"-f {compose_file} up -d {worker_services}"
-            )
-        else:
-            cmd = (
-                f"cd {REMOTE_PROJECT_DIR} && "
-                f"{env_overrides} "
-                f"docker compose --env-file deploy/{vm.env_file} "
-                f"-f {compose_file} up -d"
-            )
+        # Every service named, so a compose file that declares more workers
+        # than N_w (it declares the band's 11) never starts them.
+        services = (["broker"] if has_broker else []) \
+            + (["inference"] if endpoint else []) + worker_services(vm)
+        cmd = (
+            f"cd {REMOTE_PROJECT_DIR} && "
+            f"{env_overrides} "
+            f"docker compose --env-file deploy/{vm.env_file} "
+            f"-f {compose_file} up -d {' '.join(services)}"
+        )
         _exec(vm, cmd, dry_run=dry_run)
 
 
@@ -845,6 +922,8 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--deploy-image", action="store_true", help="Build and push Docker image first")
+    parser.add_argument("--platform", default="linux/amd64",
+                        help="image platform for --deploy-image (the VMs' architecture)")
     parser.add_argument("--warmup", type=int, default=240)
     parser.add_argument("--measurement", type=int, default=600)
     parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING"])
@@ -861,7 +940,7 @@ def main() -> None:
         parser.error("--config and --seed are required (unless --stop)")
 
     if args.deploy_image:
-        deploy_image(dry_run=args.dry_run)
+        deploy_image(dry_run=args.dry_run, platform=args.platform)
 
     cfg = CONFIG_MAP[args.config]
     run_single(

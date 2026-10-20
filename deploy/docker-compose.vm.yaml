@@ -1,7 +1,8 @@
-# Per-VM Docker Compose template for 4-domain O-RAN deployment.
-#
-# Each VM runs this compose file with its own .env file:
-#   docker compose --env-file deploy/vm1-edge-du.env -f deploy/docker-compose.vm.yaml up -d
+# Per-VM Docker Compose template (deploy/topology.yaml: E1, E2, and C over two
+# VMs). Services: broker (none on the cloud's second VM), the inference server
+# (loopback 127.0.0.1:18080) and up to 11 workers. scripts/multi_vm_runner.py
+# names the services it starts, with N_w from deploy/capacity/<vm>.json:
+#   docker compose --env-file deploy/vm1-edge-du.env -f <this file> up -d broker worker-0 ...
 #
 # All containers use host networking. Workers get unique ports via base+offset.
 # The broker listens on ${BROKER_PORT} (default 8080).
@@ -10,6 +11,9 @@ x-worker-common: &worker-common
   image: neural-pubsub:latest
   network_mode: host
   restart: unless-stopped
+  volumes:
+    # deploy/capacity/<vm>.json (service curve) and deploy/models.yaml.
+    - ./:/app/deploy:ro
   ulimits:
     # /execute holds a connection for the whole downstream chain, so every
     # in-flight stage costs an fd. With 48 workers, a 200-connection outbound
@@ -26,6 +30,33 @@ x-worker-common: &worker-common
     # never reaches the worker process, which reads it as an argparse default.
     # It defaults to 1.0, so every existing run is unaffected.
     - WORKER_PROCESSING_SPEED=${WORKER_PROCESSING_SPEED:-1.0}
+    # v2 worker env (V1p). Declared here because a value that reaches docker
+    # compose but is not declared in the service's environment block never
+    # reaches the container (07b F-1: the v1 main compose declared none).
+    # Inert defaults: unset, every value renders the sleep backend.
+    - WORKER_COMPUTE_BACKEND=${WORKER_COMPUTE_BACKEND:-sleep}
+    - WORKER_INFERENCE_API=${WORKER_INFERENCE_API:-decide}
+    - WORKER_INFERENCE_ENDPOINT=${WORKER_INFERENCE_ENDPOINT:-http://127.0.0.1:18080}
+    - WORKER_INFERENCE_MODEL=${WORKER_INFERENCE_MODEL:-}
+    - WORKER_INFERENCE_MODEL_MAP=${WORKER_INFERENCE_MODEL_MAP:-}
+    - WORKER_INFERENCE_SERVICE_CURVE=${WORKER_INFERENCE_SERVICE_CURVE:-}
+    - WORKER_INFERENCE_TOKENS_PER_DEMAND=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}
+    - WORKER_INFERENCE_TIMEOUT_S=${WORKER_INFERENCE_TIMEOUT_S:-120.0}
+    - WORKER_LIGHT_MS_PER_DEMAND=${WORKER_LIGHT_MS_PER_DEMAND:-100.0}
+    # Epoch clock (one EPOCH_T0 per run, set by the runner) and the arm flags
+    # of 15 section 3.3 plus the role variables; empty = the arm's default
+    # (behaviour in V10).
+    - EPOCH_S=${EPOCH_S:-2.0}
+    - EPOCH_T0=${EPOCH_T0:-0.0}
+    - ALLOCATOR=${ALLOCATOR:-}
+    - FEDERATION=${FEDERATION:-}
+    - RESERVATION_LEDGER=${RESERVATION_LEDGER:-}
+    - GOVERNANCE=${GOVERNANCE:-}
+    - PRICES=${PRICES:-}
+    - ARM=${ARM:-}
+    - DEVICE_BACKEND=${DEVICE_BACKEND:-}
+    - ROLE=${ROLE:-}
+    - CLEARER=${CLEARER:-}
 
 services:
   broker:
@@ -63,6 +94,20 @@ services:
       - WAN_COST_MS=${WAN_COST_MS:-0}
       - FEDERATION_INTERVAL_S=${FEDERATION_INTERVAL_S:-10}
       - RESULT_FILE=${RESULT_FILE:-}
+      # Epoch clock (one EPOCH_T0 per run, set by the runner) and the arm flags
+      # of 15 section 3.3 plus the role variables; empty = the arm's default
+      # (behaviour in V10).
+      - EPOCH_S=${EPOCH_S:-2.0}
+      - EPOCH_T0=${EPOCH_T0:-0.0}
+      - ALLOCATOR=${ALLOCATOR:-}
+      - FEDERATION=${FEDERATION:-}
+      - RESERVATION_LEDGER=${RESERVATION_LEDGER:-}
+      - GOVERNANCE=${GOVERNANCE:-}
+      - PRICES=${PRICES:-}
+      - ARM=${ARM:-}
+      - DEVICE_BACKEND=${DEVICE_BACKEND:-}
+      - ROLE=${ROLE:-}
+      - CLEARER=${CLEARER:-}
       # Sharded-oracle role marker. Consumed by NeuralBroker via
       # src.broker.sharded_oracle_broker.is_coordinator_role(). VM1's
       # broker is set to "true" by scripts/multi_vm_runner.start_cluster
@@ -70,7 +115,31 @@ services:
       # "false". Default is "false" (disabled).
       - IS_COORDINATOR=${IS_COORDINATOR:-false}
 
-  # 12 workers with unique ports (base + 0..11)
+  # The VM's inference server: one ONNX Runtime process with a pool of
+  # INFERENCE_P = P* threads (deploy/capacity/<vm>.json), pinned to the cpuset
+  # the bench measured it on, bound to loopback only (no firewall port).
+  inference:
+    image: nps-inference:latest
+    network_mode: host
+    cpuset: "${INFERENCE_CPUSET:-0}"
+    volumes:
+      - ./:/app/deploy:ro
+    entrypoint:
+      - python3
+      - -m
+      - src.inference.server
+      - --host=127.0.0.1
+      - --port=18080
+    environment:
+      - PYTHONUNBUFFERED=1
+      - INFERENCE_P=${INFERENCE_P:-1}
+      - INFERENCE_MODELS=${INFERENCE_MODELS:-deploy/models.yaml}
+      - EPOCH_S=${EPOCH_S:-2.0}
+      - EPOCH_T0=${EPOCH_T0:-0.0}
+
+  # 11 workers, ports 8081..8091: the band 8080-8092 holds the broker,
+  # 11 workers and the tc agent (8092). The runner starts the first N_w
+  # of them (deploy/capacity/<vm>.json); no worker binds 8092.
   worker-0:
     <<: *worker-common
     entrypoint:
@@ -223,18 +292,4 @@ services:
       - --broker-url=${WORKER_BROKER_URL:-http://localhost:8080}
       - --port=8091
       - --callback-url=http://${VM_IP:-localhost}:8091
-      - --bid-cost=${WORKER_BID_COST_MS:-100}
-
-  worker-11:
-    <<: *worker-common
-    entrypoint:
-      - python3
-      - -m
-      - src.worker
-      - --node-id=${BROKER_DOMAIN}-worker-11
-      - --domain=${BROKER_DOMAIN}
-      - --slice=${WORKER_SLICE}
-      - --broker-url=${WORKER_BROKER_URL:-http://localhost:8080}
-      - --port=8092
-      - --callback-url=http://${VM_IP:-localhost}:8092
       - --bid-cost=${WORKER_BID_COST_MS:-100}

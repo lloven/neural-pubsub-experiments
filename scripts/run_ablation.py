@@ -121,24 +121,27 @@ PIPELINE_SLUGS = list(PIPELINE_MAP)
 # rescaling the main campaign automatically rescales the ablation. Each
 # scenario only owns scenario-specific parameters (arrival rate, failure
 # target, speed factors).
-# Failure factorial: 3 loads × 2 kill ratios = 6 scenarios.
-# 12-kill = all VM2 workers (25% capacity). 24-kill = VM1 + VM2 (50%, both edge VMs).
-# Compose names a container "{project}-{service}-{replica}". The services are
-# worker-0..worker-11 and each has a single replica, so the TRAILING digit is
-# always 1 and is NOT the worker index. Writing "deploy-worker-0-{i}" instead
-# names one real container (deploy-worker-0-1, by coincidence) and eleven that do
-# not exist -- which is how a 12-worker kill silently became a 1-worker kill for
-# an entire campaign. tests/test_failure_targets_resolve.py checks these against
-# the rendered compose file so the two cannot drift apart again.
-_WORKERS_PER_VM = 12
-_VM2_WORKERS = [f"deploy-worker-{i}-1" for i in range(_WORKERS_PER_VM)]
-_VM1_WORKERS = list(_VM2_WORKERS)  # same names; the hosts differ, not the names
+# Failure factorial: 3 loads × 2 kill ratios = 6 scenarios. The v1 names keep
+# their suffix: "-12" kills every worker on VM2, "-24" every worker on VM1 and
+# VM2 (both edge VMs). How many workers that is comes from N_w in each VM's
+# deploy/capacity/<vm>.json, resolved at run time by kill_targets(), never
+# from a constant (the v1 constant 12 included the 8092 worker, now removed).
+# Compose names a container "{project}-{service}-{replica}"; the TRAILING digit
+# is the replica, always 1, NOT the worker index (multi_vm_runner.
+# worker_containers). tests/test_failure_targets_resolve.py checks the names
+# against the compose file so the two cannot drift apart again.
+
+def kill_targets(scenario: dict) -> list[tuple[int, list[str]]]:
+    """(VM index, every worker container on it) for each VM the scenario kills."""
+    from scripts import multi_vm_runner
+    return [(i, multi_vm_runner.worker_containers(multi_vm_runner.VMS[i]))
+            for i in scenario["failure_vms"]]
+
 
 def _failure_scenario(load: float, kill_count: int) -> dict:
     """Build a failure scenario config.
 
-    kill_count == 12 → single-VM kill (VM2 only) via failure_target list.
-    kill_count == 24 → multi-VM kill (VM1 + VM2) via failure_targets dict list.
+    kill_count == 12 → every worker on VM2; 24 → every worker on VM1 and VM2.
     """
     base = {
         "arrival_rate": load,
@@ -147,15 +150,11 @@ def _failure_scenario(load: float, kill_count: int) -> dict:
         "measurement_s": _MEASUREMENT_S,
     }
     if kill_count == 12:
-        base["description"] = f"Kill 12 workers on VM2 (25% capacity) at {load:.0f} pps"
-        base["failure_target"] = list(_VM2_WORKERS)
-        base["failure_vm_index"] = 1  # VM2
+        base["description"] = f"Kill every worker on VM2 at {load:.0f} pps"
+        base["failure_vms"] = [1]
     elif kill_count == 24:
-        base["description"] = f"Kill 24 workers on VM1+VM2 (50% capacity) at {load:.0f} pps"
-        base["failure_targets"] = [
-            {"vm_idx": 0, "containers": list(_VM1_WORKERS)},
-            {"vm_idx": 1, "containers": list(_VM2_WORKERS)},
-        ]
+        base["description"] = f"Kill every worker on VM1+VM2 at {load:.0f} pps"
+        base["failure_vms"] = [0, 1]
     else:
         raise ValueError(f"Unsupported kill_count {kill_count}")
     return base
@@ -273,66 +272,39 @@ def build_run_matrix(
 
 def _run_distributed(run: AblationRunConfig, dry_run: bool) -> dict:
     """Execute an ablation run on the 4-VM cluster with the ablation compose."""
-    from functools import partial
     from scripts import multi_vm_runner
 
     scenario = SCENARIOS[run.scenario_name]
     strat_cfg = STRATEGY_CONFIG[run.strategy]
 
-    # Failure injection setup
+    # Failure injection setup. Every target VM's kill fires concurrently after
+    # the same delay, so the capacity loss is simultaneous, not staggered.
     failure_fn = None
-    if "failure_target" in scenario:
-        # Single-VM kill (12 workers on one VM)
-        vm_idx = scenario["failure_vm_index"]
-        failure_fn = partial(
-            multi_vm_runner.inject_remote_kill,
-            vm=multi_vm_runner.VMS[vm_idx],
-            container=scenario["failure_target"],
-            delay_s=scenario["failure_delay_s"],
-        )
-    elif "failure_targets" in scenario:
-        # Multi-VM kill (24 workers spanning two VMs).
-        # All targets fire concurrently after the same delay so the
-        # capacity loss is simultaneous, not staggered.
-        targets = scenario["failure_targets"]
+    if "failure_vms" in scenario:
+        targets = kill_targets(scenario)
         delay_s = scenario["failure_delay_s"]
 
-        def _multi_vm_kill():
+        def _kill():
             import threading
-            threads = []
-            for t in targets:
-                vm = multi_vm_runner.VMS[t["vm_idx"]]
-                th = threading.Thread(
-                    target=multi_vm_runner.inject_remote_kill,
-                    kwargs={
-                        "vm": vm,
-                        "container": t["containers"],
-                        "delay_s": delay_s,
-                    },
-                    daemon=True,
-                )
+            threads = [threading.Thread(
+                target=multi_vm_runner.inject_remote_kill,
+                kwargs={"vm": multi_vm_runner.VMS[i], "container": names,
+                        "delay_s": delay_s},
+                daemon=True) for i, names in targets]
+            for th in threads:
                 th.start()
-                threads.append(th)
             for th in threads:
                 th.join()
 
-        failure_fn = _multi_vm_kill
+        failure_fn = _kill
 
-    # Verify the treatment can actually be applied, while there is still a
-    # caller to stop. The injector raises on a miss, but it fires from a daemon
-    # thread where the exception is discarded and the run completes anyway --
-    # which is how this factorial recorded a full corpus with no failures in it.
-    if failure_fn is not None:
-        if "failure_target" in scenario:
-            multi_vm_runner.assert_containers_exist(
-                multi_vm_runner.VMS[scenario["failure_vm_index"]],
-                list(scenario["failure_target"]),
-            )
-        else:
-            for t in scenario["failure_targets"]:
-                multi_vm_runner.assert_containers_exist(
-                    multi_vm_runner.VMS[t["vm_idx"]], list(t["containers"]),
-                )
+        # Verify the treatment can actually be applied, while there is still
+        # a caller to stop. The injector raises on a miss, but it fires from a
+        # daemon thread where the exception is discarded and the run completes
+        # anyway -- which is how this factorial recorded a full corpus with no
+        # failures in it.
+        for i, names in targets:
+            multi_vm_runner.assert_containers_exist(multi_vm_runner.VMS[i], names)
 
     # Heterogeneous capacity: per-VM WORKER_PROCESSING_SPEED env var
     per_vm_env = None
