@@ -1128,6 +1128,7 @@ def _build_edge_generator_cmd(
         f"--workload {env.get('WORKLOAD', 'W0')} --lam-star {env['LAM_STAR']} --rho {env.get('RHO', '1.0')} "
         f"--dynamic-f {env.get('DYNAMIC_F', '0.0')} --kappa {env['KAPPA']} --deadline {env.get('DEADLINE', 'tight')} "
         + (f"--template {env['TEMPLATE']} " if env.get("TEMPLATE") else "") +
+        f"--misreport {env.get('MISREPORT', 'none')} --misreport-fraction {env.get('MISREPORT_FRACTION', '0.2')} "
         f"--warmup {warmup_s} --duration {measurement_s} --t0 {t0} --epoch-t0 {epoch_t0} --epoch-s {epoch_s} "
         f"--tokens-per-demand {tokens_per_demand or TOKENS_PER_DEMAND} "
         f"--deploy-dir /app/deploy --out-dir /results/{results_subdir}/{run_id}"
@@ -1594,7 +1595,8 @@ def run_matrix(args) -> None:
     for r in todo:
         cfg = CONFIG_MAP[MATRIX_CONFIG[r["arm"]]]
         workload_env = {"LAM_STAR": args.lam_star, "KAPPA": args.kappa, "WORKLOAD": r["workload"],
-                        "RHO": str(r["rho"]), "DYNAMIC_F": str(r["dynamic_f"]), "DEADLINE": r["deadline"]}
+                        "RHO": str(r["rho"]), "DYNAMIC_F": str(r["dynamic_f"]), "DEADLINE": r["deadline"],
+                        "MISREPORT": r["misreport"], "MISREPORT_FRACTION": str(r["misreport_fraction"])}
         if r["mix"] != "uniform":
             workload_env["TEMPLATE"] = r["mix"]
         extra_env = {}

@@ -61,14 +61,16 @@ class W5Events:
 
 
 async def run_edge(origin: str, requests, post: Post, *, t0: float, now=time.time,
-                   sleep=asyncio.sleep) -> list[dict]:
+                   sleep=asyncio.sleep, truth=None) -> list[dict]:
     """Post *origin*'s requests at ``t0 + r.t`` (one task each, so a slow reply delays no arrival) and their
-    W5 events; returns one log row per request and per fired event, in request order."""
+    W5 events; returns one log row per request and per fired event, in request order. ``truth``
+    (``schedules.misreport``) adds each request's true and reported value and deadline to its row."""
     w5 = W5Events(post, now=now, sleep=sleep)
 
     async def one(r: ws.OfferedRequest) -> list[dict]:
         await sleep(max(0.0, t0 + r.t - now()))
-        row = {"kind": "request", "req_id": r.req_id, "t_sent": now(), "t_offered": t0 + r.t}
+        row = {"kind": "request", "req_id": r.req_id, "t_sent": now(), "t_offered": t0 + r.t,
+               **(truth or {}).get(r.req_id, {})}
         try:
             reply = await post({"request": enc_request(r), "wait": True})
         except Exception as exc:  # noqa: BLE001 - a failed post is a logged outcome, not a generator crash
@@ -92,10 +94,14 @@ async def run_edge(origin: str, requests, post: Post, *, t0: float, now=time.tim
     return [x for rs in rows for x in rs]
 
 
-def manifest(origin: str, requests) -> dict:
-    """The generator's record: the hash of the whole offered sequence (equal for both edges) and its share."""
-    return {"origin": origin, "offered_sequence_hash": ws.offered_sequence_hash(requests),
-            "n_offered": len(requests), "n_own": sum(r.origin == origin for r in requests)}
+def manifest(origin: str, requests, truthful=None) -> dict:
+    """The generator's record: the hash of the whole offered sequence (equal for both edges) and its share;
+    with ``truthful`` (the sequence before misreports) also its hash, equal across a seed's misreport modes."""
+    out = {"origin": origin, "offered_sequence_hash": ws.offered_sequence_hash(requests),
+           "n_offered": len(requests), "n_own": sum(r.origin == origin for r in requests)}
+    if truthful is not None:
+        out["true_sequence_hash"] = ws.offered_sequence_hash(truthful)
+    return out
 
 
 # ---------------------------------------------------------------------------- CLI (one container per edge VM)
@@ -121,7 +127,8 @@ def offered_from_deploy(args) -> list:
                                  light_s_per_demand=args.light_ms_per_demand / 1000,
                                  device_s_per_demand=DEFAULT_LIGHT_S_PER_DEMAND).stage_s
     w = ws.workload(args.workload, args.lam_star, rho=args.rho, f=args.dynamic_f, warmup_s=args.warmup,
-                    template=getattr(args, "template", None))
+                    template=getattr(args, "template", None),
+                    origins=None if set(topo.edges) == set(ws.DEFAULT_ORIGINS) else list(topo.edges))
     return ws.offered_sequence(duration_s=args.warmup + args.duration, topology=topo, service_s=service,
                                rtt_min_s=rtt, kappa=args.kappa, substreams=ws.Substreams(args.seed),
                                deadline_slack_s=ws.deadline_slack_s(args.deadline, args.epoch_s), **w)
@@ -141,6 +148,9 @@ def _parse_args(argv=None):
                    help="tight = 2 x critical path (M-3); relaxed adds 2 epochs (E-A)")
     p.add_argument("--template", default=None, choices=list(TEMPLATES),
                    help="offer this template only (default: the workload's mix)")
+    p.add_argument("--misreport", default="none", choices=list(ws.MISREPORT_FACTORS),
+                   help="agent misreport mode of the seeded misreporting agents (truthful: none)")
+    p.add_argument("--misreport-fraction", type=float, default=0.2, help="share of agents marked as misreporting")
     p.add_argument("--warmup", type=float, default=0.0)
     p.add_argument("--duration", type=float, required=True, help="measurement seconds after the warm-up")
     p.add_argument("--t0", type=float, required=True, help="absolute start of the offered clock (both edges)")
@@ -158,10 +168,12 @@ def main(argv=None) -> None:
 
     args = _parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    seq = offered_from_deploy(args)
+    true_seq = offered_from_deploy(args)
+    seq, truth = ws.misreport(true_seq, seed=args.seed, mode=args.misreport, fraction=args.misreport_fraction)
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    (out / f"gen-{args.origin}.json").write_text(json.dumps({**manifest(args.origin, seq), **vars(args)}, indent=1))
+    (out / f"gen-{args.origin}.json").write_text(json.dumps({**manifest(args.origin, seq, true_seq), **vars(args)},
+                                                            indent=1))
 
     async def go():
         async with httpx.AsyncClient(timeout=30.0) as client:
@@ -170,7 +182,7 @@ def main(argv=None) -> None:
                 r.raise_for_status()
                 return r.json()
 
-            return await run_edge(args.origin, seq, post, t0=args.t0)
+            return await run_edge(args.origin, seq, post, t0=args.t0, truth=truth)
 
     rows = asyncio.run(go())
     with open(out / f"gen-{args.origin}.jsonl", "w") as f:

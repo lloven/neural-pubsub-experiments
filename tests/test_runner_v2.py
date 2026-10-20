@@ -256,7 +256,8 @@ def test_resume_skips_completed(tmp_path, monkeypatch):
     k, r = got[0], rows[1]
     assert (k["config"], k["arm"], k["seed"], k["v2"], k["results_subdir"]) == (r["arm"], r["arm"], r["seed"], True, "v2")
     assert k["workload_env"] == {"LAM_STAR": "6", "KAPPA": "1", "WORKLOAD": "W5", "RHO": str(r["rho"]),
-                                 "DYNAMIC_F": str(r["dynamic_f"]), "DEADLINE": "tight"}
+                                 "DYNAMIC_F": str(r["dynamic_f"]), "DEADLINE": "tight",
+                                 "MISREPORT": "none", "MISREPORT_FRACTION": "0.2"}
     assert (k["warmup_s"], k["measurement_s"]) == (r["warmup_s"], r["measurement_s"])
 
     assert len(_matrix_main(monkeypatch, ["--matrix", str(path)])) == len(rows)  # without --resume: every row
@@ -347,7 +348,7 @@ def test_b1_rr_rows_no_longer_refused(tmp_path, monkeypatch, n_w):
     run_single = m.run_single  # _matrix_main stubs it
     rows = [r for r in mx.build("right-sized") if r["arm"] in ("B1", "RR", "B1C")]
     # E-E's broker kill on a centralised arm kills vm1's central broker (BINDING ruling 4): no row is refused.
-    assert len(rows) == 217 and all(m.matrix_refusal(r) is None for r in rows)
+    assert len(rows) == 217 + 20 and all(m.matrix_refusal(r) is None for r in rows)
     path = _matrix(tmp_path, rows)
     monkeypatch.setattr(m, "RESULTS_BASE", tmp_path / "results")
     got = _matrix_main(monkeypatch, ["--matrix", str(path), "--select", "seed == 101 and fault == 'none'"])

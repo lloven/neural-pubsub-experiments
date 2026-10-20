@@ -1,0 +1,180 @@
+"""Emulated scale-out deploy directory (O1; F-9): a nested topology of K clouds with M edge sites each.
+
+Writes, into ``--out``:
+
+- ``topology.yaml``: clouds C1..CK, edges E1..E(K*M), each edge feeding exactly one parent cloud (F-9 T1); every
+  node on its own emulated VM vm1..vm(K*(M+1)), between 3 (the testbed's own shape, the E-S anchor) and 32
+  brokers. Each node lists ``counts``: one export count per termination level of the routes through it, derived
+  from the template set (F-9 T3; two at an edge, cloud-bound and edge-only, with today's templates). Routes are
+  upward paths (T2) by construction of ``routes.admissible_routes``; WAN is delay only and each node is one pool
+  (T5), so V-2 on the leaf family certifies laminarity.
+- ``wan.yaml``: the round trip of every domain pair, r_u + r_v, with r the node's one-way egress delay
+  (``--edge-delay-ms``, ``--cloud-delay-ms``); deadlines read it, as on the testbed.
+- ``capacity/<vm>.json``: the bench file (``--bench``) per emulated VM, labelled ``emulated``; brokers, workers
+  and the sampled-sleep servers (``scripts.scaleout.sampler``) all read it.
+- ``models.yaml``: the model map and pins of ``--models`` (the servers sleep instead of loading the files).
+- ``docker-compose.yaml``: per VM its broker (the DomainBroker CLI), N_w workers on the endpoint backend and one
+  sampled-sleep server; one generator per edge (profile ``gen``). One bridge network 10.77.0.0/16, VM i's
+  containers in 10.77.i.0/24; each container's egress to another domain's subnet goes through
+  ``netem delay r_v`` (NET_ADMIN, iproute2 in the platform image), traffic inside a domain is not delayed.
+  The worktree's ``src`` and ``scripts`` are mounted read-only, so no image rebuild is needed.
+
+The generators' ``LAM_STAR`` is the total offered rate; scale it with the number of edges to hold per-edge load.
+
+    python -m scripts.scaleout.gen_topology --clouds 2 --edges-per-cloud 3 --bench deploy/local/capacity/vm1.json \
+        --models deploy/local/models.yaml --out /tmp/emu-K2M3
+    RUN_ID=emu EPOCH_T0=$(date +%s) docker compose -f /tmp/emu-K2M3/docker-compose.yaml up -d
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from itertools import combinations
+from pathlib import Path
+
+import yaml
+
+from src.market.routes import TEMPLATES, Cloud, EdgeSite, Topology, leaf_family
+
+MIN_BROKERS, MAX_BROKERS = 3, 32
+REPO = Path(__file__).resolve().parents[2]
+PASS_ENV = ("ALLOCATOR", "FEDERATION", "RESERVATION_LEDGER", "GOVERNANCE", "PRICES", "ARM", "HBA_SEED",
+            "CBBA_PARALLELISM", "CBBA_MAX_ROUNDS", "OFFERED_TEMPLATES", "POSTED_CAP", "POSTED_ONSET")
+
+
+def nested_topology(clouds: int, edges_per_cloud: int) -> Topology:
+    """C1..CK on vm1..vmK, then each cloud's M edges on the next VMs."""
+    b = clouds * (edges_per_cloud + 1)
+    if not MIN_BROKERS <= b <= MAX_BROKERS:
+        raise ValueError(f"K (M + 1) = {b} brokers, outside [{MIN_BROKERS}, {MAX_BROKERS}]")
+    cl = {f"C{k}": Cloud(vms=(f"vm{k}",), broker_vm=f"vm{k}") for k in range(1, clouds + 1)}
+    edges = {}
+    for k in range(clouds):
+        for m in range(edges_per_cloud):
+            i = k * edges_per_cloud + m + 1
+            edges[f"E{i}"] = EdgeSite(vm=f"vm{clouds + i}", parent=f"C{k + 1}")
+    return Topology(edges=edges, clouds=cl)
+
+
+def export_counts(topo: Topology, templates=tuple(TEMPLATES)) -> dict[str, tuple[str, ...]]:
+    """Node -> its exported counts, one per termination level of the routes through it (the leaf family's blocks)."""
+    fam = leaf_family(topo, templates)
+    return {n: tuple(sorted(kind for d, kind in fam if d == n)) for n in [*topo.edges, *topo.clouds]}
+
+
+def _vm_index(vm: str) -> int:
+    return int(vm[2:])
+
+
+def _netem(i: int, delay_ms: float) -> str:
+    """prio root, own /24 to the undelayed band 1:1, the rest of 10.77/16 to ``netem delay`` in band 1:3."""
+    dev = "eth0"
+    return (f"tc qdisc add dev {dev} root handle 1: prio bands 3 priomap {' '.join(['0'] * 16)} && "
+            f"tc qdisc add dev {dev} parent 1:3 handle 30: netem delay {delay_ms:g}ms && "
+            f"tc filter add dev {dev} parent 1: protocol ip prio 1 u32 match ip dst 10.77.{i}.0/24 flowid 1:1 && "
+            f"tc filter add dev {dev} parent 1: protocol ip prio 2 u32 match ip dst 10.77.0.0/16 flowid 1:3")
+
+
+def _service(role: str, vm: str, host: int, delay_ms: float, cmd: list[str], env: dict, depends=()) -> dict:
+    i = _vm_index(vm)
+    s = {"image": "neural-pubsub:latest", "labels": {"nps.role": role, "nps.vm": vm}, "cap_add": ["NET_ADMIN"],
+         "volumes": [f"{REPO / 'src'}:/app/src:ro", f"{REPO / 'scripts'}:/app/scripts:ro", "./:/app/deploy:ro",
+                     f"{REPO / 'results'}:/results"],
+         "networks": {"emu": {"ipv4_address": f"10.77.{i}.{host}"}},
+         "entrypoint": ["sh", "-c", f"{_netem(i, delay_ms)} && exec python3 " + " ".join(cmd)],
+         "environment": {"PYTHONUNBUFFERED": "1", "EPOCH_S": "${EPOCH_S:-2.0}", "EPOCH_T0": "${EPOCH_T0:-0.0}",
+                         "WORKER_INFERENCE_TOKENS_PER_DEMAND": "${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}",
+                         "WORKER_LIGHT_MS_PER_DEMAND": "${WORKER_LIGHT_MS_PER_DEMAND:-100.0}", **env}}
+    if depends:
+        s["depends_on"] = list(depends)
+    if role == "generator":
+        s["profiles"] = ["gen"]
+    return s
+
+
+def compose(topo: Topology, delay_ms: dict[str, float], n_w: int, p_star: int) -> dict:
+    node_vm = {n: e.vm for n, e in topo.edges.items()} | {n: c.broker_vm for n, c in topo.clouds.items()}
+    broker = {n: f"b-{n.lower()}" for n in node_vm}
+    address = [f"{vm}={broker[n]}" for n, vm in node_vm.items()]
+    run_dir = "/results/scaleout/${RUN_ID:-emu}"
+    arm_env = {k: f"${{{k}:-}}" for k in PASS_ENV}
+    svcs = {}
+    for n, vm in node_vm.items():
+        d = delay_ms[n]
+        svcs[f"inf-{vm}"] = _service("inference", vm, 3, d, [
+            "-m", "scripts.scaleout.sampler", f"--bench=deploy/capacity/{vm}.json", "--models=deploy/models.yaml",
+            f"--p={p_star}", "--host=0.0.0.0", "--port=18080"], {})
+        svcs[broker[n]] = _service("broker", vm, 2, d, [
+            "-m", "src.broker.domain_broker", f"--vm={vm}", "--port=8080", "--address", *address,
+            "--topology=deploy/topology.yaml", "--capacity-dir=deploy/capacity", "--models=deploy/models.yaml",
+            f"--run-dir={run_dir}", "--run-id=${RUN_ID:-emu}"], arm_env)
+        for j in range(n_w):
+            w = f"w-{vm}-{j}"
+            svcs[w] = _service("worker", vm, 10 + j, d, [
+                "-m", "src.worker", f"--node-id={w}", f"--domain=d{_vm_index(vm)}", "--slice=URLLC",
+                f"--broker-url=http://{broker[n]}:8080", "--port=8081", f"--callback-url=http://{w}:8081"], {
+                "WORKER_COMPUTE_BACKEND": "endpoint", "WORKER_INFERENCE_API": "decide",
+                "WORKER_INFERENCE_ENDPOINT": f"http://inf-{vm}:18080",
+                "WORKER_INFERENCE_MODEL_MAP": "deploy/models.yaml",
+                "WORKER_INFERENCE_SERVICE_CURVE": f"deploy/capacity/{vm}.json", **arm_env},
+                depends=(broker[n], f"inf-{vm}"))
+    for n, e in topo.edges.items():
+        svcs[f"g-{n.lower()}"] = _service("generator", e.vm, 5, delay_ms[n], [
+            "-m", "src.workload.edge_generator", f"--origin={n}", f"--broker-url=http://{broker[n]}:8080",
+            "--seed=${SEED:-1}", "--workload=${WORKLOAD:-W0}", "--lam-star=${LAM_STAR:-}", "--rho=${RHO:-1.0}",
+            "--kappa=${KAPPA:-}", "--deadline=${DEADLINE:-tight}", "--warmup=${WARMUP_S:-0}",
+            "--duration=${DURATION_S:-}", "--t0=${T0:-}", "--epoch-t0=${EPOCH_T0:-}", "--epoch-s=${EPOCH_S:-2.0}",
+            "--misreport=${MISREPORT:-none}", "--misreport-fraction=${MISREPORT_FRACTION:-0.2}",
+            "--deploy-dir=/app/deploy", f"--out-dir={run_dir}"], {}, depends=(broker[n],))
+    return {"name": "nps-emu", "services": svcs,
+            "networks": {"emu": {"ipam": {"config": [{"subnet": "10.77.0.0/16"}]}}}}
+
+
+def generate(out, *, clouds: int, edges_per_cloud: int, bench, models, edge_delay_ms: float = 15.0,
+             cloud_delay_ms: float = 5.0, templates=tuple(TEMPLATES)) -> Topology:
+    out = Path(out)
+    topo = nested_topology(clouds, edges_per_cloud)
+    counts = export_counts(topo, templates)
+    (out / "capacity").mkdir(parents=True, exist_ok=True)
+    doc = {"edges": {n: {"vm": e.vm, "parent": e.parent, "counts": list(counts[n])} for n, e in topo.edges.items()},
+           "clouds": {n: {"vms": list(c.vms), "broker_vm": c.broker_vm, "counts": list(counts[n])}
+                      for n, c in topo.clouds.items()}}
+    head = f"# Emulated scale-out (O1): K={clouds} clouds x M={edges_per_cloud} edges, generated; do not edit.\n"
+    (out / "topology.yaml").write_text(head + yaml.safe_dump(doc, sort_keys=False))
+    delay = {**{n: edge_delay_ms for n in topo.edges}, **{n: cloud_delay_ms for n in topo.clouds}}
+    pairs = {f"{a}-{b}": {"rtt_ms": delay[a] + delay[b]} for a, b in combinations(delay, 2)}
+    (out / "wan.yaml").write_text(head + yaml.safe_dump({"jitter_ms": 0, "pairs": pairs}, sort_keys=False))
+    bench_doc = json.loads(Path(bench).read_text())
+    bench_doc["emulated"] = f"sampled sleeps fitted to {Path(bench).name} (scripts.scaleout.sampler)"
+    bench_doc.pop("local_fixture", None)
+    for vm in [*(e.vm for e in topo.edges.values()), *(c.broker_vm for c in topo.clouds.values())]:
+        (out / "capacity" / f"{vm}.json").write_text(json.dumps({**bench_doc, "vm": vm}, indent=2, sort_keys=True))
+    m = yaml.safe_load(Path(models).read_text())
+    m["emulated"] = "pins only: the sampled-sleep servers load no model file"
+    (out / "models.yaml").write_text(yaml.safe_dump(m, sort_keys=False))
+    c = compose(topo, delay, int(bench_doc.get("n_w", 1)), int(bench_doc["p_star"]))
+    (out / "docker-compose.yaml").write_text(head + yaml.safe_dump(c, sort_keys=False))
+    return topo
+
+
+def main(argv=None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--clouds", type=int, required=True, help="K")
+    ap.add_argument("--edges-per-cloud", type=int, required=True, help="M")
+    ap.add_argument("--bench", required=True, help="bench file the sampler is fitted to")
+    ap.add_argument("--models", default="deploy/models.yaml")
+    ap.add_argument("--edge-delay-ms", type=float, default=15.0)
+    ap.add_argument("--cloud-delay-ms", type=float, default=5.0)
+    ap.add_argument("--out", type=Path, required=True)
+    a = ap.parse_args(argv)
+    try:
+        topo = generate(a.out, clouds=a.clouds, edges_per_cloud=a.edges_per_cloud, bench=a.bench, models=a.models,
+                        edge_delay_ms=a.edge_delay_ms, cloud_delay_ms=a.cloud_delay_ms)
+    except ValueError as e:
+        ap.error(str(e))
+    print(f"{len(topo.clouds) + len(topo.edges)} brokers -> {a.out}")
+
+
+if __name__ == "__main__":
+    main()
