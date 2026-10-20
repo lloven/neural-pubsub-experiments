@@ -56,6 +56,34 @@ async def _register_worker(
         )
 
 
+async def _probe_until(broker: NeuralBroker, n: int, timeout_s: float = 30.0) -> None:
+    """Run the health-check loop until its ``n``-th probe starts, then stop it and close the client. Rounds are
+    sequential, so probe ``n`` starting means probes 1..n-1 were fully processed: an event count, not a wall-clock
+    sleep, which starves under CPU load (0e89003)."""
+    get, calls = broker._http_client.get, []
+
+    async def counted(url, **kwargs):
+        calls.append(url)
+        return await get(url, **kwargs)
+
+    broker._http_client.get = counted
+    task = asyncio.create_task(broker._health_check_loop())
+
+    async def _n_probes():
+        while len(calls) < n:
+            await asyncio.sleep(0.01)
+
+    try:
+        await asyncio.wait_for(_n_probes(), timeout=timeout_s)
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        await broker._http_client.aclose()
+
+
 class TestHealthCheckSyncsCurrentLoad:
     """NeuralBroker's health-check loop must sync current_load from the
     worker's HealthModel response into the broker's WorkerInfo registry."""
@@ -91,14 +119,7 @@ class TestHealthCheckSyncsCurrentLoad:
 
         broker._http_client.get = mock_get
 
-        task = asyncio.create_task(broker._health_check_loop())
-        await asyncio.sleep(0.2)  # multiple health check intervals
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-        await broker._http_client.aclose()
+        await _probe_until(broker, 2)
 
         assert broker._workers["w0"].current_load == pytest.approx(0.7), (
             "Health check must sync current_load from HealthModel response; "
@@ -134,19 +155,7 @@ class TestHealthCheckSyncsCurrentLoad:
 
         broker._http_client.get = mock_get
 
-        task = asyncio.create_task(broker._health_check_loop())
-        # Wait for event-count, not wall-clock: a 4th probe starting means the
-        # 3rd (0.9) was already synced. A fixed sleep starves under CPU load.
-        async def _four_probes():
-            while call_count < 4:
-                await asyncio.sleep(0.01)
-        await asyncio.wait_for(_four_probes(), timeout=30)
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-        await broker._http_client.aclose()
+        await _probe_until(broker, 4)  # a 4th probe starting means the 3rd (0.9) was already synced
 
         # After several probes, load should have converged to the last
         # reported value (0.9)
@@ -173,14 +182,7 @@ class TestHealthCheckSyncsCurrentLoad:
 
         broker._http_client.get = mock_get
 
-        task = asyncio.create_task(broker._health_check_loop())
-        await asyncio.sleep(0.15)
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-        await broker._http_client.aclose()
+        await _probe_until(broker, 3)
 
         # Worker still in registry (under max_failures), load untouched
         assert "w0" in broker._workers
@@ -215,14 +217,7 @@ class TestHealthCheckSyncsCurrentLoad:
 
         broker._http_client.get = mock_get
 
-        task = asyncio.create_task(broker._health_check_loop())
-        await asyncio.sleep(0.15)
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-        await broker._http_client.aclose()
+        await _probe_until(broker, 2)
 
         # Worker retained, current_load unchanged
         assert "w0" in broker._workers

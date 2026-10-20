@@ -66,6 +66,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException
 
 from src.broker import admission as adm
+from src.broker.b1_v2 import DISPATCH_COLUMNS
 from src.broker.models import RegisterRequest, RegisterResponse, StageResultRequest
 from src.broker.route_dispatch import segments
 from src.market.ablation import Flags
@@ -182,11 +183,12 @@ STAGE_COLUMNS = ("pipeline", "stage", "domain", "vm", "backend", "model_sha256",
 def stage_row(req_id: str, sid: str, domain: str, row: Mapping, epoch: int) -> dict:
     """service_ms is the inference server's own time where it reports one (endpoint stages); queue_ms is the rest of
     the worker-measured call (server limiter wait plus loopback HTTP); light, device and sleep stages have no queue.
-    ``epoch`` is the dispatch epoch."""
+    ``epoch`` is the dispatch epoch; the G-e columns (``DISPATCH_COLUMNS``) are empty where a stage has none."""
     server = row.get("server_ms")
     return {"pipeline": req_id, "stage": sid, "domain": domain, "vm": row.get("vm", ""), "backend": row.get("backend", ""),
             "model_sha256": row.get("model_sha256", ""), "service_ms": row["ms"] if server is None else server,
-            "queue_ms": 0.0 if server is None else row["ms"] - server, "epoch": epoch, "success": row.get("success")}
+            "queue_ms": 0.0 if server is None else row["ms"] - server, "epoch": epoch, "success": row.get("success"),
+            **{c: row.get(c) for c in DISPATCH_COLUMNS}}
 
 
 # ------------------------------------------------------------------ config
@@ -390,6 +392,9 @@ class SegmentRun:
     rest: list  # the remaining segments, wire form
     edges: list
     t_start: float
+    t_admit: float = 0.0  # admission at the origin (G-e: a root stage is ready then)
+    t_done: dict = field(default_factory=dict)  # stage id -> done time, earlier segments' included (G-e)
+    after: Optional[Mapping] = None  # a fragment's parent stages it waits for
     started: set = field(default_factory=set)
     finished: set = field(default_factory=set)
     skipped: set = field(default_factory=set)
@@ -443,7 +448,8 @@ class DomainBroker:
         self._skip: dict[str, set] = defaultdict(set)  # revocations that arrived before their segment
         self._fragments: list[tuple[int, Route, tuple]] = []  # (tick, leaf route, stages) for this host's recipes
         # fragment precedence (V4b ruling 3): a fragment's segment waits for its parent's ``after`` stages here
-        self._done: dict[str, set] = defaultdict(set)  # ponytail: kept for the run; prune at parent release if big
+        # req id -> stage id -> done time; ponytail: kept for the run, prune at parent release if big
+        self._done: dict[str, dict] = defaultdict(dict)
         self._failed: set = set()  # parents released after a failure
         self._waiting: dict[str, list] = defaultdict(list)  # parent id -> [(SegmentRun, after stage ids)]
         # clearer
@@ -904,9 +910,8 @@ class DomainBroker:
 
     async def _run_origin(self, req_id: str, stage_vms: dict) -> None:
         p = self.pipelines[req_id]
-        segs = list(p.segments)
+        segs, rows = list(p.segments), {}
         if segs and segs[0][0] == "local":  # DU stages on the origin's device executor, off-market
-            rows = {}
             for s in segs.pop(0)[1]:
                 t0 = self.now()
                 await asyncio.sleep(s.computational_demand * self.config.device_s_per_demand)
@@ -914,6 +919,7 @@ class DomainBroker:
                               "ms": (self.now() - t0) * 1000.0, "success": True}
             self._write_stage_rows(req_id, rows)  # a stage row like every stage's (V-7 device clause)
         msg = {"req_id": req_id, "origin": self.domain, "edges": p.edges, "stage_vms": stage_vms,
+               "t_admit": p.t_admit, "t_done": {s: r["t_dispatch"] + r["ms"] / 1000.0 for s, r in rows.items()},
                "segments": [[d, [dataclasses.asdict(s) for s in st]] for d, st in segs]}
         if isinstance(p.item, adm.Fragment):
             msg["after"] = {"req_id": p.item.request.parent_id, "stages": list(p.item.after)}
@@ -948,10 +954,11 @@ class DomainBroker:
         st = {s["id"]: dec_stage(s) for s in stages}
         preds = {s: {a for a, b in msg["edges"] if b == s and a in st} for s in st}
         run = SegmentRun(msg["req_id"], msg["origin"], st, preds, dict(msg["stage_vms"]), rest, msg["edges"],
-                         self.now(), skipped=set(self._skip.pop(msg["req_id"], set())) & set(st))
+                         self.now(), msg.get("t_admit", 0.0), dict(msg.get("t_done", {})), msg.get("after"),
+                         skipped=set(self._skip.pop(msg["req_id"], set())) & set(st))
         self.segs[run.req_id] = run
         dep = msg.get("after")
-        if dep and not set(dep["stages"]) <= self._done[dep["req_id"]]:
+        if dep and not set(dep["stages"]) <= self._done[dep["req_id"]].keys():
             if dep["req_id"] in self._failed:
                 await self._stage_failed(run, next(iter(run.stages)), f"parent {dep['req_id']} failed")
             else:
@@ -961,8 +968,8 @@ class DomainBroker:
 
     def _mark_done(self, req_id: str, sid: str) -> None:
         """A stage finished here: wake every fragment segment that waited only for it."""
-        self._done[req_id].add(sid)
-        ready = [x for x in self._waiting.get(req_id, ()) if x[1] <= self._done[req_id]]
+        self._done[req_id][sid] = self.now()
+        ready = [x for x in self._waiting.get(req_id, ()) if x[1] <= self._done[req_id].keys()]
         for x in ready:
             self._waiting[req_id].remove(x)
             self._spawn(self._advance(x[0]))
@@ -989,6 +996,7 @@ class DomainBroker:
                 changed = True
                 if sid in run.skipped:
                     run.finished.add(sid)
+                    run.t_done[sid] = self.now()
                     self._mark_done(run.req_id, sid)
                 else:
                     self._spawn(self._dispatch(run, sid))
@@ -1014,12 +1022,14 @@ class DomainBroker:
                 self._rec.replacements.append({"req_id": run.req_id, "stage_id": sid, "to": w.node_id,
                                                "excluded": sorted(tried), "t": self.now()})
             run.attempts[sid] += 1
-            run.rows[sid] = {"node": w.node_id, "vm": w.vm, "t_dispatch": self.now()}
+            run.rows[sid] = {"node": w.node_id, "vm": w.vm, "t_dispatch": self.now(),
+                             "t_ready": self._t_ready(run, sid)}
             payload = {"pipeline_id": run.req_id, "stage_id": sid, "stage_type": stage.stage_type,
                        "computational_demand": stage.computational_demand, "input_data": "",
                        "metadata": {"broker_id": self.domain, "pipeline_type": "v2",
                                     "tier": (stage.metadata or {}).get("domain", "")},
                        "result_url": self.config.self_url}
+            run.rows[sid]["t_send"] = self.now()
             try:
                 r = await self.client.post(f"{w.url.rstrip('/')}/execute", json=payload,
                                            timeout=self.config.dispatch_timeout_s)
@@ -1029,13 +1039,22 @@ class DomainBroker:
                 log.warning("%s: dispatch of %s/%s to %s failed: %s", self.domain, run.req_id, sid, w.node_id, exc)
                 tried.add(w.node_id)
 
+    def _t_ready(self, run: SegmentRun, sid: str) -> float:
+        """G-e: admission, or the last predecessor's done time anywhere on the route (a fragment: its parent's
+        awaited stages too)."""
+        done = [run.t_done[a] for a, b in run.edges if b == sid and a in run.t_done]
+        if run.after:
+            parent = self._done.get(run.after["req_id"], {})
+            done += [parent[s] for s in run.after["stages"] if s in parent]
+        return max([run.t_admit, *done])
+
     async def stage_result(self, req: StageResultRequest) -> dict:
         run = self.segs.get(req.pipeline_id)
         if run is None or req.stage_id not in run.stages or run.over:
             return {"status": "unknown_pipeline", "pipeline_id": req.pipeline_id}
         run.rows.setdefault(req.stage_id, {}).update(
             node=req.node_id, ms=req.processing_time_ms, backend=req.compute_backend, model_sha256=req.model_sha256,
-            server_ms=req.server_ms, success=req.success)
+            server_ms=req.server_ms, success=req.success, server_t0=req.server_t0, server_t1=req.server_t1)
         if not req.success:
             if run.attempts[req.stage_id] < 2:  # re-placed once inside the host domain
                 self._spawn(self._dispatch(run, req.stage_id, exclude={req.node_id}))
@@ -1043,6 +1062,7 @@ class DomainBroker:
                 await self._stage_failed(run, req.stage_id, req.error or "stage failed")
             return {"status": "ok"}
         run.finished.add(req.stage_id)
+        run.t_done[req.stage_id] = self.now()
         self._mark_done(run.req_id, req.stage_id)
         await self._thread(self._complete_stage, run.req_id, req.stage_id)
         await self._advance(run)
@@ -1068,7 +1088,7 @@ class DomainBroker:
                                        "t_start": run.t_start, "t_end": self.now(), "success": not run.failed})
         self._write_stages(run)
         msg = {"req_id": run.req_id, "origin": run.origin, "edges": run.edges, "stage_vms": run.stage_vms,
-               "segments": run.rest}
+               "t_admit": run.t_admit, "t_done": run.t_done, "segments": run.rest}
         if run.failed:
             body = {"req_id": run.req_id, "success": False, "error": f"segment at {self.domain} failed"}
             if run.origin == self.domain:
@@ -1088,7 +1108,7 @@ class DomainBroker:
             return
         rows = [stage_row(req_id, sid, self.domain, r, self.config.clock.index(r["t_dispatch"]))
                 for sid, r in stage_rows.items() if "ms" in r]
-        cols = STAGE_COLUMNS
+        cols = (*STAGE_COLUMNS, *DISPATCH_COLUMNS)
         if self.flags.sl:  # every SL record is labelled (15 section 3.3)
             cols = (*cols, "outside_proved_region")
             rows = [{**r, "outside_proved_region": True} for r in rows]
