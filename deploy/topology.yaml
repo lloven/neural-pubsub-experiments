@@ -1,0 +1,9 @@
+# Federation topology (V2): the single source read by broker, runner, replay
+# and scale-out generator. Two edge sites with their own ingress feed one
+# cloud domain; each edge has exactly one parent, so routes nest (12-PLAN 9).
+# VM labels match the vmN-*.env files; addresses live only in those env files.
+edges:
+  E1: {vm: vm1, parent: C}
+  E2: {vm: vm2, parent: C}
+clouds:
+  C: {vms: [vm3, vm4], broker_vm: vm3}

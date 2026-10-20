@@ -1,6 +1,7 @@
 """V2: topology, routes, sovereignty caps and the leaf-block family."""
 
 from collections import Counter
+from pathlib import Path
 
 import pytest
 
@@ -65,3 +66,80 @@ def test_recipe_seconds_multiplies_measured_service_times():
     assert routes.recipe_seconds(routes.recipe(dag, "edge"), s) == pytest.approx(0.05 + 0.07 + 2 * 0.11)
     with pytest.raises(KeyError):
         routes.recipe_seconds(routes.recipe(dag, "edge"), {"predict": 0.1})
+
+
+TOPO_PATH = Path(__file__).resolve().parents[1] / "deploy" / "topology.yaml"
+
+
+@pytest.fixture
+def topo():
+    return routes.load_topology(TOPO_PATH)
+
+
+def test_topology_file_is_two_edges_feeding_one_cloud(topo):
+    assert set(topo.edges) == {"E1", "E2"}
+    assert set(topo.clouds) == {"C"}
+    assert {e.parent for e in topo.edges.values()} == {"C"}
+    assert topo.clouds["C"].broker_vm in topo.clouds["C"].vms and len(topo.clouds["C"].vms) == 2
+
+
+def test_topology_rejects_edge_not_feeding_exactly_one_known_cloud():
+    clouds = {"C": routes.Cloud(vms=("vm3",), broker_vm="vm3")}
+    with pytest.raises(ValueError):
+        routes.Topology(edges={"E1": routes.EdgeSite(vm="vm1", parent=("C", "C2"))}, clouds=clouds)
+    with pytest.raises(ValueError):
+        routes.Topology(edges={"E1": routes.EdgeSite(vm="vm1", parent="C9")}, clouds=clouds)
+
+
+def test_route_is_one_item_covering_all_domains(topo):
+    """B-1: the buyer buys the end-to-end route as ONE item, never per-domain sub-slices."""
+    menu = routes.admissible_routes(routes.RouteRequest("cqi_chain", "E1"), topo)
+    assert {(r.edge, r.kind) for r in menu} == {("E1", "cb"), ("E2", "cb")}
+    for r in menu:
+        assert isinstance(r, routes.Route)
+        assert r.domains == (r.edge, "C")
+        assert r.blocks == ((r.edge, "cb"), ("C", "all"))
+        assert {b[0] for b in r.blocks} == set(r.domains)
+    eo = routes.admissible_routes(routes.RouteRequest("ran_entangled", "E2"), topo)
+    assert {(r.edge, r.kind, r.blocks) for r in eo} == {("E1", "eo", (("E1", "eo"),)), ("E2", "eo", (("E2", "eo"),))}
+    assert all(r.domains == (r.edge,) for r in eo)
+
+
+def test_sovereignty_caps_restrict_routes(topo):
+    """A residency-tagged request keeps only routes through its origin edge (coordinate cap)."""
+    for template in routes.TEMPLATES:
+        menu = routes.admissible_routes(routes.RouteRequest(template, "E2", sovereign=True), topo)
+        assert [r.edge for r in menu] == ["E2"]
+    # A tagged cloud-bound request still reaches C, through its own edge (aggregates only).
+    (r,) = routes.admissible_routes(routes.RouteRequest("anomaly_sp", "E1", sovereign=True), topo)
+    assert r.domains == ("E1", "C")
+    # GOV0 removes the caps.
+    gov0 = routes.admissible_routes(routes.RouteRequest("anomaly_sp", "E1", sovereign=True), topo, gov0=True)
+    assert {r.edge for r in gov0} == {"E1", "E2"}
+
+
+def test_fed0_restricts_to_origin_edge(topo):
+    for template in routes.TEMPLATES:
+        menu = routes.admissible_routes(routes.RouteRequest(template, "E1"), topo, fed0=True)
+        assert [r.edge for r in menu] == ["E1"]
+    # FED0 keeps the cloud segment (origin edge plus C).
+    (r,) = routes.admissible_routes(routes.RouteRequest("cqi_chain", "E1"), topo, fed0=True)
+    assert r.domains == ("E1", "C")
+
+
+def test_unknown_origin_or_template_raises(topo):
+    with pytest.raises(KeyError):
+        routes.admissible_routes(routes.RouteRequest("cqi_chain", "E9"), topo)
+    with pytest.raises(KeyError):
+        routes.admissible_routes(routes.RouteRequest("nope", "E1"), topo)
+
+
+def test_fragment_menu_is_one_route_in_nested_family(topo):
+    """F-3: an append is a next-epoch request with a one-route menu inside the family."""
+    (parent,) = routes.admissible_routes(routes.RouteRequest("cqi_chain", "E1"), topo, fed0=True)
+    (frag,) = routes.admissible_routes(routes.RouteRequest("cqi_chain", "E1"), topo, fragment=parent)
+    assert (frag.kind, frag.edge, frag.blocks, frag.domains) == ("frag", "E1", (("C", "all"),), ("C",))
+    # Edge-only parent: a leaf of the parent edge's edge-only block; never cloud-bound.
+    eo_parent = next(r for r in routes.admissible_routes(routes.RouteRequest("ran_entangled", "E1"), topo) if r.edge == "E2")
+    (frag,) = routes.admissible_routes(routes.RouteRequest("ran_entangled", "E1"), topo, fragment=eo_parent, gov0=True, fed0=True)
+    assert (frag.kind, frag.edge, frag.blocks, frag.domains) == ("frag", "E2", (("E2", "eo"),), ("E2",))

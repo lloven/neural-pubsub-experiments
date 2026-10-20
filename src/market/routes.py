@@ -14,7 +14,10 @@ per-stage-type service times (12-PLAN R-1); no seconds live in this module.
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import dataclass
 from typing import Mapping
+
+import yaml
 
 from src.pipeline.dag import PipelineDAG, Stage
 from src.pipeline.patterns import (
@@ -69,3 +72,121 @@ def recipe_seconds(rec: Mapping[str, int], service_s: Mapping[str, float]) -> fl
 
 def is_cloud_bound(dag: PipelineDAG) -> bool:
     return bool(tier_segments(dag)["cloud"])
+
+
+# ---------------------------------------------------------------------------
+# Topology
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class EdgeSite:
+    vm: str
+    parent: str
+
+
+@dataclass(frozen=True)
+class Cloud:
+    vms: tuple[str, ...]
+    broker_vm: str
+
+
+@dataclass(frozen=True)
+class Topology:
+    """Edge sites, each feeding exactly one known cloud domain (nested routes)."""
+
+    edges: Mapping[str, EdgeSite]
+    clouds: Mapping[str, Cloud]
+
+    def __post_init__(self) -> None:
+        for name, e in self.edges.items():
+            if not isinstance(e.parent, str) or e.parent not in self.clouds:
+                raise ValueError(f"edge {name} must feed exactly one known cloud, got {e.parent!r}")
+        for name, c in self.clouds.items():
+            if c.broker_vm not in c.vms:
+                raise ValueError(f"cloud {name}: broker_vm {c.broker_vm!r} not in its vms")
+
+
+def load_topology(path) -> Topology:
+    with open(path) as f:
+        raw = yaml.safe_load(f)
+    return Topology(
+        edges={n: EdgeSite(vm=e["vm"], parent=e["parent"]) for n, e in raw["edges"].items()},
+        clouds={n: Cloud(vms=tuple(c["vms"]), broker_vm=c["broker_vm"]) for n, c in raw["clouds"].items()},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Routes
+# ---------------------------------------------------------------------------
+
+Block = tuple[str, str]  # ("E1", "cb"), ("E1", "eo"), ("C", "all")
+
+
+@dataclass(frozen=True)
+class RouteRequest:
+    """What a menu needs from a request; any object with these attributes works."""
+
+    template: str
+    origin: str
+    sovereign: bool = False
+
+
+@dataclass(frozen=True)
+class Route:
+    """One route slice, bought as ONE item covering every block on it (13 B-1).
+
+    kind: "cb" cloud-bound, "eo" edge-only, "frag" a mid-run append's leaf.
+    """
+
+    template: str
+    origin: str
+    edge: str
+    kind: str
+    blocks: tuple[Block, ...]
+
+    @property
+    def domains(self) -> tuple[str, ...]:
+        return tuple(b[0] for b in self.blocks)
+
+    @property
+    def key(self) -> tuple[str, str, str, str]:
+        return (self.template, self.origin, self.edge, self.kind)
+
+
+def _fragment_route(request, parent: Route) -> Route:
+    """F-3: C-only leaf for a cloud-bound parent, else the parent edge's edge-only block."""
+    if parent.kind == "cb":
+        blocks = ((parent.blocks[-1][0], "all"),)
+    elif parent.kind == "eo":
+        blocks = ((parent.edge, "eo"),)
+    else:
+        raise ValueError("a fragment's parent must be a cloud-bound or edge-only route")
+    return Route(request.template, request.origin, parent.edge, "frag", blocks)
+
+
+def admissible_routes(request, topology: Topology, *, gov0: bool = False, fed0: bool = False, fragment: Route | None = None) -> list[Route]:
+    """Route menu of one request, in edge order.
+
+    Cloud-bound templates get (e, parent cloud) per edge, edge-only templates
+    one edge-only route per edge. A sovereign request keeps only its origin
+    edge (a coordinate cap per leaf) unless ``gov0``; ``fed0`` keeps only the
+    origin edge for every request. ``fragment`` (the parent's route) gives the
+    one-route menu of a mid-run append; caps and switches do not change it.
+    Deadline admissibility is applied by the caller on the epoch snapshot.
+    """
+    if fragment is not None:
+        return [_fragment_route(request, fragment)]
+    if request.origin not in topology.edges:
+        raise KeyError(request.origin)
+    cloud_bound = is_cloud_bound(TEMPLATES[request.template]())
+    pinned = fed0 or (request.sovereign and not gov0)
+    menu = []
+    for e, site in topology.edges.items():
+        if pinned and e != request.origin:
+            continue
+        if cloud_bound:
+            menu.append(Route(request.template, request.origin, e, "cb", ((e, "cb"), (site.parent, "all"))))
+        else:
+            menu.append(Route(request.template, request.origin, e, "eo", ((e, "eo"),)))
+    return menu
