@@ -230,3 +230,18 @@ class TestWorkerCapacity:
         assert data["busy_s"] == pytest.approx(w._work.busy_s)
         assert data["residual_s"] == pytest.approx(w._work.residual_s)
         assert set(data["service_ewma_s"]) == {"predict"}
+
+
+class TestCapacityEnvPlumbing:
+    def test_epoch_and_light_flags_come_from_the_environment(self):
+        import sys
+        from src.worker.worker import _parse_args
+        env = {"EPOCH_S": "1.5", "EPOCH_T0": "1700000000.0",
+               "WORKER_LIGHT_MS_PER_DEMAND": "50"}
+        argv = ["worker", "--node-id", "w0", "--domain", "d1", "--slice", "s",
+                "--broker-url", "http://b:8080"]
+        with patch.dict("os.environ", env), patch.object(sys, "argv", argv):
+            args = _parse_args()
+        assert args.epoch_s == 1.5
+        assert args.epoch_t0 == 1700000000.0
+        assert args.light_ms_per_demand == 50.0

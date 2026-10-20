@@ -869,6 +869,23 @@ def _parse_args():
         dest="inference_timeout_s",
         help="Per-call inference timeout in seconds, or $WORKER_INFERENCE_TIMEOUT_S.",
     )
+    parser.add_argument(
+        "--epoch-s", type=float,
+        default=float(os.environ.get("EPOCH_S", "2.0")), dest="epoch_s",
+        help="Epoch length in seconds, or $EPOCH_S.",
+    )
+    parser.add_argument(
+        "--epoch-t0", type=float,
+        default=float(os.environ.get("EPOCH_T0", "0.0")), dest="epoch_t0",
+        help="Epoch origin (unix seconds), or $EPOCH_T0.",
+    )
+    parser.add_argument(
+        "--light-ms-per-demand", type=float,
+        default=float(os.environ.get("WORKER_LIGHT_MS_PER_DEMAND", "100.0")),
+        dest="light_ms_per_demand",
+        help="Light-stage sleep per demand unit in ms, or "
+             "$WORKER_LIGHT_MS_PER_DEMAND.",
+    )
     return parser.parse_args()
 
 
@@ -891,6 +908,9 @@ def main() -> None:
         inference_model=args.inference_model,
         inference_tokens_per_demand=args.inference_tokens_per_demand,
         inference_timeout_s=args.inference_timeout_s,
+        epoch_s=args.epoch_s,
+        epoch_t0=args.epoch_t0,
+        light_ms_per_demand=args.light_ms_per_demand,
     )
     worker = Worker(config)
     asyncio.run(worker.run())
