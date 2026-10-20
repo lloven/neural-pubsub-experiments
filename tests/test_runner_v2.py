@@ -317,7 +317,8 @@ def test_edge_generator_takes_a_single_template():
                                                            epoch_s=2.0, workload_env=W)
 
 
-def test_matrix_tuning_rows_refused_until_the_broker_reads_cap_and_onset(tmp_path, monkeypatch):
+def test_matrix_tuning_rows_set_the_posted_cap_and_onset(tmp_path, monkeypatch):
+    """Stream A: the DomainBroker CLI reads POSTED_CAP and POSTED_ONSET, so the posted cap/onset grid runs."""
     from scripts import experiment_matrix_v2 as mx
     rows = mx.build_tuning()
     path = _matrix(tmp_path, rows)
@@ -325,8 +326,18 @@ def test_matrix_tuning_rows_refused_until_the_broker_reads_cap_and_onset(tmp_pat
     got = _matrix_main(monkeypatch, ["--matrix", str(path), "--select", "knob == 'parallelism'"])
     assert [k["extra_env"]["CBBA_PARALLELISM"] for k in got] == [str(r["parallelism"]) for r in rows
                                                                   if r["knob"] == "parallelism"]
-    with pytest.raises(SystemExit, match="cannot run"):
-        _matrix_main(monkeypatch, ["--matrix", str(path)])
+    got = _matrix_main(monkeypatch, ["--matrix", str(path)])
+    want = [(str(r["cap"]), str(r["onset"])) for r in rows if r["knob"] == "posted_cap_onset"]
+    assert [(k["extra_env"]["POSTED_CAP"], k["extra_env"]["POSTED_ONSET"]) for k in got
+            if "POSTED_CAP" in k["extra_env"]] == want and len(want) == 3 * 2 * len(mx.TUNING_SEEDS)
+
+
+def test_posted_cap_and_onset_reach_the_brokers_and_flags_json(tmp_path, monkeypatch, n_w):
+    from src.market.pricing import DEFAULT_MAX_FACTOR
+    flags, env = _run_of(tmp_path / "a", monkeypatch, extra_env={"POSTED_CAP": "20.0", "POSTED_ONSET": "0.5"})
+    assert (flags["POSTED_CAP"], flags["POSTED_ONSET"]) == (env["POSTED_CAP"], env["POSTED_ONSET"]) == ("20.0", "0.5")
+    flags, env = _run_of(tmp_path / "b", monkeypatch)  # the broker's defaults, recorded
+    assert (flags["POSTED_CAP"], flags["POSTED_ONSET"]) == (str(DEFAULT_MAX_FACTOR), "0.0")
 
 
 def test_b1_rr_rows_no_longer_refused(tmp_path, monkeypatch, n_w):
@@ -396,3 +407,49 @@ def test_e_e_central_kill_targets_vm1_broker(monkeypatch):
     for r in market:
         fn = m._matrix_failure_fn(r, r["run_id"])
         assert fn.args == (m.VMS[1], m.V2_BROKER_CONTAINER) and fn.keywords["delay_s"] == r["warmup_s"] + m.FAULT_AT_S
+
+
+def _run_of(tmp_path, monkeypatch, *, workload_env=W, extra_env=None, arm="DEP"):
+    """(flags.json, the brokers' extra_env) of one dry v2 run (stream A, V-5 and the posted cap/onset)."""
+    import json
+    _calls(monkeypatch)
+    monkeypatch.setattr(m, "RESULTS_BASE", tmp_path / "results")
+    starts = []
+    monkeypatch.setattr(m, "start_cluster", lambda *a, **k: starts.append(k))
+    for f in ("stop_cluster", "collect_results", "verify_host_flags", "_run_edge_generators"):
+        monkeypatch.setattr(m, f, lambda *a, **k: None)
+    monkeypatch.setattr(m, "wait_for_federation", lambda **k: True)
+    m.run_single(config=arm, seed=4, placement_mode="v2", governance_config="all", warmup_s=0, measurement_s=1,
+                 workload_env=workload_env, results_subdir="v2", wan_emulation=False, session="NPS-test", arm=arm,
+                 v2=True, extra_env=extra_env)
+    [run] = (tmp_path / "results" / "v2").iterdir()
+    return json.loads((run / "flags.json").read_text()), starts[0]["extra_env"]
+
+
+def test_single_template_run_tells_the_brokers_what_it_offers(tmp_path, monkeypatch, n_w):
+    """V-5 (12-PLAN V15 ruling 1): a single-template row's brokers pack only that template's recipes."""
+    flags, env = _run_of(tmp_path / "a", monkeypatch, workload_env={**W, "TEMPLATE": "cqi_chain"})
+    assert env["OFFERED_TEMPLATES"] == flags["OFFERED_TEMPLATES"] == "cqi_chain"
+    flags, env = _run_of(tmp_path / "b", monkeypatch)
+    assert "OFFERED_TEMPLATES" not in env and flags["OFFERED_TEMPLATES"] == "all"
+
+
+def test_inference_metrics_of_every_vm_are_saved_with_the_run(tmp_path, monkeypatch):
+    """G-a and G-d (planning/16 section 2 item 5) read each VM's server accounts: fetched before the teardown."""
+    import json
+    metrics = {"p": 2, "epoch_s": 2.0, "max_concurrency": 2, "epochs": []}
+    monkeypatch.setattr(m, "_exec", lambda vm, cmd, **k: json.dumps({**metrics, "vm": vm.name})
+                        if "18080/metrics" in cmd else "")
+    m.fetch_inference_metrics(tmp_path)
+    got = json.loads((tmp_path / "inference-metrics.json").read_text())
+    assert set(got) == {vm.name for vm in m.VMS} and all(got[v]["vm"] == v for v in got)
+    monkeypatch.setattr(m, "_exec", lambda vm, cmd, **k: "")  # a VM without a server (or a dry run): omitted
+    m.fetch_inference_metrics(tmp_path / "b", dry_run=True)
+    assert json.loads((tmp_path / "b" / "inference-metrics.json").read_text()) == {}
+
+
+def test_run_fetches_inference_metrics_before_teardown(tmp_path, monkeypatch, n_w):
+    order = []
+    monkeypatch.setattr(m, "fetch_inference_metrics", lambda run_dir, **k: order.append(("fetch", run_dir.name)))
+    _run_of(tmp_path, monkeypatch)
+    assert order == [("fetch", "DEP_seed-4")]

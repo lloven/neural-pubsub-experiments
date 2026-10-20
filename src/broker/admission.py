@@ -46,6 +46,7 @@ import asyncio
 import dataclasses
 import itertools
 import time
+from collections import Counter
 from dataclasses import dataclass
 from typing import Callable, Mapping
 
@@ -195,6 +196,7 @@ class DomainHost:
         self._holds: dict[str, _Hold] = {}
         self._ids = itertools.count()
         self._released: list[dict] = []  # revocations since the last tick
+        self._ledger: list[dict] = []  # every O_v change since the last tick (G-c), logged on the next tick line
         self.epoch: int | None = None
         self.t_tick: float | None = None
         self.counts: dict[Block, int] = {}
@@ -205,6 +207,7 @@ class DomainHost:
         self.stage_prices: dict[str, float] = {}  # SL: posted price per stage type at the tick
         self.residual_at_tick: dict[str, float] = {}  # SL: C_v - O_v at the tick (exported)
         self.budget_s: dict[str, float] = {}  # SL: the epoch's thread-seconds budget per VM
+        self._left: dict[str, float] = {}  # block arms: tick residual C_v - O_v(k) minus the epoch's commits (F-1)
         self._s: dict = {}
 
     # ------------------------------------------------------------------ tick
@@ -232,8 +235,9 @@ class DomainHost:
         for b, rs in block_recipes(self.topology, {}, self.tpd, [(f.route, f.stages) for f in fragments]).items():
             if b in self.blocks:
                 recipes[b] = recipes.get(b, []) + [r for r in rs if r not in recipes.get(b, [])]
+        held = Counter(h.block for h in self._holds.values() if h.placed is None) if not self.flags.led0 else {}
         counts, exact = domain_export_flagged(self.domain, self.topology, self.capacity, self.work, recipes,
-                                              self._s, weights, time_budget_s=self.count_budget_s)
+                                              self._s, weights, time_budget_s=self.count_budget_s, held=held)
         used = {b: len(self.live[b]) for b in self.blocks}
         full = {b: used[b] + counts[b] for b in self.blocks}  # the export is net of committed work (R-4)
         reserve = {b: unit_cost(recipes.get(b, []), self._s, self.vms) for b in self.blocks}  # g = 1 at u = 0
@@ -243,7 +247,9 @@ class DomainHost:
         else:
             prices = {b: block_price(reserve[b], used[b], full[b], self.onset, self.max_factor) for b in self.blocks}
         released, self._released = self._released, []
+        ledger, self._ledger = self._ledger, []
         self.epoch, self.counts, self.budget, self.prices = epoch, counts, dict(counts), prices
+        self._left = residuals(self.capacity, self.work)
         self.reserve_prices = reserve
         self.t_tick = self.now()
         return EpochRecord(
@@ -251,7 +257,7 @@ class DomainHost:
             capacity_s=dict(self.capacity), outstanding_s={v: self.work.outstanding(v) for v in self.vms},
             residuals_s=residuals(self.capacity, self.work), service_s=self._s, recipes=recipes,
             export=counts, full=full, prices=prices, used=used, export_exact=exact, weights=tuple(weights),
-            releases=released, flags=self.flags.record(), reserve_prices=dict(reserve))
+            releases=released, flags=self.flags.record(), reserve_prices=dict(reserve), ledger=ledger)
 
     def _tick_sl(self, epoch: int) -> EpochRecord:
         """SL: post one price per stage type, export the residual thread-seconds; no block export."""
@@ -264,13 +270,14 @@ class DomainHost:
                                               sum(self.capacity.values()), self.onset, self.max_factor)
         self.residual_at_tick, self.budget_s = dict(res), dict(res)
         released, self._released = self._released, []
+        ledger, self._ledger = self._ledger, []
         self.epoch, self.counts, self.budget, self.prices, self.reserve_prices = epoch, {}, {}, {}, {}
         self.t_tick = self.now()
         return EpochRecord(
             run_id=self.run_id, domain=self.domain, epoch=epoch, t_tick=self.t_tick, epoch_s=self.epoch_s,
             capacity_s=dict(self.capacity), outstanding_s={v: self.work.outstanding(v) for v in self.vms},
             residuals_s=dict(res), service_s=self._s, releases=released, flags=self.flags.record(),
-            stage_type_posted_price=dict(self.stage_prices), outside_proved_region=True)
+            stage_type_posted_price=dict(self.stage_prices), outside_proved_region=True, ledger=ledger)
 
     def reserve_stages(self, stages, req_id: str, tag: int, *, request=None) -> tuple[str | None, str | None]:
         """SL: hold this domain's model stages of one pipeline on the epoch's thread-seconds budget (worst fit
@@ -344,16 +351,21 @@ class DomainHost:
             return None
         h = self._holds.pop(hid)
         if h.placed is not None:  # SL: the placement held at Reserve
-            self.work.commit(h.req_id, h.placed)
-            return {sid: vm for sid, (vm, _) in h.placed.items()}
-        self.live[h.block].add(h.req_id)
-        placed = self._assign(stages)
+            placed = h.placed
+        else:
+            self.live[h.block].add(h.req_id)
+            placed = self._assign(stages)
         self.work.commit(h.req_id, placed)
+        self._event("commit", h.req_id, stages={sid: [vm, sec] for sid, (vm, sec) in placed.items()})
         return {sid: vm for sid, (vm, _) in placed.items()}
 
+    def _event(self, op: str, req_id: str, **kw) -> None:
+        self._ledger.append({"op": op, "req_id": req_id, "t": self.now(), **kw})
+
     def _assign(self, stages) -> dict[str, tuple[str, float]]:
-        """Worst fit decreasing over the tick's residuals: largest stage to the VM left with most room."""
-        left = residuals(self.capacity, self.work)
+        """Worst fit decreasing over the tick's residuals less the epoch's commits: largest stage to the VM left with
+        most room. Work freed within the epoch returns at the next tick only (F-1), per VM as in the export."""
+        left = self._left
         keyed = [(s, stage_key(s, self.tpd)) for s in stages if stage_class(s) == "model"]
         out = {}
         for s, k in sorted(keyed, key=lambda sk: -max(self._s[v][sk[1]] for v in self.vms)):
@@ -368,21 +380,28 @@ class DomainHost:
         for v, sec in (self.work._open.get(req_id) or {}).values():
             if v in self.budget_s:
                 self.budget_s[v] += sec
+            if v in self._left:
+                self._left[v] += sec
         for b, s in self.live.items():
             if req_id in s and not self.flags.led0:
                 self.budget[b] += 1
+        if req_id in self.work._open:
+            self._event("uncommit", req_id, stages={sid: [v, sec] for sid, (v, sec) in self.work._open[req_id].items()})
         self.release(req_id)
 
     # ------------------------------------------------------------- release
 
     def release(self, req_id: str) -> None:
         """Completion or failure: O_v drops at once; the epoch budget does not move (F-1)."""
+        if self.work._open.get(req_id):
+            self._event("release", req_id)
         self.work.release(req_id)
         for s in self.live.values():
             s.discard(req_id)
 
     def complete_stage(self, req_id: str, stage_id: str) -> None:
         self.work.remove(req_id, stage_id)
+        self._event("complete", req_id, stage_id=stage_id)
 
     def revoke(self, req_id: str, stage_id: str) -> bool:
         """Skip a committed stage: it leaves O_v now; the slot and the epoch budget stay (F-1, R-4).
@@ -394,6 +413,7 @@ class DomainHost:
         except KeyError:
             return False
         self._released.append({"req_id": req_id, "stage_id": stage_id, "kind": "revoke", "t": self.now()})
+        self._event("revoke", req_id, stage_id=stage_id)
         return True
 
     # --------------------------------------------------------- coordinator

@@ -43,6 +43,12 @@ W*(P), its exact count, W_post and the exposure, certification, rule and stalene
 (None per epoch, "n/a" in the totals); the route-level gates are not run; results keep
 ``outside_proved_region``.
 
+Centralised arms (12-PLAN ruling 3 after 5ef0bf5): an epoch whose lines carry ``control["arm"]`` in
+``CENTRAL_ARMS`` replays W*(F) on its logged route-level menus and tick snapshot, without the outside-region
+label. B1-v2 and rr-global are gated: W_dep <= W*(F) (V-1), admissions on the logged menu and their mix packing
+on the tick residuals (V-6). B1-continuous reuses capacity within the epoch, so it is compared on realised
+welfare only: its W*(F) is None per epoch and "n/a" in the totals. W*(P) and every term against it are "n/a".
+
 Epoch-myopia (E-G, ``--hindsight-k K``): M_K = W_hind - W_myo and W_hind - W_dep over K-epoch
 windows, outside the identity (``scripts.replay.hindsight``; planning/16 section 3 item 2).
 
@@ -302,6 +308,38 @@ def _minus(a, b):
     return None if a is None or b is None else a - b
 
 
+CENTRAL_ARMS = ("b1_v2", "rr_global", "b1_continuous")
+
+
+def central_arm(ep: Epoch) -> str | None:
+    return next((h.control["arm"] for h in ep.hosts.values() if h.control.get("arm") in CENTRAL_ARMS), None)
+
+
+def is_central(ep: Epoch) -> bool:
+    return central_arm(ep) is not None
+
+
+def replay_central_epoch(ep: Epoch, tpd: float, time_limit_s: float | None = None) -> EpochResult:
+    arm = central_arm(ep)
+    arrivals = [a for h in ep.hosts.values() for a in h.arrivals]
+    value = {a.req_id: a.value for a in arrivals}
+    admitted = {d.req_id: d.route_id for h in ep.hosts.values() for d in h.decisions if d.route_id is not None}
+    wdep = sum(value[r] for r in admitted)
+    if arm == "b1_continuous":  # within-epoch reuse: never measured against the per-epoch W*(F)
+        return EpochResult(ep.epoch, arm, None, None, None, None, wdep, True)
+    wf, bracket, solve_s = w_star_f(arrivals, ep.hosts, tpd, time_limit_s=time_limit_s)
+    res = EpochResult(ep.epoch, arm, wf, None, None, None, wdep, True, bracket, solve_s)
+    if wdep > wf + TOL:
+        res.failures.append(f"V-1 W_dep {wdep:.6g} > W*(F) {wf:.6g}")
+    menus = {(a.req_id, m.route_id) for a in arrivals for m in a.menu}
+    off = sorted(q for q, r in admitted.items() if (q, r) not in menus)
+    if off:
+        res.failures.append(f"V-6 admitted off the logged menu: {off}")
+    elif admitted and w_star_f(arrivals, ep.hosts, tpd, fixed=admitted)[0] is None:
+        res.failures.append("V-6 admitted mix does not pack on the tick residuals")
+    return res
+
+
 def is_sl2(ep: Epoch) -> bool:
     return any(h.outside_proved_region for h in ep.hosts.values())
 
@@ -321,14 +359,24 @@ def replay_sl2_epoch(ep: Epoch, tpd: float, topology, time_limit_s: float | None
                        outside_proved_region=True)
 
 
+def bids_and_counts(ep: Epoch) -> tuple[list[Arrival], dict]:
+    """The epoch's W*(P) instance: its arrivals (the clearer's on an EXA epoch) and the logged counts, a domain
+    whose export missed EXA's wait cap at 0."""
+    line = ep.exa
+    arrivals = list(line.arrivals) if line else [a for h in ep.hosts.values() for a in h.arrivals]
+    ready = set(line.ready) if line and line.ready is not None else set(ep.hosts)
+    return arrivals, {b: (n if d in ready else 0) for d, h in ep.hosts.items() for b, n in h.export.items()}
+
+
 def replay_epoch(ep: Epoch, tpd: float, time_limit_s: float | None = None, topology=None) -> EpochResult:
     if is_sl2(ep):
         return replay_sl2_epoch(ep, tpd, topology or load_topology(TOPOLOGY), time_limit_s)
+    if is_central(ep):
+        return replay_central_epoch(ep, tpd, time_limit_s)
     line = ep.exa
-    arrivals = list(line.arrivals) if line else [a for h in ep.hosts.values() for a in h.arrivals]
+    arrivals, counts = bids_and_counts(ep)
     decisions = list(line.decisions) if line else [d for h in ep.hosts.values() for d in h.decisions]
     ready = set(line.ready) if line and line.ready is not None else set(ep.hosts)
-    counts = {b: (n if d in ready else 0) for d, h in ep.hosts.items() for b, n in h.export.items()}
     counts_x = {b: (n if b[0] in ready else 0) for b, n in exact_counts(ep.hosts).items()}
     value = {a.req_id: a.value for a in arrivals}
     admitted = {d.req_id: d.route_id for d in decisions if d.route_id is not None}
@@ -409,9 +457,13 @@ def replay_run(run_dir, tokens_per_demand: float | None = None, time_limit_s: fl
     results = [replay_epoch(ep, tpd, time_limit_s, topology) for ep in epochs]
     totals = {k: sum(x for r in results if (x := getattr(r, k)) is not None) for k in SUMMED}
     sl2 = any(r.outside_proved_region for r in results)
-    if sl2:  # no counts: W*(P) and every term measured against it are not applicable
+    central = {r.arm for r in results} & set(CENTRAL_ARMS)
+    if sl2 or central:  # no counts: W*(P) and every term measured against it are not applicable
         totals.update({k: "n/a" for k in SUMMED if k not in ("w_f", "w_dep")})
-    totals.update(outside_proved_region=sl2, w_f_minus_w_dep=totals["w_f"] - totals["w_dep"])
+    if "b1_continuous" in central:  # realised welfare only
+        totals["w_f"] = "n/a"
+    totals.update(outside_proved_region=sl2, w_f_minus_w_dep="n/a" if totals["w_f"] == "n/a"
+                  else totals["w_f"] - totals["w_dep"])
     by_age: dict[str, float] = defaultdict(float)
     for r in results:
         for k, x in r.staleness_by_age.items():

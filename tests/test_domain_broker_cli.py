@@ -108,3 +108,32 @@ def test_cbba_and_hba_knobs_from_the_env(tmp_path):
     env = {**ENV, "HBA_SEED": "9", "CBBA_PARALLELISM": "2.5", "CBBA_MAX_ROUNDS": "40"}
     cfg, _, _ = db.config_from_args(_argv(d), env)
     assert (cfg.hba_seed, cfg.cbba_parallelism, cfg.cbba_max_rounds) == (9, 2.5, 40)
+
+
+def test_offered_templates_from_the_cli_or_the_env(tmp_path):
+    """V-5 (12-PLAN V15 ruling 1): the broker packs only the templates the run offers."""
+    d = _deploy(tmp_path)
+    cfg, _, _ = db.config_from_args(_argv(d), ENV)
+    assert cfg.templates == tuple(TEMPLATES)  # default: every template
+    cfg, _, _ = db.config_from_args(_argv(d, templates="cqi_chain"), ENV)
+    assert cfg.templates == ("cqi_chain",)
+    cfg, _, _ = db.config_from_args(_argv(d), {**ENV, "OFFERED_TEMPLATES": "cqi_chain,anomaly_sp"})
+    assert cfg.templates == ("cqi_chain", "anomaly_sp") and cfg.resolved()["templates"] == ["cqi_chain", "anomaly_sp"]
+    with pytest.raises(SystemExit):
+        db.config_from_args(_argv(d, templates="nope"), ENV)
+
+
+def test_posted_cap_and_onset_from_the_cli_or_the_env(tmp_path):
+    """The posted arm's price cap g_max and congestion onset (12-PLAN V5 ruling 2: tuned on tuning seeds)."""
+    from src.market.pricing import DEFAULT_MAX_FACTOR
+
+    d = _deploy(tmp_path)
+    cfg, _, _ = db.config_from_args(_argv(d), ENV)
+    assert (cfg.max_factor, cfg.onset) == (DEFAULT_MAX_FACTOR, 0.0)
+    cfg, _, _ = db.config_from_args(_argv(d, max_factor="20", onset="0.5"), ENV)
+    assert (cfg.max_factor, cfg.onset) == (20.0, 0.5)
+    cfg, _, _ = db.config_from_args(_argv(d), {**ENV, "POSTED_CAP": "5", "POSTED_ONSET": "0.5"})
+    assert (cfg.max_factor, cfg.onset) == (5.0, 0.5) and cfg.resolved()["max_factor"] == 5.0
+    for bad in ({"onset": "1.0"}, {"max_factor": "0.5"}):
+        with pytest.raises(SystemExit):
+            db.config_from_args(_argv(d, **bad), ENV)

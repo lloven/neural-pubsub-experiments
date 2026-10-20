@@ -44,6 +44,7 @@ class EpochWorkAccount:
     def __init__(self, capacity_thread_s: float) -> None:
         self.capacity_thread_s = capacity_thread_s
         self.busy_s = 0.0
+        self.idle_queued_s = 0.0  # G-d: thread-seconds idle while a call waited for a thread
         self._charged_s = 0.0
 
     @property

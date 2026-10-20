@@ -129,6 +129,7 @@ def run_arm(arm: str, *, epochs: int = 20, epoch_s: float = EPOCH_S, lam_star: f
     stage_deploy(run_dir)
     epoch_t0 = float(math.floor(time.time()))
     env = {**os.environ, **compose_env(arm, run_id=run_id, epoch_t0=epoch_t0, epoch_s=epoch_s, seed=seed)}
+    env["OFFERED_TEMPLATES"] = template or ""  # V-5: the brokers pack only the offered template's recipes
     warm = warmup_epochs(arm) * epoch_s
     try:
         _sh([*compose_base(), "up", "-d", "--no-build"], env)

@@ -8,9 +8,11 @@ averaged over passes. ``service_ms`` is the time spent in the passes, without
 the wait for a pool thread.
 
 The server owns the VM's capacity: at most P calls run at once (P from the
-bench, P*), and every call's busy time is booked per epoch into an
-``EpochWorkAccount`` of P x epoch_s thread-seconds. ``GET /metrics`` exposes
-the concurrency counter and the per-epoch accounts (gates G-a and G-c).
+bench, P*). Calls wait in the pool's one FIFO queue, and a thread that
+finishes a call takes the next one itself (work conservation, A1), and every call's busy time is booked per epoch into an
+``EpochWorkAccount`` of P x epoch_s thread-seconds, with the thread-seconds
+idle while a call waited for a thread. ``GET /metrics`` exposes the
+concurrency counter and the per-epoch accounts (gates G-a and G-d).
 
 The model outputs are a compute workload only: they are logged by the caller
 and nothing branches on them.
@@ -40,11 +42,11 @@ import yaml
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
-from src.worker.capacity import EpochWorkAccount, ServerSlots
+from src.worker.capacity import EpochWorkAccount
 
 MODELS_SCHEMA = "nps.models/1"
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
-_EPOCHS_KEPT = 64
+_EPOCHS_KEPT = 1 << 14  # every epoch of a campaign run (432 at 14.4 min and Delta 2 s): G-a and G-d read them all
 
 
 # ---------------------------------------------------------------------------
@@ -181,10 +183,11 @@ class InferenceServer:
         self.p = p
         self.epoch_s = epoch_s
         self.epoch_t0 = epoch_t0
-        self._slots = ServerSlots(p)
         self._pool = ThreadPoolExecutor(max_workers=p, thread_name_prefix="decide")
         self._lock = threading.Lock()
         self._in_flight = 0
+        self._waiting = 0  # calls queued for a pool slot
+        self._t_mark: Optional[float] = None  # last change of (in flight, waiting)
         self._max_concurrency = 0
         self._calls = 0
         self._epochs: "OrderedDict[int, EpochWorkAccount]" = OrderedDict()
@@ -195,30 +198,51 @@ class InferenceServer:
     def book(self, t_start: float, t_end: float) -> None:
         """Book busy time [t_start, t_end] into the epochs it spans."""
         with self._lock:
-            k = math.floor((t_start - self.epoch_t0) / self.epoch_s)
-            t = t_start
-            while t < t_end:
-                boundary = self.epoch_t0 + (k + 1) * self.epoch_s
-                part = min(t_end, boundary) - t
-                acct = self._epochs.get(k)
-                if acct is None:
-                    acct = self._epochs[k] = EpochWorkAccount(self.p * self.epoch_s)
-                    while len(self._epochs) > _EPOCHS_KEPT:
-                        self._epochs.popitem(last=False)
-                acct.record(part, expected_service_s=0.0)
-                t, k = boundary, k + 1
+            self._spread(t_start, t_end, lambda acct, part: acct.record(part, expected_service_s=0.0))
+
+    def _spread(self, t_start: float, t_end: float, add) -> None:
+        """Split [t_start, t_end] at epoch boundaries; ``add(account, seconds)`` per epoch (under the lock)."""
+        k = math.floor((t_start - self.epoch_t0) / self.epoch_s)
+        t = t_start
+        while t < t_end:
+            boundary = self.epoch_t0 + (k + 1) * self.epoch_s
+            part = min(t_end, boundary) - t
+            acct = self._epochs.get(k)
+            if acct is None:
+                acct = self._epochs[k] = EpochWorkAccount(self.p * self.epoch_s)
+                while len(self._epochs) > _EPOCHS_KEPT:
+                    self._epochs.popitem(last=False)
+            add(acct, part)
+            t, k = boundary, k + 1
+
+    def _change(self, t: float, running: int = 0, queued: int = 0) -> None:
+        """Book the idle threads while a call waited since the last change (G-d), then apply the change."""
+        with self._lock:
+            if self._waiting and self._t_mark is not None and t > self._t_mark:
+                idle = max(0, self.p - self._in_flight)
+                self._spread(self._t_mark, t, lambda acct, part: setattr(
+                    acct, "idle_queued_s", acct.idle_queued_s + idle * part))
+            self._t_mark = max(t, self._t_mark or t)
+            self._in_flight += running
+            self._waiting += queued
+            self._max_concurrency = max(self._max_concurrency, self._in_flight)
+
+    def _running(self, delta: int, t: float) -> None:
+        self._change(t, running=delta)
+
+    def _queued(self, delta: int, t: float) -> None:
+        self._change(t, queued=delta)
 
     def _call(self, model, n_tokens: int, seed: int) -> dict:
-        with self._lock:
-            self._in_flight += 1
-            self._max_concurrency = max(self._max_concurrency, self._in_flight)
+        """On a pool thread: the call leaves the queue and starts in one step."""
         t0 = time.time()
+        self._change(t0, running=+1, queued=-1)
         try:
             return model.decide(n_tokens, seed)
         finally:
             t1 = time.time()
+            self._running(-1, t1)
             with self._lock:
-                self._in_flight -= 1
                 self._calls += 1
             self.book(t0, t1)
 
@@ -228,9 +252,9 @@ class InferenceServer:
             raise HTTPException(404, f"unknown model {req.model!r}")
         if req.n_tokens < 1:
             raise HTTPException(422, "n_tokens must be >= 1")
-        async with self._slots:
-            return await asyncio.get_running_loop().run_in_executor(
-                self._pool, self._call, model, req.n_tokens, req.seed)
+        self._queued(+1, time.time())
+        fut = asyncio.get_running_loop().run_in_executor(self._pool, self._call, model, req.n_tokens, req.seed)
+        return await asyncio.shield(fut)  # a cancelled request still runs and books: the queue count stays exact
 
     def metrics(self) -> dict:
         with self._lock:
@@ -241,7 +265,8 @@ class InferenceServer:
                 "calls": self._calls,
                 "models": {n: m.sha256 for n, m in self.models.items()},
                 "epochs": [{"k": k, "capacity_thread_s": a.capacity_thread_s,
-                            "busy_s": a.busy_s} for k, a in self._epochs.items()],
+                            "busy_s": a.busy_s, "idle_queued_s": a.idle_queued_s}
+                           for k, a in self._epochs.items()],
             }
 
     def _build_app(self) -> FastAPI:

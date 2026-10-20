@@ -218,10 +218,16 @@ class DomainConfig:
     hba_seed: int = 0  # HBA: the shared consensus-disturbance seed; edge i draws its pods from hba_seed + 1 + i
     http_timeout_s: float = 10.0
     dispatch_timeout_s: float = 120.0
+    # V-5 (12-PLAN V15 ruling 1): the templates the run offers; their recipes (plus pending fragments) are the
+    # blocks' recipe sets, so a single-template run exports single-recipe blocks
+    templates: tuple[str, ...] = tuple(TEMPLATES)
 
     def __post_init__(self) -> None:
         if self.domain not in self.topology.edges and self.domain not in self.topology.clouds:
             raise ValueError(f"domain {self.domain!r} is not in the topology")
+        unknown = set(self.templates) - set(TEMPLATES)
+        if unknown or not self.templates:
+            raise ValueError(f"offered templates {sorted(unknown) or '(none)'}: valid {sorted(TEMPLATES)}")
 
     @property
     def role(self) -> str:
@@ -247,7 +253,7 @@ class DomainConfig:
                 "max_factor": self.max_factor, "ttl_s": self.ttl_s, "count_budget_s": self.count_budget_s,
                 "device_s_per_demand": self.device_s_per_demand, "light_s_per_demand": self.light_s_per_demand,
                 "cbba_max_rounds": self.cbba_max_rounds, "cbba_parallelism": self.cbba_parallelism,
-                "hba_seed": self.hba_seed}
+                "hba_seed": self.hba_seed, "templates": list(self.templates)}
 
 
 # ------------------------------------------------------------------ hosts as the market code sees them
@@ -404,7 +410,7 @@ class DomainBroker:
         self.now = now
         self.rtt = rtt or RttTable(k=c.rtt_k)
         self.client = client
-        recipes = block_recipes(c.topology, TEMPLATES, c.tokens_per_demand)
+        recipes = block_recipes(c.topology, {t: TEMPLATES[t] for t in c.templates}, c.tokens_per_demand)
         self.domain_host = adm.DomainHost(
             c.domain, c.topology, c.capacity_s, c.table, recipes, tokens_per_demand=c.tokens_per_demand,
             onset=c.onset, max_factor=c.max_factor, count_budget_s=c.count_budget_s if c.role == "cloud" else None,
@@ -899,8 +905,13 @@ class DomainBroker:
         p = self.pipelines[req_id]
         segs = list(p.segments)
         if segs and segs[0][0] == "local":  # DU stages on the origin's device executor, off-market
+            rows = {}
             for s in segs.pop(0)[1]:
+                t0 = self.now()
                 await asyncio.sleep(s.computational_demand * self.config.device_s_per_demand)
+                rows[s.id] = {"vm": self.config.vms[0], "backend": "device", "t_dispatch": t0,
+                              "ms": (self.now() - t0) * 1000.0, "success": True}
+            self._write_stage_rows(req_id, rows)  # a stage row like every stage's (V-7 device clause)
         msg = {"req_id": req_id, "origin": self.domain, "edges": p.edges, "stage_vms": stage_vms,
                "segments": [[d, [dataclasses.asdict(s) for s in st]] for d, st in segs]}
         if isinstance(p.item, adm.Fragment):
@@ -1068,11 +1079,14 @@ class DomainBroker:
         await self._forward(msg)
 
     def _write_stages(self, run: SegmentRun) -> None:
+        self._write_stage_rows(run.req_id, run.rows)
+
+    def _write_stage_rows(self, req_id: str, stage_rows: Mapping[str, Mapping]) -> None:
         """One ``stages-<domain>.csv`` row per stage that reported a result (V4c item 4)."""
         if self.config.run_dir is None:
             return
-        rows = [stage_row(run.req_id, sid, self.domain, r, self.config.clock.index(r["t_dispatch"]))
-                for sid, r in run.rows.items() if "ms" in r]
+        rows = [stage_row(req_id, sid, self.domain, r, self.config.clock.index(r["t_dispatch"]))
+                for sid, r in stage_rows.items() if "ms" in r]
         cols = STAGE_COLUMNS
         if self.flags.sl:  # every SL record is labelled (15 section 3.3)
             cols = (*cols, "outside_proved_region")
@@ -1454,7 +1468,7 @@ class DomainBroker:
 
 def config_from_args(argv=None, env: Mapping[str, str] = os.environ) -> tuple[DomainConfig, int, str]:
     """(config, port, host) from the deploy files (topology, ``<capacity-dir>/<vm>.json`` for every VM, models.yaml)
-    and the env: EPOCH_T0 (required), EPOCH_S, the section 3.3 flags, WORKER_INFERENCE_TOKENS_PER_DEMAND,
+    and the env: EPOCH_T0 (required), EPOCH_S, the section 3.3 flags, OFFERED_TEMPLATES, POSTED_CAP, POSTED_ONSET, WORKER_INFERENCE_TOKENS_PER_DEMAND,
     WORKER_LIGHT_MS_PER_DEMAND, and the runner's HBA_SEED, CBBA_PARALLELISM and CBBA_MAX_ROUNDS. C_v = P*_v x Delta; s-hat from each VM's bench curve at its stage models."""
     import argparse
     import json
@@ -1477,7 +1491,18 @@ def config_from_args(argv=None, env: Mapping[str, str] = os.environ) -> tuple[Do
     ap.add_argument("--models", default=env.get("WORKER_INFERENCE_MODEL_MAP", "deploy/models.yaml"))
     ap.add_argument("--run-dir", default=env.get("RUN_DIR") or None)
     ap.add_argument("--run-id", default=env.get("RUN_ID", ""))
+    ap.add_argument("--templates", default=env.get("OFFERED_TEMPLATES") or ",".join(TEMPLATES),
+                    help="comma-separated templates the run offers (V-5: the blocks' recipe sets); default all")
+    ap.add_argument("--max-factor", type=float, default=float(env.get("POSTED_CAP") or DEFAULT_MAX_FACTOR),
+                    help="posted price cap g_max (env POSTED_CAP; tuned on tuning seeds, 12-PLAN V5 ruling 2)")
+    ap.add_argument("--onset", type=float, default=float(env.get("POSTED_ONSET") or 0.0),
+                    help="posted price congestion onset u_0 in [0, 1) (env POSTED_ONSET)")
     a = ap.parse_args(argv)
+    if not 0.0 <= a.onset < 1.0 or a.max_factor < 1.0:
+        ap.error(f"posted price: onset {a.onset} must be in [0, 1) and cap {a.max_factor} at least 1")
+    templates = tuple(t for t in a.templates.split(",") if t)
+    if not templates or set(templates) - set(TEMPLATES):
+        ap.error(f"--templates {a.templates!r}: valid {sorted(TEMPLATES)}")
     topo = load_topology(a.topology)
     broker_vm = {e: site.vm for e, site in topo.edges.items()} | {c: cl.broker_vm for c, cl in topo.clouds.items()}
     domain = next((d for d, v in broker_vm.items() if v == a.vm), None)
@@ -1511,7 +1536,8 @@ def config_from_args(argv=None, env: Mapping[str, str] = os.environ) -> tuple[Do
                        light_s_per_demand=float(env.get("WORKER_LIGHT_MS_PER_DEMAND") or 100.0) / 1000,
                        cbba_max_rounds=int(env.get("CBBA_MAX_ROUNDS") or DEFAULT_MAX_ROUNDS),
                        cbba_parallelism=float(env.get("CBBA_PARALLELISM") or 1.0),
-                       hba_seed=int(env.get("HBA_SEED") or 0))
+                       hba_seed=int(env.get("HBA_SEED") or 0), templates=templates,
+                       onset=a.onset, max_factor=a.max_factor)
     return cfg, a.port, a.host
 
 

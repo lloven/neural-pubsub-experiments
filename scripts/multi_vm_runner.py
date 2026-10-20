@@ -1008,6 +1008,22 @@ def wait_for_federation(
     return False
 
 
+def fetch_inference_metrics(run_dir: Path, dry_run: bool = False) -> None:
+    """Every VM's inference-server ``/metrics`` (per-epoch busy and idle-while-queued thread-seconds, the
+    concurrency counter) into ``<run_dir>/inference-metrics.json``, keyed by VM; a VM that answers nothing is
+    omitted (stream A, planning/16 section 2 item 5: gates G-a and G-d)."""
+    import json
+    out = {}
+    for vm in VMS:
+        raw = _exec(vm, "curl -sf --max-time 10 http://127.0.0.1:18080/metrics", dry_run=dry_run, timeout=30)
+        try:
+            out[vm.name] = json.loads(raw)
+        except (TypeError, ValueError):
+            logger.warning("no inference metrics from %s", vm.name)
+    Path(run_dir).mkdir(parents=True, exist_ok=True)
+    (Path(run_dir) / "inference-metrics.json").write_text(json.dumps(out, indent=1))
+
+
 def collect_results(run_id: str, results_subdir: str = "market", dry_run: bool = False) -> None:
     """Collect results from all VMs to the local results directory.
 
@@ -1293,7 +1309,9 @@ def run_single(
     knobs = {}
     if v2:
         from src.market.cbba import DEFAULT_MAX_ROUNDS
-        for k, v in (("HBA_SEED", str(seed)), ("CBBA_PARALLELISM", "1.0"), ("CBBA_MAX_ROUNDS", str(DEFAULT_MAX_ROUNDS))):
+        from src.market.pricing import DEFAULT_MAX_FACTOR
+        for k, v in (("HBA_SEED", str(seed)), ("CBBA_PARALLELISM", "1.0"), ("CBBA_MAX_ROUNDS", str(DEFAULT_MAX_ROUNDS)),
+                     ("POSTED_CAP", str(DEFAULT_MAX_FACTOR)), ("POSTED_ONSET", "0.0")):
             knobs[k] = extra_env.setdefault(k, v)
     # Centralised arms (B1-v2, rr-global): the v2 edge generators post to vm1's broker, which writes its decisions
     # in the v2 epoch-log schema into the run directory (12-PLAN BINDING ruling 1, gate V-9).
@@ -1304,6 +1322,9 @@ def run_single(
         run_id += "_outside-region"
     # The deadline level is a workload property shared by every arm (E-A factor, 12-PLAN ruling 2).
     deadline = (workload_env or {}).get("DEADLINE", "tight")
+    # V-5 (12-PLAN V15 ruling 1): a single-template run's brokers pack only that template's recipes.
+    if (workload_env or {}).get("TEMPLATE"):
+        extra_env.setdefault("OFFERED_TEMPLATES", workload_env["TEMPLATE"])
     # One epoch origin for every broker and server (F-1), recorded in the manifest.
     extra_env.setdefault("EPOCH_T0", str(int(time.time())))
     if centralised:
@@ -1326,6 +1347,7 @@ def run_single(
     write_flags(run_dir, {**flags.record(), "arm": arm, "config": config, "seed": seed,
                           "wan_emulation": wan_emulation, "outside_proved_region": outside,
                           "failure_injection": failure_fn is not None, "deadline": deadline, **knobs,
+                          "OFFERED_TEMPLATES": extra_env.get("OFFERED_TEMPLATES", "all"),
                           # the centralised arms' capacity semantics: F-1 epochs, or B1-continuous's reuse
                           **({"placement_mode": placement_mode, "capacity_semantics":
                               "continuous" if placement_mode == "b1_continuous" else "epoch"} if centralised else {})})
@@ -1423,6 +1445,10 @@ def run_single(
                 _exec(VMS[0], f"docker run --rm -v $PWD/results:/results alpine "
                       f"chown -R $(id -u):$(id -g) /results/{results_subdir}/ 2>/dev/null || true")
 
+            # 6b. Each VM's inference-server accounts (gates G-a and G-d), before the teardown resets them
+            if v2 or centralised:
+                fetch_inference_metrics(run_dir, dry_run=dry_run)
+
             # 7. Collect results
             collect_results(run_id, results_subdir=results_subdir, dry_run=dry_run)
 
@@ -1513,8 +1539,6 @@ def matrix_refusal(row: dict, wan: bool = True) -> str | None:
         return "no peer-price refresh-interval knob on the DomainBroker"
     if row["fault"] not in MATRIX_FAULTS:
         return f"fault {row['fault']} is not wired"
-    if row["knob"] == "posted_cap_onset":
-        return "the DomainBroker CLI reads no price cap or onset from the environment (stream A)"
     return None
 
 
@@ -1576,6 +1600,8 @@ def run_matrix(args) -> None:
         extra_env = {}
         if r["knob"] == "parallelism":
             extra_env["CBBA_PARALLELISM"] = str(r["parallelism"])
+        if r["knob"] == "posted_cap_onset":  # the DomainBroker CLI's POSTED_CAP / POSTED_ONSET (stream A)
+            extra_env.update(POSTED_CAP=str(r["cap"]), POSTED_ONSET=str(r["onset"]))
         run_single(config=MATRIX_CONFIG[r["arm"]], seed=r["seed"], run_id=r["run_id"],
                    placement_mode=cfg["placement"], governance_config=cfg["governance"],
                    oracle_mode=cfg.get("oracle_mode", False), arm=cfg.get("arm"), v2=cfg.get("v2", False),
