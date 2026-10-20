@@ -6,7 +6,6 @@ moves by (76) until an edge on its menu has room, under the same caps, menus and
 """
 
 import math
-import random
 
 import numpy as np
 import pytest
