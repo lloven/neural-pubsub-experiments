@@ -276,7 +276,7 @@ def test_matrix_refuses_rows_it_cannot_run_before_starting(tmp_path, monkeypatch
     from scripts import experiment_matrix_v2 as mx
     rows = mx.build("full")
     for expr in ("arm == 'LOC'", "refresh == '4x'", "experiment == 'E-S'", "fault == 'kill_half_cloud'",
-                 "arm == 'B1'", "arm == 'RR'"):
+                 "arm == 'B1' and fault == 'broker_kill'"):
         path = _matrix(tmp_path, rows)
         with pytest.raises(SystemExit, match="cannot run"):
             _matrix_main(monkeypatch, ["--matrix", str(path), "--select", f"({expr}) or experiment == 'E-G'"])
@@ -328,3 +328,46 @@ def test_matrix_tuning_rows_refused_until_the_broker_reads_cap_and_onset(tmp_pat
                                                                   if r["knob"] == "parallelism"]
     with pytest.raises(SystemExit, match="cannot run"):
         _matrix_main(monkeypatch, ["--matrix", str(path)])
+
+
+def test_b1_rr_rows_no_longer_refused(tmp_path, monkeypatch, n_w):
+    """Gate V-9 holds for the centralised arms (12-PLAN BINDING ruling 1): their rows run on the v2 edge generators,
+    which post to vm1's broker, and the broker logs its decisions into the run directory."""
+    from scripts import experiment_matrix_v2 as mx
+    run_single = m.run_single  # _matrix_main stubs it
+    rows = [r for r in mx.build("right-sized") if r["arm"] in ("B1", "RR")]
+    runnable = [r for r in rows if not (r["arm"] == "B1" and r["fault"] == "broker_kill")]
+    assert len(rows) == 197 and all(m.matrix_refusal(r) is None for r in runnable)
+    # E-E's E2 broker kill has no E2 broker to kill in a centralised arm: refused, never run approximately.
+    assert all("E2 broker" in m.matrix_refusal(r) for r in rows if r not in runnable)
+    path = _matrix(tmp_path, rows)
+    monkeypatch.setattr(m, "RESULTS_BASE", tmp_path / "results")
+    got = _matrix_main(monkeypatch, ["--matrix", str(path), "--select", "seed == 101 and fault == 'none'"])
+    assert {(k["config"], k["oracle_mode"], k["v2"]) for k in got} == {("B1-v2", True, False), ("rr-global", True, False)}
+
+    # run_single of a centralised arm: v2 generators on their own VMs posting to vm1, the epoch log in the run dir.
+    calls = _calls(monkeypatch)
+    starts = []
+    monkeypatch.setattr(m, "start_cluster", lambda *a, **k: starts.append(k))
+    monkeypatch.setattr(m, "wait_for_federation", lambda **k: True)
+    monkeypatch.setattr(m, "verify_host_flags", lambda *a, **k: None)
+    for f in ("stop_cluster", "collect_results"):
+        monkeypatch.setattr(m, f, lambda *a, **k: None)
+    run_single(config="B1-v2", seed=7, placement_mode="b1_v2", governance_config="all", warmup_s=0,
+                 measurement_s=5, workload_env=W, results_subdir="v2", wan_emulation=False, session="NPS-test",
+                 oracle_mode=True)
+    gens = [(vm, c) for vm, c in calls if "src.workload.edge_generator" in c]
+    vm1 = next(v for v in m.VMS if v.name == "vm1")
+    assert sorted((vm, c.split("--origin ")[1].split()[0]) for vm, c in gens) == [("vm1", "E1"), ("vm2", "E2")]
+    assert all(f"--broker-url http://{vm1.ip}:8080" in c for vm, c in gens if vm == "vm2")
+    assert not any("src.workload.generator " in c for _, c in calls)
+    assert starts[0]["oracle_mode"] and starts[0]["extra_env"]["EPOCH_LOG_DIR"] == "/results/v2/B1-v2_seed-7"
+    assert starts[0]["extra_env"]["RUN_ID"] == "B1-v2_seed-7"
+
+
+def test_compose_broker_takes_the_epoch_log_dir_and_the_deploy_files():
+    import yaml
+    broker = yaml.safe_load((m.DEPLOY_DIR / "docker-compose.vm.yaml").read_text())["services"]["broker"]
+    assert "EPOCH_LOG_DIR=${EPOCH_LOG_DIR:-}" in broker["environment"]
+    assert "RUN_ID=${RUN_ID:-}" in broker["environment"]
+    assert "./:/app/deploy:ro" in broker["volumes"]  # placer_from_env reads topology, capacity and models there

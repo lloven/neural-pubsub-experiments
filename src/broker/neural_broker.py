@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import csv
+import dataclasses
 import logging
 import math
 import os
@@ -298,6 +299,9 @@ class NeuralBroker:
         # Centralised arms (B1-v2, rr-global; src.broker.b1_v2): the placer and
         # its committed-work ledger, loaded from deploy/ at the first publish.
         self.central = None
+        self.central_log = None                      # its v2 epoch log (b1_v2.CentralEpochLog)
+        self._v2_runs: dict[str, tuple] = {}         # v2 req_id -> (pipeline_id, route) for W5 events
+        self._central_tick: asyncio.Task | None = None
         self._pipelines_lock = asyncio.Lock()
 
         # Measurement harness
@@ -640,32 +644,46 @@ class NeuralBroker:
         request = b1_v2.CentralRequest(
             req.pipeline_type, cfg.get("__origin_domain") or self.config.domain_id,
             bool(cfg.get("__sovereign", False)), float(cfg.get("__deadline_ms", math.inf)))
+        ps, _, why = await self._admit_central(req.pipeline_type, dag, request)
+        if ps is None:
+            raise HTTPException(status_code=409, detail=f"refused: {why}")
+        return PublishResponse(pipeline_id=ps.pipeline_id, placement=ps.placement, status="dispatched")
+
+    def _pick_workers(self, vm_plan: dict[str, str]) -> dict[str, str] | None:
+        """stage_id -> the least-loaded worker on its planned VM (labels d1..d4 stand for vm1..vm4, V1p ruling 1);
+        None if a planned VM has no worker. Called under ``_workers_lock``."""
+        by_vm: dict[str, list[WorkerInfo]] = {}
+        for w in self._workers.values():
+            by_vm.setdefault(f"vm{w.domain_id[1:]}", []).append(w)
+        if not all(by_vm.get(v) for v in vm_plan.values()):
+            return None
+        taken: dict[str, int] = {}
+        placement = {}
+        for sid, vm in vm_plan.items():
+            w = min(by_vm[vm], key=lambda w: (w.current_load + taken.get(w.node_id, 0), w.node_id))
+            taken[w.node_id] = taken.get(w.node_id, 0) + 1
+            placement[sid] = w.node_id
+        return placement
+
+    async def _admit_central(self, pipeline_type: str, dag: PipelineDAG, request):
+        """(pipeline state, VM plan, None) once placed and its source stages dispatched, or (None, None, reason)."""
         if request.origin not in self.central.topology.edges:
             raise HTTPException(status_code=422, detail=f"unknown origin {request.origin!r}")
         async with self._workers_lock:
-            by_vm: dict[str, list[WorkerInfo]] = {}
-            for w in self._workers.values():
-                # Worker labels d1..d4 stand for vm1..vm4 (V1p ruling 1).
-                by_vm.setdefault(f"vm{w.domain_id[1:]}", []).append(w)
             pipeline_id = str(uuid.uuid4())
             vm_plan, why = self.central.place(pipeline_id, dag, request)
-            if vm_plan is not None and not all(by_vm.get(v) for v in vm_plan.values()):
+            placement = self._pick_workers(vm_plan) if vm_plan is not None else None
+            if vm_plan is not None and placement is None:
                 self.central.release(pipeline_id)
-                vm_plan, why = None, "no_worker"
-            if vm_plan is None:
-                raise HTTPException(status_code=409, detail=f"refused: {why}")
-            taken: dict[str, int] = {}
-            placement = {}
-            for sid, vm in vm_plan.items():
-                w = min(by_vm[vm], key=lambda w: (w.current_load + taken.get(w.node_id, 0), w.node_id))
-                taken[w.node_id] = taken.get(w.node_id, 0) + 1
-                placement[sid] = w.node_id
+                why = "no_worker"
+            if placement is None:
+                return None, None, why
 
-        ps = PipelineState(pipeline_id=pipeline_id, pipeline_type=req.pipeline_type, dag=dag,
+        ps = PipelineState(pipeline_id=pipeline_id, pipeline_type=pipeline_type, dag=dag,
                            placement=placement, origin=request.origin)
         async with self._pipelines_lock:
             self._active_pipelines[pipeline_id] = ps
-        meta = {"pipeline_type": req.pipeline_type, "origin": request.origin}
+        meta = {"pipeline_type": pipeline_type, "origin": request.origin}
         if self.central.mode == "sl":   # 15 M-8: posted prices, never a clearing-price field
             meta.update(stage_type_posted_price=self.central.posted, outside_proved_region=True)
         for event in ("created", "placement_complete"):
@@ -674,7 +692,100 @@ class NeuralBroker:
                 timestamp=time.time(), node_id=self.config.broker_id, metadata=meta))
         self._metrics.record_routing_accuracy(pipeline_id, 1.0)
         await self._dispatch_ready_stages(ps)
-        return PublishResponse(pipeline_id=pipeline_id, placement=placement, status="dispatched")
+        return ps, vm_plan, None
+
+    # -- the v2 offered sequence on a centralised arm (12-PLAN BINDING ruling 1, gate V-9; 11 G-5)
+
+    @property
+    def _central_log(self) -> "b1_v2.CentralEpochLog":
+        """The arm's epoch log: ``EPOCH_LOG_DIR`` (the run directory; unset: nothing written), ``RUN_ID``, the
+        run's ``EPOCH_T0`` / ``EPOCH_S`` and arm switches."""
+        if self.central_log is None:
+            from src.market.ablation import Flags
+            from src.measurement.epoch_clock import EpochClock
+            env = os.environ
+            self.central_log = b1_v2.CentralEpochLog(
+                self.central, env.get("EPOCH_LOG_DIR") or None, env.get("RUN_ID") or self.central.mode,
+                EpochClock(float(env.get("EPOCH_T0") or 0.0), float(env.get("EPOCH_S") or 2.0)),
+                Flags.from_env(env).record())
+        return self.central_log
+
+    async def _central_tick_loop(self) -> None:
+        """Snapshot every epoch at its tick, arrivals or not (the replay needs each epoch's residuals)."""
+        log = self._central_log
+        while True:
+            k = log.clock.now_index() + 1
+            await asyncio.sleep(max(0.0, log.clock.start(k) - time.time()))
+            log.tick(k)
+
+    async def submit_v2(self, body: dict) -> dict:
+        """``POST /v2/submit`` on a centralised arm: a v2 edge generator's request (origin, value, deadline, tag)
+        or W5 event, answered as the DomainBroker answers it (``status``, ``decision``, ``t_admit``)."""
+        from src.broker.domain_broker import dec_event, dec_request
+
+        if "event" in body:
+            return await self._central_event(body["req_id"], dec_event(body["event"]))
+        req = dec_request(body["request"])
+        t = time.time()
+        dag = b1_v2.TEMPLATES[req.template]()
+        request = b1_v2.CentralRequest(req.template, req.origin, req.sovereign, req.deadline_ms)
+        ps, plan, why = await self._admit_central(req.template, dag, request)
+        t_admit = time.time() if ps is not None else None
+        route = b1_v2.plan_route(plan, dag, request, self.central.topology) if plan is not None else None
+        if ps is not None:
+            self._v2_runs[req.req_id] = (ps.pipeline_id, route)
+        d = self._central_log.record(req, t, plan, why, t_admit, route)
+        return {"status": "decided", "decision": dataclasses.asdict(d), "t_admit": t_admit}
+
+    async def _central_event(self, req_id: str, ev) -> dict:
+        """W5 on a running pipeline: a revoke skips a committed, undispatched stage (its work leaves O_v); an append
+        offers its fragment as a request, placed by the arm and joined to the pipeline after ``ev.after``."""
+        from src.broker.admission import skip_stage
+        from src.pipeline.dag import Edge
+
+        pid, route = self._v2_runs.get(req_id, (None, None))
+        ps = self._active_pipelines.get(pid) if pid else None
+        if ps is None or ps.failed:
+            logger.info("W5 %s for %s: not running", ev.kind, req_id)
+            return {"status": "not_running", "req_id": req_id}
+        if ev.kind == "revoke":
+            sid = ev.stage_id
+            if sid not in ps.dag.stages or sid in ps.dispatched_stages or sid in ps.completed_stages:
+                return {"status": "applied", "revoked": False}
+            async with self._pipelines_lock:
+                ps.dag = skip_stage(ps.dag, sid)
+                ps.all_stages.discard(sid)
+                ps.placement.pop(sid, None)
+                self.central.done(pid, sid)
+            await self._dispatch_ready_stages(ps)
+            return {"status": "applied", "revoked": True}
+        frag, t = ev.fragment, time.time()
+        sub = PipelineDAG()
+        for st in ev.stages:
+            sub.add_stage(st)
+        request = b1_v2.CentralRequest(frag.template, frag.origin, frag.sovereign, frag.deadline_ms)
+        async with self._workers_lock:
+            plan, why = self.central.append(pid, sub, request)
+            placement = self._pick_workers(plan) if plan is not None else None
+            if plan is not None and placement is None:
+                self.central.release(b1_v2.append_key(pid))
+                plan, why = None, "no_worker"
+        parent = route if isinstance(route, b1_v2.Route) else None
+        frag_route = (b1_v2.admissible_routes(frag, self.central.topology, fragment=parent)[0] if parent
+                      else f"{frag.template}/{frag.origin}/split/frag")
+        t_admit = None
+        if placement is not None:
+            async with self._pipelines_lock:
+                for st in ev.stages:
+                    ps.dag.add_stage(st)
+                    ps.all_stages.add(st.id)
+                    for a in ev.after:
+                        ps.dag.add_edge(Edge(a, st.id, math.inf))
+                ps.placement.update(placement)
+            t_admit = time.time()
+            await self._dispatch_ready_stages(ps)
+        d = self._central_log.record(frag, t, plan, why, t_admit, frag_route, stages=ev.stages, parent_route=parent)
+        return {"status": "applied", "fragment": frag.req_id, "decision": dataclasses.asdict(d), "t_admit": t_admit}
 
     def _update_worker_load(self, node_id: str, delta: float) -> None:
         """Adjust the current_load of a worker and resync the topology node.
@@ -1505,6 +1616,8 @@ class NeuralBroker:
         async def _startup() -> None:
             if self.config.placement_mode in b1_v2.MODES and self.central is None:
                 self.central = b1_v2.placer_from_env(self.config.placement_mode)
+            if self.central is not None and os.environ.get("EPOCH_LOG_DIR"):
+                self._central_tick = asyncio.create_task(self._central_tick_loop())
             # Connection pool sized for large worker pools (e.g., 48 workers
             # in oracle mode).  Default limits (20 keepalive) cause connection
             # pool exhaustion when concurrent stage dispatches and health
@@ -1539,6 +1652,11 @@ class NeuralBroker:
 
         @app.on_event("shutdown")
         async def _shutdown() -> None:
+            if self._central_tick is not None:
+                self._central_tick.cancel()
+                self._central_tick = None
+            if self.central_log is not None:
+                self.central_log.flush()   # the open epoch's lines
             if self._health_check_task is not None:
                 self._health_check_task.cancel()
                 try:
@@ -1558,6 +1676,13 @@ class NeuralBroker:
         # ------------------------------------------------------------------
         # POST /publish
         # ------------------------------------------------------------------
+
+        @app.post("/v2/submit")
+        async def submit_v2(body: dict) -> dict:
+            """The v2 edge generators' ingress on a centralised arm (gate V-9)."""
+            if self.central is None:
+                raise HTTPException(status_code=409, detail="/v2/submit needs a centralised arm (b1_v2, rr_global)")
+            return await self.submit_v2(body)
 
         @app.post("/publish", response_model=PublishResponse)
         async def publish(req: PublishRequest) -> PublishResponse:

@@ -1204,8 +1204,9 @@ GEN_LEAD_S = 15.0   # the offered clock starts this long after launch, on an epo
 
 
 def _run_edge_generators(run_id, results_subdir, seed, warmup_s, measurement_s, workload_env,
-                         extra_env, manifest, dry_run) -> None:
-    """One generator per edge on its own VM, in parallel; any failure fails the run."""
+                         extra_env, manifest, dry_run, oracle_mode: bool = False) -> None:
+    """One generator per edge on its own VM, in parallel; any failure fails the run. ``oracle_mode`` (the
+    centralised arms): both post to vm1's broker (``ingress_plan``), the same offered sequence as the v2 arms (V-9)."""
     import math
     from concurrent.futures import ThreadPoolExecutor
 
@@ -1218,7 +1219,7 @@ def _run_edge_generators(run_id, results_subdir, seed, warmup_s, measurement_s, 
         run_id=run_id, results_subdir=results_subdir, seed=seed, warmup_s=warmup_s,
         measurement_s=measurement_s, origin=origin, t0=t0, epoch_t0=epoch_t0, epoch_s=epoch_s,
         workload_env=workload_env, broker_url=url, tokens_per_demand=tpd))
-        for vm, url, origin in ingress_plan()]
+        for vm, url, origin in ingress_plan(oracle_mode)]
     timeout = int(t0 - time.time() + warmup_s + measurement_s + 120)
     with ThreadPoolExecutor(len(jobs)) as pool:
         for f in [pool.submit(_exec, vm, cmd, dry_run=dry_run, timeout=timeout) for vm, cmd in jobs]:
@@ -1294,6 +1295,9 @@ def run_single(
         from src.market.cbba import DEFAULT_MAX_ROUNDS
         for k, v in (("HBA_SEED", str(seed)), ("CBBA_PARALLELISM", "1.0"), ("CBBA_MAX_ROUNDS", str(DEFAULT_MAX_ROUNDS))):
             knobs[k] = extra_env.setdefault(k, v)
+    # Centralised arms (B1-v2, rr-global): the v2 edge generators post to vm1's broker, which writes its decisions
+    # in the v2 epoch-log schema into the run directory (12-PLAN BINDING ruling 1, gate V-9).
+    centralised = placement_mode in ("b1_v2", "rr_global")
     # SL is outside P1's proved region: labelled in the run id (hence the CSV name) and both records.
     outside = flags.arm in ("SL", "SL2")
     if outside and "outside-region" not in run_id:
@@ -1302,6 +1306,8 @@ def run_single(
     deadline = (workload_env or {}).get("DEADLINE", "tight")
     # One epoch origin for every broker and server (F-1), recorded in the manifest.
     extra_env.setdefault("EPOCH_T0", str(int(time.time())))
+    if centralised:
+        extra_env.update(EPOCH_LOG_DIR=f"/results/{results_subdir}/{run_id}", RUN_ID=run_id)
     run_dir = RESULTS_BASE / results_subdir / run_id
     manifest = {"run_id": run_id, "config": config, "seed": seed, "arm": arm,
                 "placement_mode": placement_mode, "governance_config": governance_config,
@@ -1392,9 +1398,9 @@ def run_single(
 
             # 5. Start the workload via Docker (blocks until done): v2, one
             #    generator per edge on its VM; v1, one generator on VM1.
-            if v2:
+            if v2 or centralised:
                 _run_edge_generators(run_id, results_subdir, seed, warmup_s, measurement_s,
-                                     workload_env, extra_env, manifest, dry_run)
+                                     workload_env, extra_env, manifest, dry_run, oracle_mode=centralised)
             else:
                 workload_cmd = _build_workload_cmd(
                     run_id=run_id,
@@ -1480,9 +1486,11 @@ CONFIG_MAP = {
 # ---------------------------------------------------------------------------
 
 MATRIX_SUBDIR = "v2"
-#: Matrix arm -> CONFIG_MAP name. B1 and RR are mapped but refused below (see matrix_refusal).
+#: Matrix arm -> CONFIG_MAP name.
 MATRIX_CONFIG = {**{a: a for a in ("DEP", "EXA", "CBBA", "HBA", "SL2", "MKT0", "FED0", "LED0", "GOV0", "PX0")},
                  "B1": "B1-v2", "RR": "rr-global"}
+#: Matrix arms on vm1's v1 broker (oracle mode), fed by the v2 edge generators (gate V-9).
+CENTRALISED = ("B1", "RR")
 MATRIX_FAULTS = ("none", "broker_kill", "partition_e1_c", "kill_quarter", "kill_half")
 #: Measurement second at which E-E's broker kill and E1-C cut start (08b E-E: the cut at second 240, 120 s long).
 FAULT_AT_S, PARTITION_S = 240, 120
@@ -1496,9 +1504,9 @@ def matrix_refusal(row: dict, wan: bool = True) -> str | None:
         return "off-testbed row (E-S scale-out, local smoke): not a 4-VM run"
     if row["arm"] not in MATRIX_CONFIG:
         return f"arm {row['arm']} is not built on the v2 layout"
-    if row["arm"] in ("B1", "RR"):
-        return ("centralised arms run on the v1 broker and generator, so they cannot receive the v2 offered "
-                "sequence (V-9); needs the v2 generators posting to vm1 with their origin")
+    if row["arm"] in CENTRALISED and row["fault"] == "broker_kill":
+        return ("a centralised arm has no E2 broker to kill (one broker, vm1's); E-E's B1 broker-kill cell needs "
+                "a ruling on its target")
     if row["refresh"] != "default":
         return "no peer-price refresh-interval knob on the DomainBroker"
     if row["fault"] not in MATRIX_FAULTS:
