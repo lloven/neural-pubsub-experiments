@@ -119,16 +119,25 @@ def arrival_times(rate, duration_s: float, rng: np.random.Generator) -> list[flo
 
 
 def workload(name: str, lam_star: float, *, rho: float = 1.0, f: float = 0.0, warmup_s: float = 0.0,
-             template: str | None = None) -> dict:
+             template: str | None = None, origins=None) -> dict:
     """08b section 1.2 workloads; times are measurement seconds (shifted by ``warmup_s``). ``template`` replaces
-    the mix by that one template (E-D's single-template cells, where V-5 is exercised).
+    the mix by that one template (E-D's single-template cells, where V-5 is exercised). ``origins`` (the emulated
+    scale-out's edge sites, O1) spreads arrivals uniformly over them, and W4 shifts 0.8 of them from the first half
+    of the list to the second; None keeps the testbed's two-edge shares.
 
     Returns the ``rate``, ``mix``, ``origin_share`` and ``dynamic_f`` keywords of
     ``offered_sequence``. W2's mix tuples are in ``routes.TEMPLATES`` order.
     """
     w = warmup_s
     const = lambda v: Piecewise(((0, v),))
-    rate, mix, orig, dyn = const(rho * lam_star), const(DEFAULT_MIX), const(DEFAULT_ORIGINS), 0.0
+    if origins is None:
+        shares, first, second = DEFAULT_ORIGINS, {"E1": 0.8, "E2": 0.2}, {"E1": 0.2, "E2": 0.8}
+    else:
+        o, h = list(origins), len(origins) // 2
+        shares = {e: 1 / len(o) for e in o}
+        first = {e: (0.8 / h if i < h else 0.2 / (len(o) - h)) for i, e in enumerate(o)}
+        second = {e: (0.2 / h if i < h else 0.8 / (len(o) - h)) for i, e in enumerate(o)}
+    rate, mix, orig, dyn = const(rho * lam_star), const(DEFAULT_MIX), const(shares), 0.0
     if name == "W1":
         rate = Piecewise(((0, 0.6 * lam_star), (w + 200, 1.4 * lam_star), (w + 400, 0.6 * lam_star)))
     elif name == "W2":
@@ -138,7 +147,7 @@ def workload(name: str, lam_star: float, *, rho: float = 1.0, f: float = 0.0, wa
         rate = Mmpp2(0.5 * lam_star, 2.0 * lam_star, 1 / 60, 1 / 60)
     elif name == "W4":
         rate = const(1.1 * lam_star)
-        orig = Piecewise(((0, {"E1": 0.8, "E2": 0.2}), (w + 300, {"E1": 0.2, "E2": 0.8})))
+        orig = Piecewise(((0, first), (w + 300, second)))
     elif name == "W5":
         dyn = f
     elif name != "W0":
