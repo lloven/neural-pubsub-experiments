@@ -1,0 +1,5 @@
+# Laptop only: scripts/export_onnx_int8.py (HF model -> int8 ONNX). Never in an image.
+torch>=2.0
+transformers>=4.30
+onnx>=1.16
+onnxruntime==1.24.3
