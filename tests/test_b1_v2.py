@@ -78,9 +78,10 @@ def test_respects_caps_and_deadlines():
         if why:
             reasons.append(why)
     assert reasons and set(reasons) == {"capacity"}
-    # Completed stages leave the ledger, so admission resumes.
+    # Completed stages leave the ledger, so admission resumes at the next epoch's snapshot (F-1).
     p.release("c0")
     p.release("c1")
+    p.tick()
     assert p.place("again", dag, request())[1] is None
 
 
@@ -207,3 +208,95 @@ def test_source_stages_pay_the_hand_off_from_the_origin(template):
     dag = TEMPLATES[template]()
     plan, why = p.place("x", dag, request(template, "E2"))
     assert why is None and {plan[s] for s in tier_segments(dag)["edge"]} == {"vm2"}
+
+
+# -- the market arms' restrictions (12-PLAN BINDING rulings 1-2 on stream B's smoke; 15 section 3.3) ------------
+
+
+def _fill(p, origin="E1", n=500):
+    """Admit until the first refusal; returns the admitted pipeline ids."""
+    dag, ids = TEMPLATES["cqi_chain"](), []
+    for i in range(n):
+        plan, why = p.place(f"f{origin}{i}", dag, request(origin=origin))
+        if why:
+            return ids
+        ids.append(f"f{origin}{i}")
+    raise AssertionError("never refused")
+
+
+@pytest.mark.parametrize("mode", ["b1_v2", "rr_global", "b1_continuous"])
+def test_one_route_from_menu_no_edge_split(mode):
+    """Every admitted plan is ONE route of the market arms' menu (admissible_routes): its edge stages all on one
+    edge VM, that edge on the menu (a tagged request: its origin only), its cloud stages in that edge's parent."""
+    from src.broker.b1_v2 import Route, plan_route
+    from src.market.routes import admissible_routes
+    p = placer(mode)
+    admitted = 0
+    for i in range(400):
+        for template in TEMPLATES:
+            dag, req = TEMPLATES[template](), request(template, ("E1", "E2")[i % 2], sovereign=i % 3 == 0)
+            plan, why = p.place(f"{template}{i}", dag, req)
+            if why:
+                continue
+            admitted += 1
+            seg = tier_segments(dag)
+            assert len({plan[s] for s in seg["edge"]}) <= 1, (mode, plan)
+            route = plan_route(plan, dag, req, TOPO)
+            assert isinstance(route, Route) and route in admissible_routes(req, TOPO), (mode, route)
+            assert {plan[s] for s in seg["cloud"]} <= set(TOPO.clouds["C"].vms)
+    assert admitted > 10
+
+
+@pytest.mark.parametrize("mode", ["b1_v2", "rr_global"])
+def test_freed_capacity_returns_next_epoch(mode, tmp_path):
+    """F-1: work freed by finishing stages re-enters only at the next tick, from the tick snapshot's residuals."""
+    from src.broker.b1_v2 import CentralEpochLog
+    from src.market.ablation import Flags
+    from src.measurement.epoch_clock import EpochClock
+    p = placer(mode)
+    ids = _fill(p)
+    for pid in ids[:3]:
+        p.release(pid)                              # finished pipelines leave O_v at once ...
+    assert p.place("again", TEMPLATES["cqi_chain"](), request())[1] == "capacity"   # ... but not this epoch
+    log = CentralEpochLog(p, None, "r", EpochClock(0.0, EPOCH_S), Flags().record(), now=lambda: 0.0)
+    log.tick(1)                                     # the epoch tick snapshots C_v - O_v
+    line = log.lines["E1"]
+    assert line.residuals_s == {"vm1": pytest.approx(p.capacity["vm1"] - p.outstanding("vm1"))}
+    assert p.place("again", TEMPLATES["cqi_chain"](), request())[1] is None
+
+
+def test_b1_continuous_reuses_within_epoch(tmp_path):
+    """B1-continuous = B1-v2 with within-epoch reuse: freed work is reusable at once, no tick needed; labelled."""
+    from src.broker.b1_v2 import MODES, CentralEpochLog
+    from src.market.ablation import Flags
+    from src.measurement.epoch_clock import EpochClock
+    assert "b1_continuous" in MODES
+    p = placer("b1_continuous")
+    ids = _fill(p)
+    p.release(ids[0])
+    assert p.place("again", TEMPLATES["cqi_chain"](), request())[1] is None
+    log = CentralEpochLog(p, None, "r", EpochClock(0.0, EPOCH_S), Flags().record(), now=lambda: 0.0)
+    log.tick(0)
+    assert log.lines["E1"].control["arm"] == "b1_continuous"
+    # Same choice as B1-v2 on a fresh fleet (only the capacity semantics differ).
+    dag = TEMPLATES["ran_entangled"]()
+    assert placer("b1_continuous").place("x", dag, request("ran_entangled", "E2"))[0] == \
+        placer("b1_v2").place("x", dag, request("ran_entangled", "E2"))[0]
+
+
+def test_v1_publish_path_ticks_the_snapshot_too():
+    """/publish (no epoch log directory) also places on the current epoch's snapshot: freed work returns at the next
+    epoch, not never."""
+    from src.broker.b1_v2 import CentralEpochLog
+    from src.market.ablation import Flags
+    from src.measurement.epoch_clock import EpochClock
+    b, c = _broker(placer())
+    b.central_log = CentralEpochLog(b.central, None, "r", EpochClock(0.0, 3600.0), Flags().record())
+    pids = []
+    while (r := c.post("/publish", json={"pipeline_type": "cqi_chain", "config": {}})).status_code == 200:
+        pids.append(r.json()["pipeline_id"])
+    assert "capacity" in r.text and pids
+    b._drop_pipeline(pids[0])
+    assert c.post("/publish", json={"pipeline_type": "cqi_chain", "config": {}}).status_code == 409
+    b.central_log.clock = EpochClock(-3600.0, 3600.0)       # the next epoch
+    assert c.post("/publish", json={"pipeline_type": "cqi_chain", "config": {}}).status_code == 200

@@ -14,11 +14,21 @@ restrictions (15 section 3.3):
 * a residency-tagged request runs its edge stages only at its origin edge (the
   per-leaf cap, 13:73), re-checked as a blocking check; GOV0 removes both;
 * the deadline rule is the market menu's: zero-queue critical path at the
-  measured service times plus RTT minima of the hand-offs.
+  measured service times plus RTT minima of the hand-offs;
+* each pipeline takes ONE route of the market arms' menu
+  (``routes.admissible_routes``): all its edge stages at that route's edge, its
+  cloud stages in that edge's parent cloud, never split across edge sites;
+* epoch capacity semantics (F-1): admission draws on the residuals C_v - O_v
+  of the epoch-start snapshot (``tick``); work freed by finishing stages
+  re-enters only at the next tick.
 
-B1-v2 (``b1_v2``) is capacity-aware and value-blind: each stage goes to the
-tier VM with the earliest estimated finish, queue wait O_v / P* included.
-rr-global (``rr_global``) cycles over the tier VMs with room.
+B1-v2 (``b1_v2``) is capacity-aware and value-blind: per menu route each stage
+goes to the route's tier VM with the earliest estimated finish, queue wait
+O_v / P* included, and the route with the earliest estimated end wins.
+rr-global (``rr_global``) cycles over the menu routes with room and, within the
+cloud pool, over its VMs. B1-continuous (``b1_continuous``, E-C only, 12-PLAN
+BINDING ruling 2) is B1-v2 with within-epoch reuse of freed capacity: it admits
+against the live C_v - O_v; it measures the cost of epoch accounting itself.
 
 SL (``sl``, 15 row V10s, section 3.3) is the stage-level ablation, outside P1's
 proved region (13 I-4): each stage is bought separately at its domain's posted
@@ -43,11 +53,11 @@ from typing import Mapping
 
 import yaml
 
-from src.market.export import CommittedWork, ServiceTable, capacities, stage_key
+from src.market.export import CommittedWork, ServiceTable, capacities, residuals, stage_key
 from src.market.routes import (TEMPLATES, Route, Topology, admissible_routes, is_cloud_bound, load_topology,
                                stage_class, tier_segments)
 
-MODES = ("b1_v2", "rr_global", "sl")
+MODES = ("b1_v2", "rr_global", "sl", "b1_continuous")
 DEFAULT_LIGHT_S_PER_DEMAND = 0.1  # WORKER_LIGHT_MS_PER_DEMAND default, 100 ms
 
 
@@ -80,6 +90,8 @@ class CentralisedPlacer:
         self.table, self.rtt, self.tpd = table, dict(rtt_min_s), tokens_per_demand
         self.light_s, self.device_s = light_s_per_demand, device_s_per_demand
         self.ledger = CommittedWork()
+        self.continuous = mode == "b1_continuous"   # within-epoch reuse (B1-continuous only)
+        self.tick()
         self.domain_of = {e.vm: n for n, e in topology.edges.items()}
         for n, c in topology.clouds.items():
             self.domain_of.update({v: n for v in c.vms})
@@ -103,6 +115,17 @@ class CentralisedPlacer:
 
     def outstanding(self, vm: str) -> float:
         return self.ledger.outstanding(vm)
+
+    def tick(self) -> None:
+        """Epoch start: snapshot the residuals C_v - O_v the epoch's admissions draw on (F-1)."""
+        self.snapshot = residuals(self.capacity, self.ledger)
+        self.drawn: dict[str, float] = defaultdict(float)
+
+    def free(self, vm: str) -> float:
+        """Thread-seconds admission may still commit at ``vm`` this epoch."""
+        if self.continuous:
+            return self.capacity[vm] - self.outstanding(vm)
+        return self.snapshot[vm] - self.drawn[vm]
 
     # -- restrictions ---------------------------------------------------
 
@@ -139,17 +162,63 @@ class CentralisedPlacer:
 
     # -- placement --------------------------------------------------------
 
-    def place(self, pipeline_id: str, dag, request) -> tuple[dict[str, str] | None, str | None]:
-        """{stage_id: vm} and None, committed to O_v; or None and the reject reason."""
+    def place(self, pipeline_id: str, dag, request, *, edge: str | None = None
+              ) -> tuple[dict[str, str] | None, str | None]:
+        """{stage_id: vm} and None, committed to O_v; or None and the reject reason. ``edge`` pins the route's
+        edge (an append runs at its parent's edge, F-3)."""
+        if self.mode == "sl":   # stage items, outside the route menu (13 I-4)
+            self.posted = self.posted_prices(dag)
+            got = self._plan(dag, request, self.candidates("edge", request))
+            if isinstance(got, str):
+                if got == "capacity":
+                    uncapped = self.candidates("edge", request, capped=False)
+                    if len(uncapped) > 1 and not isinstance(self._plan(dag, request, uncapped), str):
+                        got = "sovereignty"
+                return None, got
+        else:
+            if edge is not None:
+                menu = [edge]
+            else:
+                menu = [r.edge for r in admissible_routes(request, self.topology, gov0=self.gov0)]
+                if self.mode == "rr_global":
+                    i = self._rr["route"] % len(menu)
+                    menu = menu[i:] + menu[:i]
+            tries = [self._plan(dag, request, [self.topology.edges[e].vm]) for e in menu]
+            ok = [t for t in tries if not isinstance(t, str)]
+            if not ok:
+                if "deadline" in tries:
+                    return None, "deadline"
+                off = [e for e in self.topology.edges if e not in menu]
+                if edge is None and off and any(not isinstance(self._plan(dag, request, [self.topology.edges[e].vm]),
+                                                               str) for e in off):
+                    return None, "sovereignty"
+                return None, "capacity"
+            # B1: the route with the earliest estimated end (menu order breaks ties); RR: the next one with room.
+            got = min(ok, key=lambda t: t[2]) if self.mode != "rr_global" else ok[0]
+            if self.mode == "rr_global":
+                self._rr["route"] += 1
+        plan, commit, _, used = got
+        if not self.gov0 and cap_violations(dag, plan, request, self.topology):
+            return None, "sovereignty"
+        for tier, n in used.items():
+            self._rr[tier] += n
+        self.ledger.commit(pipeline_id, commit)
+        for vm, sec in commit.values():
+            self.drawn[vm] += sec
+        self.active[pipeline_id] = dag
+        return plan, None
+
+    def _plan(self, dag, request, edge_vms: list[str]):
+        """Greedy stage placement with the edge tier on ``edge_vms``: (plan, commit, estimated end, RR steps per
+        tier), or the reject reason."""
         tier_of = {s: t for t, ids in tier_segments(dag).items() for s in ids}
         plan: dict[str, str] = {}
         fin: dict[str, float] = {}    # estimated finish with queue wait (B1-v2's objective)
         fin0: dict[str, float] = {}   # zero-queue finish (the deadline rule)
         added: dict[str, float] = defaultdict(float)
         commit: dict[str, tuple[str, float]] = {}
+        used: Counter = Counter()
         home = self.topology.edges[request.origin].vm
-        if self.mode == "sl":
-            self.posted = self.posted_prices(dag)
         paid = 0.0
         for s in dag.topological_sort():
             stage, tier = dag.get_stage(s), tier_of[s]
@@ -157,8 +226,7 @@ class CentralisedPlacer:
             preds = dag.predecessors(s)
 
             def room(vm):
-                return not model or self.outstanding(vm) + added[vm] + self.stage_s(vm, stage) \
-                    <= self.capacity[vm] + 1e-9
+                return not model or self.free(vm) - added[vm] - self.stage_s(vm, stage) >= -1e-9
 
             def finish(vm, f, wait):
                 # A source stage starts from the request's origin, so leaving it costs the hand-off.
@@ -168,14 +236,11 @@ class CentralisedPlacer:
                 q = self.outstanding(vm) / self.p_star[vm] if wait and model else 0.0
                 return ready + q + self.stage_s(vm, stage)
 
-            cands = self.candidates(tier, request)
+            cands = edge_vms if tier == "edge" else self.candidates(tier, request)
             ok = [vm for vm in cands if room(vm)]
             if not ok:
-                uncapped = self.candidates(tier, request, capped=False)
-                return None, ("sovereignty" if any(room(v) for v in uncapped if v not in cands) else "capacity")
-            if self.mode == "b1_v2":
-                vm = min(ok, key=lambda v: finish(v, fin, True))
-            elif self.mode == "sl":
+                return "capacity"
+            if self.mode == "sl":
                 def price(vm):
                     return self.posted[self.domain_of[vm]][stage.stage_type] if model else 0.0
 
@@ -184,28 +249,27 @@ class CentralisedPlacer:
                 # Within a domain (C's two VMs) the cheaper own bid wins the tie.
                 vm = min(ok, key=lambda v: (price(v) + handoff(v), self.stage_s(v, stage) / self.congestion(v)))
                 paid += price(vm)
+            elif self.mode == "rr_global":
+                vm = ok[(self._rr[tier] + used[tier]) % len(ok)]
+                used[tier] += 1
             else:
-                vm = ok[self._rr[tier] % len(ok)]
-                self._rr[tier] += 1
+                vm = min(ok, key=lambda v: finish(v, fin, True))
             plan[s] = vm
             fin[s], fin0[s] = finish(vm, fin, True), finish(vm, fin0, False)
             if model:
                 added[vm] += self.stage_s(vm, stage)
                 commit[s] = (vm, self.stage_s(vm, stage))
         if 1000 * max(fin0.values()) > request.deadline_ms:
-            return None, "deadline"
-        if not self.gov0 and cap_violations(dag, plan, request, self.topology):
-            return None, "sovereignty"
+            return "deadline"
         if not dag.accepts_cost(paid):    # SL buys at posted prices; templates carry no budget (v1 rule)
-            return None, "budget"
-        self.ledger.commit(pipeline_id, commit)
-        self.active[pipeline_id] = dag
-        return plan, None
+            return "budget"
+        return plan, commit, max(fin.values()), used
 
-    def append(self, pipeline_id: str, dag, request) -> tuple[dict[str, str] | None, str | None]:
-        """A W5 append's stages (``dag``) placed for running pipeline ``pipeline_id``; committed beside it, released
-        with it."""
-        return self.place(append_key(pipeline_id), dag, request)
+    def append(self, pipeline_id: str, dag, request, *, edge: str | None = None
+               ) -> tuple[dict[str, str] | None, str | None]:
+        """A W5 append's stages (``dag``) placed for running pipeline ``pipeline_id`` at its route's ``edge``;
+        committed beside it, released with it."""
+        return self.place(append_key(pipeline_id), dag, request, edge=edge)
 
     def done(self, pipeline_id: str, stage_id: str) -> None:
         """A stage completed (or was revoked): its work leaves O_v (non-model stages were never committed)."""
@@ -269,11 +333,12 @@ class CentralEpochLog:
             return
         self.flush()
         p, t = self.placer, self.now()
+        p.tick()
         rtt = {d: {next(iter(pair - {d})): 1000 * s for pair, s in p.rtt.items() if d in pair} for d in self.vms}
         self.lines = {d: EpochRecord(
             run_id=self.run_id, domain=d, epoch=k, t_tick=t, epoch_s=self.clock.delta_s,
             capacity_s={v: p.capacity[v] for v in vms}, outstanding_s={v: p.outstanding(v) for v in vms},
-            residuals_s={v: max(0.0, p.capacity[v] - p.outstanding(v)) for v in vms},
+            residuals_s={v: p.snapshot[v] for v in vms},
             service_s={v: dict(p.table[v]) for v in vms}, rtt_min_ms=rtt[d], flags=self.flags,
             control={"arm": p.mode}) for d, vms in self.vms.items()}
         self.view = EpochView.snapshot(k, {}, {}, p.topology, p.table, p.rtt, p.tpd, light_s_per_demand=p.light_s,

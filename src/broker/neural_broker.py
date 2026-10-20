@@ -665,17 +665,23 @@ class NeuralBroker:
             placement[sid] = w.node_id
         return placement
 
-    async def _admit_central(self, pipeline_type: str, dag: PipelineDAG, request):
-        """(pipeline state, VM plan, None) once placed and its source stages dispatched, or (None, None, reason)."""
+    async def _admit_central(self, pipeline_type: str, dag: PipelineDAG, request, decide=None):
+        """(pipeline state, VM plan, None) once placed and its source stages dispatched, or (None, None, reason).
+
+        Placement draws on the current epoch's snapshot (F-1); ``decide(plan, reason)`` (the v2 path) logs the
+        decision in the same synchronous step, on that epoch: no tick can fall between them."""
         if request.origin not in self.central.topology.edges:
             raise HTTPException(status_code=422, detail=f"unknown origin {request.origin!r}")
         async with self._workers_lock:
+            self._central_log.tick(self._central_log.clock.now_index())
             pipeline_id = str(uuid.uuid4())
             vm_plan, why = self.central.place(pipeline_id, dag, request)
             placement = self._pick_workers(vm_plan) if vm_plan is not None else None
             if vm_plan is not None and placement is None:
                 self.central.release(pipeline_id)
                 why = "no_worker"
+            if decide is not None:
+                decide(vm_plan if placement is not None else None, why)
             if placement is None:
                 return None, None, why
 
@@ -729,13 +735,17 @@ class NeuralBroker:
         t = time.time()
         dag = b1_v2.TEMPLATES[req.template]()
         request = b1_v2.CentralRequest(req.template, req.origin, req.sovereign, req.deadline_ms)
-        ps, plan, why = await self._admit_central(req.template, dag, request)
-        t_admit = time.time() if ps is not None else None
-        route = b1_v2.plan_route(plan, dag, request, self.central.topology) if plan is not None else None
+        got = {}
+
+        def decide(plan, why):   # t_admit: the commit to O_v, the admission the epoch's snapshot paid for
+            route = b1_v2.plan_route(plan, dag, request, self.central.topology) if plan is not None else None
+            got.update(route=route, d=self._central_log.record(
+                req, t, plan, why, time.time() if plan is not None else None, route))
+        ps, _, _ = await self._admit_central(req.template, dag, request, decide)
         if ps is not None:
-            self._v2_runs[req.req_id] = (ps.pipeline_id, route)
-        d = self._central_log.record(req, t, plan, why, t_admit, route)
-        return {"status": "decided", "decision": dataclasses.asdict(d), "t_admit": t_admit}
+            self._v2_runs[req.req_id] = (ps.pipeline_id, got["route"])
+        d = got["d"]
+        return {"status": "decided", "decision": dataclasses.asdict(d), "t_admit": d.t_admit}
 
     async def _central_event(self, req_id: str, ev) -> dict:
         """W5 on a running pipeline: a revoke skips a committed, undispatched stage (its work leaves O_v); an append
@@ -760,20 +770,23 @@ class NeuralBroker:
             await self._dispatch_ready_stages(ps)
             return {"status": "applied", "revoked": True}
         frag, t = ev.fragment, time.time()
+        parent = route if isinstance(route, b1_v2.Route) else None
         sub = PipelineDAG()
         for st in ev.stages:
             sub.add_stage(st)
         request = b1_v2.CentralRequest(frag.template, frag.origin, frag.sovereign, frag.deadline_ms)
-        async with self._workers_lock:
-            plan, why = self.central.append(pid, sub, request)
+        frag_route = (b1_v2.admissible_routes(frag, self.central.topology, fragment=parent)[0] if parent
+                      else f"{frag.template}/{frag.origin}/split/frag")
+        async with self._workers_lock:   # placement and record in one step, on the epoch it drew on (F-1)
+            self._central_log.tick(self._central_log.clock.now_index())
+            plan, why = self.central.append(pid, sub, request, edge=parent.edge if parent else None)
             placement = self._pick_workers(plan) if plan is not None else None
             if plan is not None and placement is None:
                 self.central.release(b1_v2.append_key(pid))
                 plan, why = None, "no_worker"
-        parent = route if isinstance(route, b1_v2.Route) else None
-        frag_route = (b1_v2.admissible_routes(frag, self.central.topology, fragment=parent)[0] if parent
-                      else f"{frag.template}/{frag.origin}/split/frag")
-        t_admit = None
+            t_admit = time.time() if placement is not None else None
+            d = self._central_log.record(frag, t, plan, why, t_admit, frag_route, stages=ev.stages,
+                                         parent_route=parent)
         if placement is not None:
             async with self._pipelines_lock:
                 for st in ev.stages:
@@ -782,9 +795,7 @@ class NeuralBroker:
                     for a in ev.after:
                         ps.dag.add_edge(Edge(a, st.id, math.inf))
                 ps.placement.update(placement)
-            t_admit = time.time()
             await self._dispatch_ready_stages(ps)
-        d = self._central_log.record(frag, t, plan, why, t_admit, frag_route, stages=ev.stages, parent_route=parent)
         return {"status": "applied", "fragment": frag.req_id, "decision": dataclasses.asdict(d), "t_admit": t_admit}
 
     def _update_worker_load(self, node_id: str, delta: float) -> None:
@@ -1616,7 +1627,7 @@ class NeuralBroker:
         async def _startup() -> None:
             if self.config.placement_mode in b1_v2.MODES and self.central is None:
                 self.central = b1_v2.placer_from_env(self.config.placement_mode)
-            if self.central is not None and os.environ.get("EPOCH_LOG_DIR"):
+            if self.central is not None:   # every epoch's snapshot (F-1), logged when EPOCH_LOG_DIR is set
                 self._central_tick = asyncio.create_task(self._central_tick_loop())
             # Connection pool sized for large worker pools (e.g., 48 workers
             # in oracle mode).  Default limits (20 keepalive) cause connection
