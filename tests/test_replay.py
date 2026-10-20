@@ -1,0 +1,216 @@
+"""V8: replay of a logged run (08b section 3; 15 section 3.4).
+
+Per epoch, from the merged host lines (and the clearer's ``exa`` line): W*(F) on
+the true region (thread-second pools per VM, in-flight load included, binary
+program), W*(P) on the exposed region (LP), W*(P) at the exact inner count
+computed offline with no time budget, the posted rule replayed with fresh
+prices (W_post) and what the arm admitted. Loss identity
+W*(F) - W_dep = exposure + rule + staleness, exposure = inner + certification.
+Gates V-1, V-2 and V-6 are checked per epoch and failures reported.
+"""
+
+import asyncio
+import dataclasses
+import itertools
+import random
+
+import pytest
+
+from scripts.replay import replay
+from src.broker import admission as adm
+from src.market import export, routes
+from src.measurement.epoch_log import EpochLog
+from src.workload.schedules import OfferedRequest
+from tests.test_export import TPD, _table
+from tests.test_route_admission import RTT, TOPO, Clock
+
+TEMPLATES = list(routes.TEMPLATES)
+
+
+def _hosts(cap, clock, table, c_budget_s=adm.CLOUD_COUNT_BUDGET_S):
+    rec = export.block_recipes(TOPO, routes.TEMPLATES, TPD)
+    return {d: adm.DomainHost(d, TOPO, cap, table, rec, tokens_per_demand=TPD, now=clock, run_id="t",
+                              count_budget_s=c_budget_s if d == "C" else None)
+            for d in ("E1", "E2", "C")}
+
+
+def _rtt_ms(d):
+    return {next(iter(p - {d})): 1000 * s for p, s in RTT.items() if d in p}
+
+
+def logged_run(run_dir, *, cap, epochs=8, per_epoch=10, seed=0, completions=True, c_budget_s=adm.CLOUD_COUNT_BUDGET_S):
+    """A synthetic DEP run in process: ticks, posted admissions at both ingresses, completions inside epochs."""
+    rng, clock, table = random.Random(seed), Clock(), _table()
+    hosts = _hosts(cap, clock, table, c_budget_s)
+    logs = {d: EpochLog(run_dir, d) for d in hosts}
+    live, released = [], 0
+    for k in range(epochs):
+        clock.t = 1000.0 + 2.0 * k
+        recs = {d: dataclasses.replace(h.tick(k), rtt_min_ms=_rtt_ms(d)) for d, h in hosts.items()}
+        view = adm.epoch_view(hosts, TOPO, table, RTT, TPD)
+        lines = {d: ([], []) for d in hosts}
+        for j in range(per_epoch):
+            clock.t += 0.1
+            origin = rng.choice(["E1", "E2"])
+            req = OfferedRequest(f"r{k}-{j}", f"a{k}-{j}", None, rng.choice(TEMPLATES), origin, rng.random() < 0.3,
+                                 1.5, round(rng.uniform(0.05, 1.5), 3), 1e6)
+            a, d = hosts[origin].admit(req, view, hosts)
+            lines[origin][0].append(a)
+            lines[origin][1].append(d)
+            if d.route_id:
+                live.append(req.req_id)
+            if completions and live and rng.random() < 0.4:  # a pipeline completes inside the epoch
+                rid = live.pop(rng.randrange(len(live)))
+                for h in hosts.values():
+                    h.release(rid)
+                released += 1
+        for d, log in logs.items():
+            log.write(dataclasses.replace(recs[d], arrivals=lines[d][0], decisions=lines[d][1]))
+    return released
+
+
+CAP = {"vm1": 1.5, "vm2": 1.5, "vm3": 0.25, "vm4": 0.25}  # both edges and C bind under 10 arrivals per epoch
+
+
+def test_identities_on_logged_run_with_inepoch_completions(tmp_path):
+    released = logged_run(tmp_path, cap=CAP)
+    assert released > 0
+    eps = replay.load_epochs(tmp_path)
+    assert [e.epoch for e in eps] == list(range(8)) and all(set(e.hosts) == {"E1", "E2", "C"} for e in eps)
+    # The posted rule's arrival order across both ingresses replays from the logged arrival times.
+    assert all(a.t_arrival is not None for e in eps for h in e.hosts.values() for a in h.arrivals)
+    results, totals = replay.replay_run(tmp_path, tokens_per_demand=TPD)
+    for r in results:
+        assert r.failures == [], (r.epoch, r.failures)
+        assert r.w_dep <= r.w_p + 1e-9 <= r.w_f + 2e-9  # V-1
+        assert r.staleness == pytest.approx(0.0)  # in process every price is fresh: the replayed rule is the live one
+    assert totals["w_f"] > totals["w_dep"] > 0  # binding, not vacuous
+    assert totals["epochs_failed"] == 0
+
+
+def test_replay_reports_gate_failures(tmp_path):
+    logged_run(tmp_path, cap=CAP, epochs=2)
+    (ep, _) = replay.load_epochs(tmp_path)
+    # Doctor epoch 0: E1 admits more than it exported (an over-commitment the gates must catch).
+    e1 = ep.hosts["E1"]
+    rec = dataclasses.replace(e1, export={b: 0 for b in e1.export})
+    won = [d for h in ep.hosts.values() for d in h.decisions if d.route_id and d.route_id.split("/")[2] == "E1"]
+    assert won
+    r = replay.replay_epoch(dataclasses.replace(ep, hosts={**ep.hosts, "E1": rec}), TPD)
+    assert any(f.startswith("V-6") for f in r.failures) and any(f.startswith("V-1") for f in r.failures)
+
+
+def test_loss_terms_sum_to_total(tmp_path):
+    logged_run(tmp_path, cap=CAP, seed=3)
+    results, totals = replay.replay_run(tmp_path, tokens_per_demand=TPD)
+    for r in results:
+        assert r.exposure + r.rule + r.staleness == pytest.approx(r.w_f - r.w_dep)
+        assert r.exposure >= -1e-9 and r.rule >= -1e-9
+    for k in ("exposure", "rule", "staleness", "inner", "certification"):
+        assert totals[k] == pytest.approx(sum(getattr(r, k) for r in results))
+    assert totals["exposure"] + totals["rule"] + totals["staleness"] == pytest.approx(totals["w_f"] - totals["w_dep"])
+
+
+def test_exposure_loss_split_into_inner_and_certification(tmp_path):
+    # C's count search has no time (budget 0): it exports the certified Any-Fit floor, below the exact inner count.
+    cap = {"vm1": 5.0, "vm2": 5.0, "vm3": 0.2, "vm4": 0.2}
+    logged_run(tmp_path / "fb", cap=cap, per_epoch=14, seed=1, c_budget_s=0.0)
+    results, totals = replay.replay_run(tmp_path / "fb", tokens_per_demand=TPD)
+    assert any(not r.export_exact for r in results)
+    for r in results:
+        assert r.inner + r.certification == pytest.approx(r.exposure)
+        assert r.inner >= -1e-9 and r.certification >= -1e-9
+        assert r.w_p <= r.w_p_exact + 1e-9 <= r.w_f + 2e-9
+        assert r.failures == [], (r.epoch, r.failures)
+    assert totals["certification"] > 0  # the deployment's shortfall, reported apart from P1's inner exposure
+    # With an exact count every epoch, the shortfall is zero and exposure is all inner.
+    logged_run(tmp_path / "ex", cap=cap, per_epoch=14, seed=1, c_budget_s=None)
+    results, totals = replay.replay_run(tmp_path / "ex", tokens_per_demand=TPD)
+    assert all(r.export_exact for r in results) and totals["certification"] == pytest.approx(0.0)
+
+
+def _route_items(rec_by_domain, route, template):
+    """Per domain on the route: items (one per model stage) with their size on each VM of that domain."""
+    dag = routes.TEMPLATES[template]()
+    out = {}
+    for dom, ids in adm.segments(dag, route):
+        if dom == "local":
+            continue
+        rec = rec_by_domain[dom]
+        vms = sorted(rec.capacity_s)
+        for sid in ids:
+            s = dag.get_stage(sid)
+            if routes.stage_class(s) == "model":
+                k = export.stage_key(s, TPD)
+                out.setdefault(dom, []).append([rec.service_s[v][k] for v in vms])
+    return out
+
+
+def test_wstar_f_at_least_wstar_p(tmp_path):
+    results = []
+    for seed in range(4):
+        logged_run(tmp_path / str(seed), cap=CAP, epochs=5, seed=seed)
+        results += replay.replay_run(tmp_path / str(seed), tokens_per_demand=TPD)[0]
+    assert all(r.w_f >= r.w_p - 1e-9 and r.w_f >= r.w_p_exact - 1e-9 for r in results)
+    assert any(r.w_f > r.w_p + 1e-9 for r in results)  # exposure loss shows up on this layout (not vacuous)
+
+
+def test_wstar_f_counts_inflight_load(tmp_path):
+    # Admitted, unreleased pipelines carry O_v into later ticks: F_k is cut by C_v - O_v, not by C_v.
+    logged_run(tmp_path, cap=CAP, completions=False)
+    eps = [e for e in replay.load_epochs(tmp_path) if any(v > 0 for h in e.hosts.values() for v in h.outstanding_s.values())]
+    assert eps
+    gaps = []
+    for ep in eps:
+        fresh = {d: dataclasses.replace(h, residuals_s=dict(h.capacity_s)) for d, h in ep.hosts.items()}
+        arrivals = [a for h in ep.hosts.values() for a in h.arrivals]
+        loaded = replay.w_star_f(arrivals, ep.hosts, TPD)[0]
+        gaps.append(replay.w_star_f(arrivals, fresh, TPD)[0] - loaded)
+    assert min(gaps) >= -1e-9 and max(gaps) > 0
+
+
+def test_wstar_f_matches_enumeration_on_tiny_epochs(tmp_path):
+    logged_run(tmp_path, cap={"vm1": 0.8, "vm2": 0.8, "vm3": 0.15, "vm4": 0.15}, epochs=3, per_epoch=5, seed=7)
+    for ep in replay.load_epochs(tmp_path):
+        arrivals = [a for h in ep.hosts.values() for a in h.arrivals]
+        menus = [[None] + [replay.route_of(m) for m in a.menu] for a in arrivals]
+        best = 0.0
+        for choice in itertools.product(*menus):
+            items = {}
+            for a, r in zip(arrivals, choice):
+                if r is not None:
+                    for dom, its in _route_items(ep.hosts, r, a.template).items():
+                        items.setdefault(dom, []).extend(its)
+            if all(export.packs([ep.hosts[d].residuals_s[v] for v in sorted(ep.hosts[d].capacity_s)], its)
+                   for d, its in items.items()):
+                best = max(best, sum(a.value for a, r in zip(arrivals, choice) if r is not None))
+        r = replay.replay_epoch(ep, TPD)
+        assert r.w_f == pytest.approx(best), ep.epoch
+        assert r.w_f_solve_s >= 0.0  # U-4: solve time stored
+
+
+def test_exa_line_merged_and_w_exa_equals_w_star_p(tmp_path):
+    clock, table = Clock(), _table()
+    hosts = _hosts(CAP, clock, table)
+    logs = {d: EpochLog(tmp_path, d) for d in (*hosts, "exa")}
+    rng = random.Random(5)
+    for k in range(4):
+        clock.t = 1000.0 + 2.0 * k
+        held = [adm.HeldArrival(OfferedRequest(f"r{k}-{j}", f"a{k}-{j % 4}", None, rng.choice(TEMPLATES),
+                                               rng.choice(["E1", "E2"]), rng.random() < 0.3, 1.5,
+                                               round(rng.uniform(0.05, 1.5), 3), 1e6), clock.t, k)
+                for j in range(10)]
+        recs = {d: dataclasses.replace(h.tick(k + 1), rtt_min_ms=_rtt_ms(d)) for d, h in hosts.items()}
+        for d, log in logs.items():
+            if d != "exa":
+                log.write(recs[d])
+        out = asyncio.run(adm.exact_clear(k, held, hosts, TOPO, table, RTT, tokens_per_demand=TPD, delta_s=2.0,
+                                          now=clock, poll_s=0.001))
+        logs["exa"].write(out.record("t", clock.t))
+    eps = replay.load_epochs(tmp_path)
+    assert all(e.exa is not None and e.exa.epoch == e.epoch for e in eps)
+    results, totals = replay.replay_run(tmp_path, tokens_per_demand=TPD)
+    for r in results:
+        assert r.arm == "EXA" and r.failures == [], r.failures
+        assert r.w_dep == pytest.approx(r.w_p) and r.w_p <= r.w_f + 1e-9
+    assert totals["w_dep"] > 0

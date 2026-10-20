@@ -1,0 +1,312 @@
+"""Replay of a logged run (V8; 08b section 3; 15 section 3.4).
+
+Epoch logs are merged by epoch index across the domain lines and the clearer's
+``exa`` line. Per epoch, on the tick snapshot:
+
+- W*(F): the true realisable region, a binary program: one menu route or none
+  per arrival, every model stage of the route on a VM of its domain, per-VM
+  thread-seconds within the tick residual C_v - O_v (in-flight load included;
+  16 section 3 item 1). A time cap returns the LP bound as an upper bracket.
+- W*(P): the exposed region, ``exact.solve_welfare`` on the logged counts.
+- W*(P) at the exact inner count: the cloud count recomputed offline with no
+  time or mix budget where the deployment logged a fallback, which splits
+  exposure into P1's inner-exposure cost and the deployment's certification
+  shortfall (12-PLAN V4 ruling (2)).
+- W_post: the posted rule replayed with fresh prices (every host's tick
+  prices) in the logged arrival order, choose then reserve against the epoch
+  budget, as ``DomainHost.admit`` runs it; W_dep: what the arm admitted.
+
+Identity: W*(F) - W_dep = exposure + rule + staleness, exposure = inner +
+certification. An EXA epoch has no posted rule: W_post is set to W_EXA, so its
+rule term is W*(P) - W_EXA (zero under V-1) and its staleness is zero.
+
+Gates (instrument checks, reported per epoch, never findings): V-1 W_dep <=
+W*(P) <= W*(F), W_post <= W*(P), W*(P) <= W*(P exact) <= W*(F), W_EXA =
+W*(P) on EXA's clearing snapshot, greedy with a flow test equals the LP; V-2
+the epoch's leaf family laminar and the LP vertex integral; V-6 per-block
+admissions within the count, the admitted mix packs on the tick residuals,
+logged counts within the exact count.
+
+Usage: ``python -m scripts.replay.replay RUN_DIR --tokens-per-demand X``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import statistics
+import time
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from typing import Mapping, Sequence
+
+import numpy as np
+from scipy.optimize import Bounds, LinearConstraint, milp
+
+from src.broker.route_dispatch import segments
+from src.market import exact
+from src.market.allocators import EpochView, PostedAllocator
+from src.market.export import cloud_count, stage_key
+from src.market.routes import TEMPLATES, Route, is_laminar, stage_class
+from src.measurement.epoch_log import Arrival, EpochRecord, MenuEntry, read_run
+
+TOL = 1e-6
+
+
+@dataclass(frozen=True)
+class Epoch:
+    epoch: int
+    hosts: dict[str, EpochRecord]  # domain lines
+    exa: EpochRecord | None = None  # the clearer's line, if this epoch was cleared by EXA
+
+
+def load_epochs(run_dir) -> list[Epoch]:
+    by: dict[int, dict[str, EpochRecord]] = defaultdict(dict)
+    for r in read_run(run_dir):
+        if r.domain in by[r.epoch]:
+            raise ValueError(f"two {r.domain} lines for epoch {r.epoch}")
+        by[r.epoch][r.domain] = r
+    return [Epoch(k, {d: r for d, r in v.items() if d != "exa"}, v.get("exa")) for k, v in sorted(by.items())]
+
+
+def route_of(m: MenuEntry) -> Route:
+    template, origin, edge, kind = m.route_id.split("/")
+    return Route(template, origin, edge, kind, tuple(m.blocks))
+
+
+def route_recipes(route: Route, template: str, tpd: float) -> dict[str, Counter]:
+    """Model-stage recipe per market domain on the route."""
+    if route.kind == "frag":
+        raise NotImplementedError("fragment recipes need the appended stage list (V9)")
+    dag = TEMPLATES[template]()
+    out = {}
+    for dom, ids in segments(dag, route):
+        rec = Counter(stage_key(s, tpd) for s in map(dag.get_stage, ids) if stage_class(s) == "model")
+        if dom != "local" and rec:
+            out[dom] = rec
+    return out
+
+
+# ---------------------------------------------------------------- W*(F)
+
+
+def w_star_f(arrivals: Sequence[Arrival], hosts: Mapping[str, EpochRecord], tpd: float,
+             fixed: Mapping[str, str | None] | None = None, time_limit_s: float | None = None):
+    """(value, bracket, solve_s); value None if ``fixed`` (req_id -> route_id) does not pack."""
+    cols = [(a, route_of(m)) for a in arrivals for m in a.menu if all(b[0] in hosts for b in m.blocks)]
+    vms = [(d, v) for d in sorted(hosts) for v in sorted(hosts[d].capacity_s)]
+    vm_row = {dv: i for i, dv in enumerate(vms)}
+    reqs = {a.req_id: i for i, a in enumerate(arrivals)}
+    ys = []  # (col j, vm, key, n)
+    for j, (a, r) in enumerate(cols):
+        for dom, rec in route_recipes(r, a.template, tpd).items():
+            for k, n in rec.items():
+                ys.extend((j, (dom, v), k, n) for v in sorted(hosts[dom].capacity_s))
+    nx, ny = len(cols), len(ys)
+    links = sorted({(j, vm[0], k) for j, vm, k, _ in ys})
+    link_row = {x: i for i, x in enumerate(links)}
+    A_req, A_link, A_vm = np.zeros((len(reqs), nx + ny)), np.zeros((len(links), nx + ny)), np.zeros((len(vms), nx + ny))
+    for j, (a, _) in enumerate(cols):
+        A_req[reqs[a.req_id], j] = 1.0
+    ub_y = []
+    for t, (j, (dom, v), k, n) in enumerate(ys):
+        A_link[link_row[(j, dom, k)], nx + t] = 1.0
+        A_link[link_row[(j, dom, k)], j] = -n  # sum over the domain's VMs of y = n x
+        A_vm[vm_row[(dom, v)], nx + t] = hosts[dom].service_s[v][k]
+        ub_y.append(n)
+    res_v = [max(0.0, hosts[d].residuals_s[v]) + 1e-9 for d, v in vms]
+    lo, hi = np.zeros(nx + ny), np.array([1.0] * nx + ub_y)
+    if fixed is not None:
+        for j, (a, r) in enumerate(cols):
+            lo[j] = hi[j] = float(fixed.get(a.req_id) == "/".join(r.key))
+        if any(rid is not None and not any(a.req_id == q and "/".join(r.key) == rid for a, r in cols)
+               for q, rid in fixed.items()):
+            return None, False, 0.0
+    c = np.concatenate([-np.array([a.value for a, _ in cols]), np.zeros(ny)])
+    cons = [LinearConstraint(A_req, -np.inf, 1.0), LinearConstraint(A_link, 0.0, 0.0),
+            LinearConstraint(A_vm, -np.inf, res_v)]
+    if nx == 0:
+        return 0.0, False, 0.0
+    t0 = time.perf_counter()
+    opts = {} if time_limit_s is None else {"time_limit": time_limit_s}
+    out = milp(c, constraints=cons, integrality=np.ones(nx + ny), bounds=Bounds(lo, hi), options=opts)
+    if out.status == 0:
+        return -float(out.fun), False, time.perf_counter() - t0
+    if out.status == 2:
+        return None, False, time.perf_counter() - t0
+    if out.status == 1:  # time cap: the LP relaxation bounds W*(F) from above
+        lp = milp(c, constraints=cons, integrality=np.zeros(nx + ny), bounds=Bounds(lo, hi))
+        return -float(lp.fun), True, time.perf_counter() - t0
+    raise RuntimeError(f"W*(F) milp failed: {out.message}")
+
+
+# ---------------------------------------------------------------- W*(P)
+
+
+def _bids(arrivals: Sequence[Arrival]) -> list[exact.Bid]:
+    return [exact.Bid(a.req_id, a.agent_id, a.value, tuple(route_of(m) for m in a.menu)) for a in arrivals]
+
+
+def greedy_flow(bids: Sequence[exact.Bid], counts: Mapping) -> float:
+    """Highest value first, kept iff the kept set still fits the counts (flow test via the unit-value LP)."""
+    kept: list[exact.Bid] = []
+    for b in sorted(bids, key=lambda b: -b.value):
+        trial = kept + [b]
+        unit = [exact.Bid(x.req_id, x.agent_id, 1.0, x.routes) for x in trial]
+        if exact.solve_welfare(unit, counts).welfare >= len(trial) - 0.5:
+            kept = trial
+    return sum(b.value for b in kept)
+
+
+def exact_counts(hosts: Mapping[str, EpochRecord]) -> dict:
+    """The logged counts with every fallback block replaced by its exact inner count (no time or mix budget)."""
+    out = {}
+    for d, h in hosts.items():
+        for b, n in h.export.items():
+            if h.export_exact.get(b, True):
+                out[b] = n
+            else:  # only a cloud count can fall back; edge counts are closed forms
+                out[b] = cloud_count(h.residuals_s, h.recipes.get(b, []), h.service_s, max_mixes=math.inf)
+    return out
+
+
+# ---------------------------------------------------------------- W_post
+
+
+def _view(ep: Epoch, counts: Mapping, tpd: float) -> EpochView:
+    prices = {b: p for h in ep.hosts.values() for b, p in h.prices.items()}
+    table = {}
+    for d, h in ep.hosts.items():  # a pooled domain's s-hat is its faster VM's (as EpochView.snapshot)
+        keys = set().union(*h.service_s.values()) if h.service_s else set()
+        table[d] = {k: min(t[k] for t in h.service_s.values() if k in t) for k in keys}
+    rtt = {frozenset({d, p}): ms / 1000 for d, h in ep.hosts.items() for p, ms in h.rtt_min_ms.items()}
+    return EpochView(ep.epoch, dict(counts), prices, table, rtt, tpd)
+
+
+def w_post(ep: Epoch, arrivals: Sequence[Arrival], counts: Mapping, tpd: float) -> float:
+    view, budget, rule, w = _view(ep, counts, tpd), dict(counts), PostedAllocator(), 0.0
+    order = sorted(arrivals, key=lambda a: math.inf if a.t_arrival is None else a.t_arrival)
+    for a in order:
+        r, _ = rule.choose(a, [route_of(m) for m in a.menu], view)
+        if r is not None and all(budget.get(b, 0) > 0 for b in r.blocks):
+            for b in r.blocks:
+                budget[b] -= 1
+            w += a.value
+    return w
+
+
+# ---------------------------------------------------------------- per epoch
+
+
+@dataclass
+class EpochResult:
+    epoch: int
+    arm: str  # "DEP" or "EXA"
+    w_f: float
+    w_p: float
+    w_p_exact: float
+    w_post: float
+    w_dep: float
+    export_exact: bool  # every logged count exact
+    w_f_bracket: bool = False  # W*(F) hit the time cap: LP upper bracket
+    w_f_solve_s: float = 0.0
+    failures: list[str] = field(default_factory=list)
+
+    exposure = property(lambda s: s.w_f - s.w_p)
+    inner = property(lambda s: s.w_f - s.w_p_exact)
+    certification = property(lambda s: s.w_p_exact - s.w_p)
+    rule = property(lambda s: s.w_p - s.w_post)
+    staleness = property(lambda s: s.w_post - s.w_dep)
+
+
+def replay_epoch(ep: Epoch, tpd: float, time_limit_s: float | None = None) -> EpochResult:
+    line = ep.exa
+    arrivals = list(line.arrivals) if line else [a for h in ep.hosts.values() for a in h.arrivals]
+    decisions = list(line.decisions) if line else [d for h in ep.hosts.values() for d in h.decisions]
+    ready = set(line.ready) if line and line.ready is not None else set(ep.hosts)
+    counts = {b: (n if d in ready else 0) for d, h in ep.hosts.items() for b, n in h.export.items()}
+    counts_x = {b: (n if b[0] in ready else 0) for b, n in exact_counts(ep.hosts).items()}
+    value = {a.req_id: a.value for a in arrivals}
+    admitted = {d.req_id: d.route_id for d in decisions if d.route_id is not None}
+
+    wf, bracket, solve_s = w_star_f(arrivals, ep.hosts, tpd, time_limit_s=time_limit_s)
+    bids = _bids(arrivals)
+    alloc = exact.solve_welfare(bids, counts)
+    wp, wpx = alloc.welfare, exact.solve_welfare(bids, counts_x).welfare
+    wdep = sum(value[r] for r in admitted)
+    wpost = wdep if line else w_post(ep, arrivals, counts, tpd)
+    res = EpochResult(ep.epoch, "EXA" if line else "DEP", wf, wp, wpx, wpost, wdep,
+                      all(f for h in ep.hosts.values() for f in h.export_exact.values()), bracket, solve_s)
+    fail = res.failures.append
+
+    # V-1
+    if wdep > wp + TOL:
+        fail(f"V-1 W_dep {wdep:.6g} > W*(P) {wp:.6g}")
+    if not (wp <= wpx + TOL and wpx <= wf + TOL):
+        fail(f"V-1 W*(P) {wp:.6g} <= W*(P exact) {wpx:.6g} <= W*(F) {wf:.6g} violated")
+    if wpost > wp + TOL:
+        fail(f"V-1 W_post {wpost:.6g} > W*(P) {wp:.6g}")
+    if line and abs(wdep - wp) > TOL:
+        fail(f"V-1 W_EXA {wdep:.6g} != W*(P) {wp:.6g}")
+    g = greedy_flow(bids, counts)
+    if abs(g - wp) > TOL:
+        fail(f"V-1 greedy with flow test {g:.6g} != LP {wp:.6g}")
+    # V-2
+    fam: dict = defaultdict(set)
+    for a in arrivals:
+        for m in a.menu:
+            for b in m.blocks:
+                fam[b].add(m.route_id)
+    if not is_laminar(fam):
+        fail("V-2 leaf family not laminar")
+    if not alloc.integral:
+        fail("V-2 W*(P) LP vertex fractional")
+    # V-6
+    menus = {(a.req_id, m.route_id): m.blocks for a in arrivals for m in a.menu}
+    off = [q for q, r in admitted.items() if (q, r) not in menus]
+    if off:
+        fail(f"V-6 admitted off the logged menu: {sorted(off)}")
+    used = Counter(b for q, r in admitted.items() for b in menus.get((q, r), ()))
+    for b, n in sorted(used.items()):
+        if n > counts.get(b, 0):
+            fail(f"V-6 block {b[0]}/{b[1]} admitted {n} > count {counts.get(b, 0)}")
+    if admitted and w_star_f(arrivals, ep.hosts, tpd, fixed=admitted)[0] is None:
+        fail("V-6 admitted mix does not pack on the tick residuals")
+    for b, n in counts.items():
+        if n > counts_x[b]:
+            fail(f"V-6 block {b[0]}/{b[1]} count {n} above the exact count {counts_x[b]}")
+    return res
+
+
+SUMMED = ("w_f", "w_p", "w_p_exact", "w_post", "w_dep", "exposure", "inner", "certification", "rule", "staleness")
+
+
+def replay_run(run_dir, tokens_per_demand: float, time_limit_s: float | None = None):
+    """(per-epoch results, run totals)."""
+    results = [replay_epoch(ep, tokens_per_demand, time_limit_s) for ep in load_epochs(run_dir)]
+    totals = {k: sum(getattr(r, k) for r in results) for k in SUMMED}
+    totals.update(
+        epochs=len(results), epochs_failed=sum(bool(r.failures) for r in results),
+        gate_failures=dict(Counter(f.split()[0] for r in results for f in r.failures)),
+        fallback_epochs=sum(not r.export_exact for r in results), w_f_brackets=sum(r.w_f_bracket for r in results),
+        w_f_solve_s_median=statistics.median([r.w_f_solve_s for r in results]) if results else 0.0)
+    return results, totals
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("run_dir")
+    p.add_argument("--tokens-per-demand", type=float, required=True)
+    p.add_argument("--time-limit-s", type=float, default=None, help="W*(F) cap per epoch (LP bracket beyond)")
+    a = p.parse_args(argv)
+    results, totals = replay_run(a.run_dir, a.tokens_per_demand, a.time_limit_s)
+    for r in results:
+        for f in r.failures:
+            print(f"epoch {r.epoch}: {f}")
+    print(json.dumps(totals, indent=1, sort_keys=True))
+    return 1 if totals["epochs_failed"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

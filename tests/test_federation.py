@@ -1,9 +1,8 @@
-"""Unit tests for federation modules (summary, routing, integrator)."""
+"""Unit tests for federation modules (summary, routing); the v1 integrator is pinned in test_v1_integrator."""
 
 import numpy as np
 import pytest
 
-from src.federation.integrator import ExecutionUnit, compute_composite_capacity, register_pipeline_type
 from src.federation.routing import (
     GovernanceConstraints,
     apply_governance_filter,
@@ -139,29 +138,3 @@ def test_governance_filter_passes():
     assert "domain-B" in domain_ids
     assert "domain-C" in domain_ids
     assert "domain-D" not in domain_ids
-
-
-# ---------------------------------------------------------------------------
-# test_composite_capacity
-# ---------------------------------------------------------------------------
-
-def test_composite_capacity():
-    # Register a simple 2-stage pipeline type for testing
-    register_pipeline_type("test_pipe", ["stage_a", "stage_b"])
-
-    # ExecutionUnit from placement uses (node_id, domain_id, slice_id, capacity, current_load).
-    # The integrator's _node_supports_stage() returns True for all stages by default,
-    # so composite capacity = min over stages of sum of residual capacities.
-    nodes = [
-        ExecutionUnit("u0", domain_id="d1", slice_id="s1", capacity=10.0, current_load=2.0),
-        ExecutionUnit("u1", domain_id="d1", slice_id="s1", capacity=8.0, current_load=1.0),
-        ExecutionUnit("u2", domain_id="d1", slice_id="s1", capacity=6.0, current_load=0.0),
-    ]
-
-    capacity = compute_composite_capacity(nodes, "test_pipe")
-
-    # All nodes support all stages (homogeneous assumption):
-    # stage_a available: u0=8 + u1=7 + u2=6 = 21
-    # stage_b available: u0=8 + u1=7 + u2=6 = 21
-    # composite = min(21, 21) = 21
-    assert abs(capacity - 21.0) < 1e-6

@@ -73,6 +73,7 @@ class Arrival:
     menu: list[MenuEntry]  # admissible routes at the tick-k snapshot
     parent_id: Optional[str] = None
     deadline_orig_ms: Optional[float] = None  # EXA: the offered deadline; deadline_ms is then the remaining one
+    t_arrival: Optional[float] = None  # host clock at arrival: the replay's arrival order across ingresses
 
 
 @dataclass(frozen=True)

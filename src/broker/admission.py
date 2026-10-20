@@ -176,7 +176,7 @@ class DomainHost:
         uncapped = view.menu(request, admissible_routes(request, self.topology, gov0=True, fed0=fed0))
         arrival = Arrival(request.req_id, request.agent_id, request.template, request.origin, request.value,
                           request.deadline_ms, request.sovereign, [MenuEntry(route_id(r), r.blocks) for r in menu],
-                          getattr(request, "parent_id", None))
+                          getattr(request, "parent_id", None), t_arrival=self.now())
         route, why = (allocator or PostedAllocator()).choose(request, menu, view, uncapped)
         if route is not None:
             dag = TEMPLATES[request.template]()
@@ -307,7 +307,7 @@ async def exact_clear(epoch: int, held: list[HeldArrival], hosts: Mapping[str, D
         menu = view.menu(r, admissible_routes(r, topology, gov0=gov0, fed0=fed0))
         arrivals.append(Arrival(r.req_id, r.agent_id, r.template, r.origin, r.value, r.deadline_ms, r.sovereign,
                                 [MenuEntry(route_id(x), x.blocks) for x in menu], getattr(r, "parent_id", None),
-                                h.request.deadline_ms))
+                                h.request.deadline_ms, h.t_arrival))
         bids.append(exact.Bid(r.req_id, r.agent_id, r.value, tuple(menu)))
         if not menu:
             uncapped = view.menu(r, admissible_routes(r, topology, gov0=True, fed0=fed0))

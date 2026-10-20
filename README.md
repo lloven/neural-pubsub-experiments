@@ -72,7 +72,6 @@ src/
     summary.py              #   SubscriptionSummary dataclass (Eq. 7)
     propagation.py          #   Periodic summary exchange between peers
     routing.py              #   Cross-domain routing protocol (Section 4.2.3)
-    integrator.py           #   Composite max-flow capacity (Eq. 8)
   broker/                   # Neural broker = router_core + federation + HTTP API
     models.py               #   Shared Pydantic models + dataclasses (PublishRequest, WorkerInfo, etc.)
     base.py                 #   BaseBroker ABC: shared endpoints, DAG factory, ready-stage dispatch
