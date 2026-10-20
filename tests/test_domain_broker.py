@@ -311,7 +311,7 @@ def test_stage_csv_rows_per_host(tmp_path):
         with open(tmp_path / f"stages-{d}.csv") as f:
             r = csv.DictReader(f)
             assert r.fieldnames == STAGE_COLUMNS
-            rows[d] = list(r)
+            rows[d] = [x for x in r if x["backend"] != "device"]  # DU rows: test_du_device_stages_write_stage_rows
     seg = {t: routes.tier_segments(routes.TEMPLATES[t]()) for t in ("cqi_chain", "ran_entangled")}
     assert sorted(x["stage"] for x in rows["E1"]) == sorted(seg["cqi_chain"]["edge"])
     assert sorted(x["stage"] for x in rows["C"]) == sorted(seg["cqi_chain"]["cloud"])
@@ -671,3 +671,36 @@ def test_v5_holds_on_a_cqi_only_run(tmp_path):
     assert totals["epochs_failed"] == 0
     v5 = gates.v5(tmp_path, results)
     assert v5["epochs"] >= 8 and v5["failures"] == [] and v5["single_template_other_recipes"]["epochs"] == 0
+
+
+def test_du_device_stages_write_stage_rows(tmp_path):
+    """12-PLAN V15 ruling 3: the origin's DU stages (device executor, off-market) write stage rows like every stage,
+    so V-7's device clause is checkable from the logs."""
+    import csv
+
+    from scripts.replay import gates
+
+    async def go():
+        fed = Fed(tmp_path)
+        await fed.start()
+        await fed.tick(0)
+        assert (await fed.submit(offered("r1", template="anomaly_sp", origin="E2")))["decision"]["route_id"]
+        await fed.drain()
+        await fed.close()
+
+    asyncio.run(go())
+    dag = routes.TEMPLATES["anomaly_sp"]()
+    du = sorted(s.id for s in dag.stages.values() if routes.stage_class(s) == "device")
+    assert du
+    with open(tmp_path / "stages-E2.csv") as f:
+        rows = [x for x in csv.DictReader(f) if x["stage"] in du]
+    assert sorted(x["stage"] for x in rows) == du
+    for x in rows:
+        assert (x["pipeline"], x["domain"], x["vm"], x["backend"], x["model_sha256"], x["success"]) == (
+            "r1", "E2", "vm2", "device", "", "True")
+        assert float(x["service_ms"]) >= 0 and float(x["queue_ms"]) == 0.0 and x["epoch"] == "0"
+    got = gates.v7(tmp_path, ROOT_MODELS)
+    assert got["rows"]["device"] == len(du) and not [f for f in got["failures"] if "(device)" in f]
+
+
+ROOT_MODELS = __import__("pathlib").Path(__file__).resolve().parents[1] / "deploy" / "local" / "models.yaml"

@@ -905,8 +905,13 @@ class DomainBroker:
         p = self.pipelines[req_id]
         segs = list(p.segments)
         if segs and segs[0][0] == "local":  # DU stages on the origin's device executor, off-market
+            rows = {}
             for s in segs.pop(0)[1]:
+                t0 = self.now()
                 await asyncio.sleep(s.computational_demand * self.config.device_s_per_demand)
+                rows[s.id] = {"vm": self.config.vms[0], "backend": "device", "t_dispatch": t0,
+                              "ms": (self.now() - t0) * 1000.0, "success": True}
+            self._write_stage_rows(req_id, rows)  # a stage row like every stage's (V-7 device clause)
         msg = {"req_id": req_id, "origin": self.domain, "edges": p.edges, "stage_vms": stage_vms,
                "segments": [[d, [dataclasses.asdict(s) for s in st]] for d, st in segs]}
         if isinstance(p.item, adm.Fragment):
@@ -1074,11 +1079,14 @@ class DomainBroker:
         await self._forward(msg)
 
     def _write_stages(self, run: SegmentRun) -> None:
+        self._write_stage_rows(run.req_id, run.rows)
+
+    def _write_stage_rows(self, req_id: str, stage_rows: Mapping[str, Mapping]) -> None:
         """One ``stages-<domain>.csv`` row per stage that reported a result (V4c item 4)."""
         if self.config.run_dir is None:
             return
-        rows = [stage_row(run.req_id, sid, self.domain, r, self.config.clock.index(r["t_dispatch"]))
-                for sid, r in run.rows.items() if "ms" in r]
+        rows = [stage_row(req_id, sid, self.domain, r, self.config.clock.index(r["t_dispatch"]))
+                for sid, r in stage_rows.items() if "ms" in r]
         cols = STAGE_COLUMNS
         if self.flags.sl:  # every SL record is labelled (15 section 3.3)
             cols = (*cols, "outside_proved_region")
