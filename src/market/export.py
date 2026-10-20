@@ -341,14 +341,24 @@ def domain_export(domain: str, topology: Topology, capacity: Mapping[str, float]
 def domain_export_flagged(domain: str, topology: Topology, capacity: Mapping[str, float], ledger: CommittedWork,
                           recipes: Mapping[Block, list[Counter]], table: ServiceTable,
                           weights: tuple[float, float] = (1.0, 1.0), max_mixes: int = 2000,
-                          time_budget_s: float | None = None) -> tuple[dict[Block, int], dict[Block, bool]]:
-    """(counts, exact) per block; edge counts are closed forms (always exact)."""
+                          time_budget_s: float | None = None,
+                          held: Mapping[Block, int] | None = None) -> tuple[dict[Block, int], dict[Block, bool]]:
+    """(counts, exact) per block; edge counts are closed forms (always exact).
+
+    ``held``: open holds per block carried over the tick (each takes a unit of this epoch's budget). An edge
+    splits the residual left after their recipe work (at the block's largest recipe) and adds them back, so the
+    F2 box covers them; a cloud count already covers any mix of its N pipelines, held ones included.
+    """
+    held = held or {}
     if domain in topology.edges:
         vm = topology.edges[domain].vm
         r = residuals({vm: capacity[vm]}, ledger)[vm]
         cb = [recipe_seconds(x, table[vm]) for x in recipes.get((domain, "cb"), [])]
         eo = [recipe_seconds(x, table[vm]) for x in recipes.get((domain, "eo"), [])]
+        h_cb, h_eo = held.get((domain, "cb"), 0), held.get((domain, "eo"), 0)
+        r -= h_cb * max(cb, default=0.0) + h_eo * max(eo, default=0.0)
         n_cb, n_eo = split_export(r, cb, eo, weights)
+        n_cb, n_eo = n_cb + h_cb, n_eo + h_eo
         log.info("export %s residual_s=%.3f weights=%s cb=%d eo=%d", domain, r, weights, n_cb, n_eo)
         return {(domain, "cb"): n_cb, (domain, "eo"): n_eo}, {(domain, "cb"): True, (domain, "eo"): True}
     vms = topology.clouds[domain].vms

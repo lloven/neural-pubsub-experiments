@@ -326,3 +326,28 @@ def test_server_is_work_conserving():
     idle = sum(e["idle_queued_s"] for e in m["epochs"])
     assert m["max_concurrency"] == 1 and busy >= 0.4
     assert idle <= 0.02 * busy, (idle, busy)
+
+
+def test_a_hold_carried_over_a_tick_is_in_that_ticks_export():
+    """G-c (v2-smoke-4, DEP at E1): an eo hold taken under tag k and committed after tick k + 1 takes a unit of
+    epoch k + 1's budget, but the F2 split at k + 1 gave every unit of the residual to cb, so the epoch committed
+    more than C_v - O_v(k + 1). The tick now splits the residual left after its carried holds' recipe work."""
+    clock, table = Clock(), _table()
+    rec = export.block_recipes(TOPO, routes.TEMPLATES, TPD)
+    seg = {t: routes.tier_segments(routes.TEMPLATES[t]())["edge"] for t in ("cqi_chain", "ran_entangled")}
+    stages = {t: [routes.TEMPLATES[t]().get_stage(s) for s in ids] for t, ids in seg.items()}
+    a = {t: sum(table["vm1"][export.stage_key(s, TPD)] for s in ss if routes.stage_class(s) == "model")
+         for t, ss in stages.items()}
+    cap = {"vm1": a["ran_entangled"] + 2.5 * a["cqi_chain"]}
+    h = adm.DomainHost("E1", TOPO, cap, table, rec, tokens_per_demand=TPD, now=clock)
+    h.tick(0)
+    held, why = h.reserve(("E1", "eo"), "x", 0)
+    assert held is not None, why
+    h.tick(1, weights=(1.0, 0.0))  # this epoch's offered mix was all cloud-bound
+    o_tick = h.work.outstanding("vm1")
+    assert h.commit(held, stages["ran_entangled"]) is not None  # the carried hold commits in epoch 1
+    i = 0
+    while (hid := h.reserve(("E1", "cb"), f"p{i}", 1)[0]) is not None:
+        h.commit(hid, stages["cqi_chain"])
+        i += 1
+    assert i >= 1 and o_tick + _epoch_commits(h)["vm1"] <= cap["vm1"] + 1e-9, (i, o_tick, _epoch_commits(h), cap)

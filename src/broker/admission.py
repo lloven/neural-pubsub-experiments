@@ -46,6 +46,7 @@ import asyncio
 import dataclasses
 import itertools
 import time
+from collections import Counter
 from dataclasses import dataclass
 from typing import Callable, Mapping
 
@@ -234,8 +235,9 @@ class DomainHost:
         for b, rs in block_recipes(self.topology, {}, self.tpd, [(f.route, f.stages) for f in fragments]).items():
             if b in self.blocks:
                 recipes[b] = recipes.get(b, []) + [r for r in rs if r not in recipes.get(b, [])]
+        held = Counter(h.block for h in self._holds.values() if h.placed is None) if not self.flags.led0 else {}
         counts, exact = domain_export_flagged(self.domain, self.topology, self.capacity, self.work, recipes,
-                                              self._s, weights, time_budget_s=self.count_budget_s)
+                                              self._s, weights, time_budget_s=self.count_budget_s, held=held)
         used = {b: len(self.live[b]) for b in self.blocks}
         full = {b: used[b] + counts[b] for b in self.blocks}  # the export is net of committed work (R-4)
         reserve = {b: unit_cost(recipes.get(b, []), self._s, self.vms) for b in self.blocks}  # g = 1 at u = 0
