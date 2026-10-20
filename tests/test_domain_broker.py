@@ -430,3 +430,32 @@ def test_batched_reply_waits_for_the_decision_and_its_admission_time(arm):
     assert held["status"] == "held"
     assert reply["status"] == "decided" and reply["decision"]["req_id"] == "r1"
     assert reply["decision"]["route_id"] and reply["t_admit"] == pytest.approx(1002.0)  # tick 1 of the fake clock
+
+
+def test_decision_spanning_a_tick_is_logged_in_its_tag_epoch(tmp_path):
+    """The origin ticks while one of its admissions is in flight (C commits after both ticked): the decision is
+    written to the line of the epoch whose tag it reserved under, which the replay checks it against."""
+    async def go():
+        fed = Fed(tmp_path, workers=())
+        await fed.start()
+        await fed.tick(0)
+        loop = asyncio.get_running_loop()
+        e1, c = fed.brokers["E1"], fed.brokers["C"]
+        plain = c.domain_host.commit
+
+        def commit_late(hid, stages):  # runs in C's market thread
+            fed.clock.t = 1000.3  # inside the holds' 0.5 s ttl (the hosts take the epoch index from the tick)
+            c.domain_host.tick(1)
+            asyncio.run_coroutine_threadsafe(e1.epoch_tick(1), loop).result(5)
+            return plain(hid, stages)
+
+        c.domain_host.commit = commit_late
+        d = (await fed.submit(offered("r1")))["decision"]
+        assert d["route_id"] == "cqi_chain/E1/E1/cb"
+        await fed.tick(2)
+        await fed.close()
+
+    asyncio.run(go())
+    lines = {r.epoch: r for r in read_epochs(tmp_path / "epochs-E1.jsonl")}
+    assert [x.req_id for x in lines[0].decisions] == ["r1"] and not lines[1].decisions
+    assert [a.req_id for a in lines[0].arrivals] == ["r1"]

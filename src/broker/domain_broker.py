@@ -415,6 +415,8 @@ class DomainBroker:
         self._log = EpochLog(c.run_dir, c.domain) if c.run_dir is not None else None
         self._exa_log = EpochLog(c.run_dir, "exa") if c.run_dir is not None and c.role == "cloud" else None
         self._rec: Optional[EpochRecord] = None
+        self._inflight: dict[int, int] = {}  # id(record) -> posted decisions in flight on it
+        self._unwritten: dict[int, EpochRecord] = {}  # closed records waiting for those decisions
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._tasks: set = set()
         # origin edge
@@ -486,7 +488,10 @@ class DomainBroker:
     def close_record(self) -> None:
         """Write the open epoch's line (at the next tick, or at shutdown)."""
         if self._rec is not None and self._log is not None:
-            self._log.write(self._rec)
+            if self._inflight.get(id(self._rec)):  # written when its last in-flight decision is logged
+                self._unwritten[id(self._rec)] = self._rec
+            else:
+                self._log.write(self._rec)
         self._rec = None
 
     async def epoch_tick(self, k: int) -> EpochRecord:
@@ -621,12 +626,29 @@ class DomainBroker:
         t = self.now()
         return {d: 1000 * (t - p.t_tick) for d, p in self.peers.items() if p.t_tick is not None}
 
-    def _log_decision(self, arrival, decision) -> None:
-        if self._rec is None:
+    def _begin(self) -> Optional[EpochRecord]:
+        """A posted decision starts: it belongs to the open epoch's line, even if the broker ticks meanwhile."""
+        rec = self._rec
+        if rec is not None:
+            self._inflight[id(rec)] = self._inflight.get(id(rec), 0) + 1
+        return rec
+
+    def _end(self, rec: Optional[EpochRecord]) -> None:
+        if rec is None:
             return
-        self._rec.arrivals.append(arrival)
-        self._rec.decisions.append(decision)
-        ages = self._rec.peer_export_age_ms
+        n = self._inflight.pop(id(rec)) - 1
+        if n:
+            self._inflight[id(rec)] = n
+        elif id(rec) in self._unwritten:  # its epoch closed while the decision was in flight
+            self._log.write(self._unwritten.pop(id(rec)))
+
+    def _log_decision(self, arrival, decision, rec: Optional[EpochRecord] = None) -> None:
+        rec = rec or self._rec
+        if rec is None:
+            return
+        rec.arrivals.append(arrival)
+        rec.decisions.append(decision)
+        ages = rec.peer_export_age_ms
         for d, a in decision.peer_export_age_ms.items():
             ages[d] = max(ages.get(d, a), a)
 
@@ -635,8 +657,12 @@ class DomainBroker:
         return arrival, dataclasses.replace(d, peer_export_age_ms=self.peer_ages_ms())
 
     async def _decide(self, item):
-        arrival, d = await self._thread(self._admit_sync, item)
-        self._log_decision(arrival, d)
+        rec = self._begin()
+        try:
+            arrival, d = await self._thread(self._admit_sync, item)
+            self._log_decision(arrival, d, rec)
+        finally:
+            self._end(rec)
         if d.route_id is not None:
             route = item.route if isinstance(item, adm.Fragment) else route_of(d.route_id, self.topology)
             self._launch(item, route, d.stage_vms)
@@ -665,9 +691,13 @@ class DomainBroker:
 
     async def _decide_sl(self, req):
         """SL at the origin edge: plan stage items on the tick snapshot, reserve them atomically, launch."""
-        arrival, d, plan = await self._thread(self._admit_sl_sync, req)
-        d = dataclasses.replace(d, peer_export_age_ms=self.peer_ages_ms())
-        self._log_decision(arrival, d)
+        rec = self._begin()
+        try:
+            arrival, d, plan = await self._thread(self._admit_sl_sync, req)
+            d = dataclasses.replace(d, peer_export_age_ms=self.peer_ages_ms())
+            self._log_decision(arrival, d, rec)
+        finally:
+            self._end(rec)
         if d.route_id is not None:
             dag = TEMPLATES[req.template]()
             local = [dag.get_stage(s) for s, x in plan.stage_domain.items() if x == "local"]
