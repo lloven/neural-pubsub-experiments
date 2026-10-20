@@ -4,17 +4,35 @@ V-5: zero exposure loss (W*(F) - W*(P)) on every epoch whose arrivals are one te
 whose blocks carry one recipe each; vacuous otherwise. V-7 (per stage class): every DU stage reports ``device``,
 every ``data_collect`` stage ``light``, every model stage ``endpoint`` with the sha256 that models.yaml pins
 for its stage type. The image digest and the in-image preflight parts of V-7 are deployment checks, not here.
+
+R-1 (planning/16 section 2 item 5), replacing V-8, one check per assumption,
+per epoch and VM, on the inference servers' ``/metrics`` (``inference-metrics.json``) and the logs:
+
+- G-a (A0): busy thread-seconds at most P*_v Delta, concurrency at most P*_v, and the pool sized to C_v / Delta.
+- G-b (A2): realised mean service time per (VM, stage type) at most 1.1 x the recipe's (V-8's drift rule);
+  below it the export is conservative (exposure), reported, not gated.
+- G-c (A4): the host's O_v at each tick equals O_v recomputed from its logged ledger events, whose commits
+  match the decisions' stage VMs and the tick's recipe seconds and whose completions match stage-log rows;
+  and O_v(k) plus the work committed in epoch k is at most C_v.
+- G-d (A1): thread-seconds idle while a call waited for a thread at most 1% of P*_v Delta.
+- ``recipe_fit``: every recipe at most P*_v Delta and every model stage at most Delta on each VM of its block
+  (``test_every_admissible_recipe_fits_one_epoch``; a failure replaces 11b's bench stop condition).
+
+``python -m scripts.replay.gates RUN_DIR`` prints the per-run report (``report``).
 """
 
 from __future__ import annotations
 
+import argparse
 import csv
-from collections import Counter
+import json
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from src.inference.server import load_models_yaml
+from src.market.export import recipe_seconds, stage_key
 from src.market.routes import TEMPLATES, stage_class
-from src.measurement.epoch_log import read_run
+from src.measurement.epoch_log import read_manifest, read_run
 
 TOL = 1e-6
 
@@ -74,3 +92,222 @@ def v7(run_dir, models_yaml) -> dict:
                 elif cls == "model" and row["model_sha256"] != models.sha256_for(s.stage_type):
                     fail.append(f"V-7 {key} ({s.stage_type}) sha256 {row['model_sha256'][:12]} != pinned")
     return {"failures": fail, "rows": dict(rows)}
+
+
+# ---------------------------------------------------------------- R-1: G-a .. G-d
+
+DRIFT = 0.10  # G-b: V-8's drift rule
+IDLE_SHARE = 0.01  # G-d
+CENTRAL_ARMS = ("b1_v2", "rr_global", "b1_continuous")  # the placer's own ledger: no host ledger events
+
+
+def _stage_rows(run_dir) -> list[dict]:
+    out = []
+    for path in sorted(Path(run_dir).glob("stages-*.csv")):
+        with path.open() as f:
+            out.extend(csv.DictReader(f))
+    return out
+
+
+def g_a(metrics, capacity_s=None, k0: int | None = None) -> dict:
+    """``metrics``: server name (its VM) -> ``/metrics``; ``capacity_s``: the logged C_v per VM, if known."""
+    fail, n, share = [], 0, 0.0
+    for name, m in sorted(metrics.items()):
+        p, d = m["p"], m["epoch_s"]
+        if m["max_concurrency"] > p:
+            fail.append(f"G-a {name} concurrency {m['max_concurrency']} > P* {p}")
+        c = (capacity_s or {}).get(name)
+        if c is not None and abs(p * d - c) > 1e-6 * max(1.0, c):
+            fail.append(f"G-a {name} pool P* x Delta {p * d:g} != C_v {c:g}")
+        for e in m["epochs"]:
+            if k0 is not None and e["k"] < k0:
+                continue
+            n += 1
+            share = max(share, e["busy_s"] / (p * d))
+            if e["busy_s"] > p * d * (1 + 1e-6):
+                fail.append(f"G-a {name} epoch {e['k']} busy {e['busy_s']:.4g} s > P* x Delta {p * d:.4g} s")
+    return {"epochs": n, "failures": fail, "max_busy_share": share}
+
+
+def g_d(metrics, k0: int | None = None) -> dict:
+    fail, n, worst = [], 0, 0.0
+    for name, m in sorted(metrics.items()):
+        cap = m["p"] * m["epoch_s"]
+        for e in m["epochs"]:
+            if k0 is not None and e["k"] < k0:
+                continue
+            n += 1
+            idle = e.get("idle_queued_s", 0.0)
+            worst = max(worst, idle / cap)
+            if idle > IDLE_SHARE * cap + 1e-12:
+                fail.append(f"G-d {name} epoch {e['k']} idle while queued {idle:g} s > 1% of P* x Delta "
+                            f"({IDLE_SHARE * cap:g} s)")
+    return {"epochs": n, "failures": fail, "max_idle_queued_share": worst}
+
+
+def _tables(run_dir) -> dict:
+    """domain -> sorted [(epoch, service table)] of its tick lines."""
+    out = defaultdict(list)
+    for r in read_run(run_dir):
+        if r.domain != "exa" and r.service_s:
+            out[r.domain].append((r.epoch, r.service_s))
+    return out
+
+
+def _table_at(tables, domain: str, epoch: int):
+    """The service table of the domain's latest tick at or before ``epoch`` (its first if none)."""
+    ts = tables.get(domain) or []
+    best = [t for k, t in ts if k <= epoch]
+    return best[-1] if best else (ts[0][1] if ts else {})
+
+
+def g_b(run_dir, tpd: float) -> dict:
+    stages, tables = _stages(run_dir), _tables(run_dir)
+    real, want, n = Counter(), Counter(), Counter()
+    for row in _stage_rows(run_dir):
+        s = stages.get((row["pipeline"], row["stage"]))
+        if row.get("backend") != "endpoint" or s is None or str(row.get("success")) != "True":
+            continue
+        t = _table_at(tables, row["domain"], int(row["epoch"])).get(row["vm"], {})
+        k = stage_key(s, tpd)
+        if k not in t:
+            continue
+        g = f"{row['vm']}/{s.stage_type}"
+        real[g] += float(row["service_ms"]) / 1000
+        want[g] += t[k]
+        n[g] += 1
+    ratio = {g: real[g] / want[g] for g in want if want[g] > 0}
+    fail = [f"G-b {g} realised mean {real[g] / n[g]:.4g} s > {1 + DRIFT:g} x recipe {want[g] / n[g]:.4g} s "
+            f"(ratio {r:.3f})" for g, r in sorted(ratio.items()) if r > 1 + DRIFT + 1e-9]
+    return {"ratio": ratio, "rows": dict(n), "failures": fail}
+
+
+def g_c(run_dir, tpd: float) -> dict:
+    recs = read_run(run_dir)
+    stages = _stages(run_dir)
+    done = {(r["domain"], r["pipeline"], r["stage"]) for r in _stage_rows(run_dir) if str(r.get("success")) == "True"}
+    vms_of = {}
+    for r in recs:
+        for d in r.decisions:
+            if d.route_id is not None:
+                vms_of.setdefault(d.req_id, {}).update(d.stage_vms)
+    fail, checks = [], 0
+    by_dom = defaultdict(list)
+    for r in recs:
+        if r.domain != "exa" and r.control.get("arm") not in CENTRAL_ARMS:
+            by_dom[r.domain].append(r)
+    for dom, lines in sorted(by_dom.items()):
+        open_: dict[tuple, tuple] = {}
+        prev = None
+        for line in lines:  # a line's events happened after the previous tick and before this one
+            admitted = Counter()
+            for e in line.ledger:
+                rid = e["req_id"]
+                if e["op"] in ("commit", "uncommit"):
+                    sign = 1 if e["op"] == "commit" else -1
+                    for sid, (vm, sec) in e["stages"].items():
+                        admitted[vm] += sign * sec
+                        if sign < 0:
+                            open_.pop((rid, sid), None)
+                            continue
+                        open_[(rid, sid)] = (vm, sec)
+                        dv = vms_of.get(rid, {}).get(sid)
+                        if dv is not None and dv != vm:
+                            fail.append(f"G-c {dom} {rid}/{sid} committed at {vm}, its decision says {dv}")
+                        st = stages.get((rid, sid))
+                        want = (prev.service_s.get(vm, {}).get(stage_key(st, tpd)) if prev is not None and st
+                                else None)
+                        if want is not None and abs(want - sec) > 1e-9:
+                            fail.append(f"G-c {dom} {rid}/{sid} committed {sec:.6g} s != recipe {want:.6g} s at {vm}")
+                elif e["op"] in ("complete", "revoke"):
+                    open_.pop((rid, e["stage_id"]), None)
+                    if e["op"] == "complete" and (dom, rid, e["stage_id"]) not in done:
+                        fail.append(f"G-c {dom} {rid}/{e['stage_id']} completed with no stage row")
+                elif e["op"] == "release":
+                    for key in [x for x in open_ if x[0] == rid]:
+                        del open_[key]
+            if prev is not None:  # the work committed in epoch prev.epoch on top of O_v at its tick
+                for v, c in prev.capacity_s.items():
+                    x = prev.outstanding_s.get(v, 0.0) + admitted[v]
+                    if x > c + 1e-6:
+                        fail.append(f"G-c {dom} epoch {prev.epoch} {v} O_v plus admitted {x:.6g} > C_v {c:.6g}")
+            for v, logged in line.outstanding_s.items():
+                checks += 1
+                got = sum(sec for vm, sec in open_.values() if vm == v)
+                if abs(got - logged) > 1e-6:
+                    fail.append(f"G-c {dom} epoch {line.epoch} {v} O_v {logged:.6g} != recomputed {got:.6g}")
+            prev = line
+    return {"checks": checks, "failures": fail}
+
+
+def recipe_fit(topology, capacity_s, table, recipes, delta: float) -> list[str]:
+    """Every recipe at most C_v = P*_v Delta and every model stage at most Delta on each VM of its block."""
+    fail = []
+    for block, recs in sorted(recipes.items()):
+        d = block[0]
+        vms = (topology.edges[d].vm,) if d in topology.edges else tuple(topology.clouds[d].vms)
+        for rec in recs:
+            for v in vms:
+                a = recipe_seconds(rec, table[v])
+                if a > capacity_s[v] + 1e-9:
+                    fail.append(f"R-1 fit {d}/{block[1]} recipe {a:.4g} s exceeds C_v {capacity_s[v]:.4g} s at {v}")
+                for k in rec:
+                    if table[v][k] > delta + 1e-9:
+                        fail.append(f"R-1 fit {d}/{block[1]} stage {k[0]}:{k[1]} {table[v][k]:.4g} s > "
+                                    f"Delta {delta:g} at {v}")
+    return sorted(set(fail))
+
+
+def report(run_dir, tpd: float | None = None, k0: int | None = None, topology=None) -> dict:
+    """The run's R-1 gates (G-a, G-d need ``inference-metrics.json``; n/a without it) and ``recipe_fit`` on its
+    first tick line per domain."""
+    from src.market.routes import load_topology
+
+    run_dir = Path(run_dir)
+    tpd = tpd if tpd is not None else read_manifest(run_dir).get("tokens_per_demand")
+    if tpd is None:
+        raise ValueError(f"{run_dir}: no tokens_per_demand in the run manifest and none given")
+    recs = [r for r in read_run(run_dir) if r.domain != "exa"]
+    cap = {v: c for r in recs for v, c in r.capacity_s.items()}
+    mpath = run_dir / "inference-metrics.json"
+    metrics = json.loads(mpath.read_text()) if mpath.exists() else None
+    out = {"G-b": g_b(run_dir, tpd), "G-c": g_c(run_dir, tpd)}
+    if metrics:
+        out["G-a"] = g_a(metrics, capacity_s=cap if set(metrics) <= set(cap) else None, k0=k0)
+        out["G-d"] = g_d(metrics, k0=k0)
+    else:
+        out["G-a"] = out["G-d"] = "n/a (no inference-metrics.json)"
+    topology = topology or load_topology(Path(__file__).resolve().parents[2] / "deploy" / "topology.yaml")
+    first = {}
+    for r in recs:
+        first.setdefault(r.domain, r)
+    fit = [f for r in first.values() if r.recipes
+           for f in recipe_fit(topology, r.capacity_s, r.service_s, r.recipes, r.epoch_s)]
+    out["recipe_fit"] = {"failures": fit}
+    rows = _stage_rows(run_dir)  # measurement beside the gate: admission wait against service time per tier
+    by = defaultdict(lambda: [0.0, 0.0, 0])
+    for x in rows:
+        if x.get("backend") == "endpoint":
+            b = by[x["domain"]]
+            b[0] += float(x["queue_ms"])
+            b[1] += float(x["service_ms"])
+            b[2] += 1
+    out["wait_vs_service_ms"] = {d: {"queue_ms_mean": q / n, "service_ms_mean": s / n, "rows": n}
+                                 for d, (q, s, n) in sorted(by.items())}
+    out["failures"] = sum(len(v["failures"]) for v in out.values() if isinstance(v, dict) and "failures" in v)
+    return out
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="R-1 gates G-a..G-d and recipe fit for one run directory")
+    ap.add_argument("run_dir")
+    ap.add_argument("--tokens-per-demand", type=float, default=None)
+    ap.add_argument("--k0", type=int, default=None, help="first measured epoch (warm-up excluded from G-a, G-d)")
+    a = ap.parse_args(argv)
+    rep = report(a.run_dir, a.tokens_per_demand, a.k0)
+    print(json.dumps(rep, indent=1, default=str))
+    return 1 if rep["failures"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,301 @@
+"""R-1 acceptance (planning/16 section 2 items 4-5; 11b row 9).
+
+Capacity is thread-seconds: C_v = P*_v x Delta per VM, the ledger O_v carries committed, unserved model-stage work
+(upstream stages included), and the inference server runs at most P*_v calls. Three tests replace 11b row 9's pair:
+
+- ``test_committed_work_within_epoch_thread_seconds``: a fuzz over the workload's model-stage mix, arrival orders,
+  completions, revocations, appends and releases across epochs; at every tick O_v <= C_v, after every admission
+  O_v(tick) plus the epoch's committed work <= C_v on every VM, and gate G-c closes the ledger from the logs.
+- ``test_server_concurrency_never_exceeds_p_star``: a pool of P* threads, calls of the workload's stage mix beyond
+  it queue, the counter read back through ``/metrics`` passes G-a.
+- ``test_every_admissible_recipe_fits_one_epoch``: every recipe at most P*_v Delta, every model stage at most Delta.
+
+The gate checks G-a..G-d (scripts/replay/gates.py) are tested on synthetic inputs below.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+import dataclasses
+import json
+import random
+import threading
+import time
+from collections import Counter, defaultdict
+from pathlib import Path
+
+import pytest
+
+from scripts.replay import gates
+from src.broker import admission as adm
+from src.broker.domain_broker import STAGE_COLUMNS
+from src.inference import server as srv
+from src.market import export, routes
+from src.measurement.epoch_log import Arrival, EpochLog, EpochRecord, read_run
+from tests.test_dynamic_dag import route_of_decision, w5
+from tests.test_export import TPD, _table
+from tests.test_route_admission import RTT, TOPO, Clock
+
+ROOT = Path(__file__).resolve().parents[1]
+CAP = {"vm1": 1.5, "vm2": 1.5, "vm3": 0.4, "vm4": 0.4}  # every domain binds (as test_dynamic_dag.dynamic_run)
+
+
+def _epoch_commits(host) -> Counter:
+    """Thread-seconds committed at each of the host's VMs since its last tick (its ledger events, not yet logged)."""
+    out = Counter()
+    for e in host._ledger:
+        sign = {"commit": 1, "uncommit": -1}.get(e["op"])
+        if sign:
+            for vm, s in e["stages"].values():
+                out[vm] += sign * s
+    return out
+
+
+def _write_stage_rows(run_dir, rows) -> None:
+    for d, xs in rows.items():
+        with (Path(run_dir) / f"stages-{d}.csv").open("w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=STAGE_COLUMNS)
+            w.writeheader()
+            w.writerows(xs)
+
+
+def fuzz_run(run_dir, seed: int, *, epochs: int = 10, per_epoch: int = 10, p_complete: float = 0.15) -> dict:
+    """A DEP run in process under W5 (f = 1) with random arrival order, stage completions and pipeline releases;
+    every in-process check of the R-1 invariant is asserted on the way. Returns event counts."""
+    rng, clock, table = random.Random(seed), Clock(), _table()
+    rec = export.block_recipes(TOPO, routes.TEMPLATES, TPD)
+    hosts = {d: adm.DomainHost(d, TOPO, CAP, table, rec, tokens_per_demand=TPD, now=clock, run_id="t")
+             for d in ("E1", "E2", "C")}
+    for h in hosts.values():
+        h.tick(-1)
+    reqs = w5(adm.epoch_view(hosts, TOPO, table, RTT, TPD), seed=seed, n=2 * epochs * per_epoch)
+    rng.shuffle(reqs)
+    logs = {d: EpochLog(run_dir, d) for d in hosts}
+    rows: dict[str, list] = defaultdict(list)
+    pending, live, stats = [], [], Counter()
+    for k in range(epochs + 1):
+        clock.t = 1000.0 + 2.0 * k
+        due = [f for f in pending if f.epoch == k]
+        recs = {d: h.tick(k, fragments=due) for d, h in hosts.items()}
+        for h in hosts.values():  # at every tick: committed work within one epoch of service
+            for v in h.vms:
+                assert h.work.outstanding(v) <= h.capacity[v] + 1e-9, (k, v)
+        if k == epochs:
+            for d, log in logs.items():
+                log.write(recs[d])
+            break
+        view = adm.epoch_view(hosts, TOPO, table, RTT, TPD)
+        lines = {d: ([], []) for d in hosts}
+        batch = due + [reqs.pop() for _ in range(per_epoch) if reqs]
+        rng.shuffle(batch)
+        for item in batch:
+            clock.t += 0.05
+            req = item.request if isinstance(item, adm.Fragment) else item
+            a, d = hosts[req.origin].admit(item, view, hosts)
+            lines[req.origin][0].append(a)
+            lines[req.origin][1].append(d)
+            for h in hosts.values():  # after every hold: O_v at the tick plus the epoch's commits within C_v
+                got = _epoch_commits(h)
+                for v in h.vms:
+                    assert recs[h.domain].outstanding_s[v] + got[v] <= h.capacity[v] + 1e-9, (k, req.req_id, v)
+            if d.route_id is not None:
+                stats["admitted"] += 1
+                live.append(req.req_id)
+                ev = getattr(req, "event", None)
+                if ev is not None and ev.kind == "revoke":
+                    stats["revoke"] += adm.revoke_stage(hosts, req.req_id, ev.stage_id)
+                elif ev is not None and not isinstance(item, adm.Fragment):
+                    pending.append(adm.append_fragment(ev, route_of_decision(req, d), k, TOPO))
+                    stats["append"] += 1
+            for h in hosts.values():  # stages complete in any order; each completion writes its stage row
+                for rid, st in list(h.work._open.items()):
+                    for sid, (vm, s) in list(st.items()):
+                        if rng.random() < p_complete:
+                            h.complete_stage(rid, sid)
+                            stats["complete"] += 1
+                            rows[h.domain].append({"pipeline": rid, "stage": sid, "domain": h.domain, "vm": vm,
+                                                   "backend": "endpoint", "model_sha256": "", "service_ms": 1000 * s,
+                                                   "queue_ms": 0.0, "epoch": k, "success": True})
+            if live and rng.random() < 0.2:  # a pipeline ends (completion or failure): released everywhere
+                rid = live.pop(rng.randrange(len(live)))
+                for h in hosts.values():
+                    h.release(rid)
+                stats["release"] += 1
+        for d, log in logs.items():
+            log.write(dataclasses.replace(recs[d], arrivals=lines[d][0], decisions=lines[d][1]))
+    _write_stage_rows(run_dir, rows)
+    return stats
+
+
+@pytest.mark.parametrize("seed,per_epoch,p_complete", [(s, 10, 0.15) for s in range(4)] +
+                         [(s, 24, 0.6) for s in range(4, 8)])  # the second set completes most work within the epoch
+def test_committed_work_within_epoch_thread_seconds(tmp_path, seed, per_epoch, p_complete):
+    stats = fuzz_run(tmp_path, seed, per_epoch=per_epoch, p_complete=p_complete)
+    assert min(stats[x] for x in ("admitted", "revoke", "append", "complete", "release")) > 0, stats
+    got = gates.g_c(tmp_path, TPD)
+    assert got["failures"] == [] and got["checks"] >= 3 * 10, got
+
+
+def test_g_c_flags_a_ledger_that_does_not_close(tmp_path):
+    fuzz_run(tmp_path, 0)
+    path = tmp_path / "epochs-C.jsonl"
+    lines = [json.loads(x) for x in path.read_text().splitlines()]
+    lines[4]["outstanding_s"]["vm3"] += 0.05  # the logged O_v drifts from the event and stage-log recomputation
+    path.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    (stages := tmp_path / "stages-E1.csv").write_text(stages.read_text().splitlines()[0] + "\n")  # no E1 rows
+    f = gates.g_c(tmp_path, TPD)["failures"]
+    assert any(x.startswith("G-c C epoch 4 vm3 O_v") for x in f)
+    assert any(x.startswith("G-c E1 ") and "no stage row" in x for x in f)
+
+
+def test_g_c_flags_committed_work_above_capacity(tmp_path):
+    from src.pipeline.dag import Stage
+
+    st = Stage("s1", "predict", 1.0, 0.0, metadata={"domain": "C"})
+    arr = Arrival("r1", "r1", "cqi_chain", "E1", 1.0, 1e6, False, [], stages=(st,))
+    key = export.stage_key(st, TPD)
+    base = dict(run_id="t", domain="C", capacity_s={"vm3": 1.0}, service_s={"vm3": {key: 0.8}})
+    EpochLog(tmp_path, "C").write(EpochRecord(epoch=0, t_tick=0.0, outstanding_s={"vm3": 0.5}, **base))
+    EpochLog(tmp_path, "C").write(EpochRecord(
+        epoch=1, t_tick=2.0, outstanding_s={"vm3": 1.3}, arrivals=[arr], **base,
+        ledger=[{"op": "commit", "req_id": "r1", "t": 1.0, "stages": {"s1": ["vm3", 0.8]}}]))
+    f = gates.g_c(tmp_path, TPD)["failures"]
+    # epoch 0 logged O_v 0.5 that no event explains, and 0.5 + 0.8 > 1.0
+    assert any("epoch 0 vm3 O_v plus admitted" in x for x in f), f
+
+
+# ------------------------------------------------------------------ the server
+
+
+class _MixModel:
+    """Service time grows with n_tokens, as the endpoint's passes do."""
+
+    sha256, max_length, vocab_size = "f" * 64, 512, 100
+
+    def __init__(self):
+        self.live = self.peak = 0
+        self._lock = threading.Lock()
+
+    def decide(self, n_tokens, seed):
+        with self._lock:
+            self.live += 1
+            self.peak = max(self.peak, self.live)
+        time.sleep(0.002 + n_tokens * 2e-5)
+        with self._lock:
+            self.live -= 1
+        return {"label": 0, "probs": [1.0], "n_tokens": n_tokens, "model_sha256": self.sha256, "service_ms": 1.0}
+
+
+def test_server_concurrency_never_exceeds_p_star():
+    from httpx import ASGITransport, AsyncClient
+
+    keys = sorted({export.stage_key(s, TPD) for f in routes.TEMPLATES.values() for s in f().stages.values()
+                   if routes.stage_class(s) == "model"})
+    model, p_star = _MixModel(), 3
+    server = srv.InferenceServer({"m": model}, p=p_star, epoch_s=0.05, epoch_t0=0.0)
+
+    async def main():
+        async with AsyncClient(transport=ASGITransport(app=server.app), base_url="http://t") as c:
+            calls = [c.post("/v1/decide", json={"model": "m", "n_tokens": n, "seed": i})
+                     for i, (_, n) in enumerate(random.Random(1).choices(keys, k=60))]
+            assert all(r.status_code == 200 for r in await asyncio.gather(*calls))
+            return (await c.get("/metrics")).json()
+
+    m = asyncio.run(main())
+    assert model.peak == m["max_concurrency"] == p_star and m["calls"] == 60  # calls beyond P* queued
+    assert all("idle_queued_s" in e for e in m["epochs"])
+    got = gates.g_a({"vm1": m}, capacity_s={"vm1": p_star * 0.05})
+    assert got["failures"] == [] and got["epochs"] == len(m["epochs"]) > 1
+
+
+def test_server_books_idle_threads_while_calls_wait():
+    s = srv.InferenceServer({}, p=3, epoch_s=2.0, epoch_t0=0.0)
+    s._running(+1, 9.0)  # one of three threads busy
+    s._queued(+1, 9.5)  # a call waits while two threads idle (a dispatch gap)
+    s._queued(-1, 10.5)
+    s._running(-1, 11.0)
+    by_k = {e["k"]: e["idle_queued_s"] for e in s.metrics()["epochs"]}
+    assert by_k[4] == pytest.approx(2 * 0.5) and by_k[5] == pytest.approx(2 * 0.5)
+
+
+def test_g_a_and_g_d_on_server_metrics():
+    ep = lambda k, busy, idle: {"k": k, "capacity_thread_s": 4.0, "busy_s": busy, "idle_queued_s": idle}  # noqa: E731
+    ok = {"p": 2, "epoch_s": 2.0, "max_concurrency": 2, "epochs": [ep(0, 3.9, 0.0), ep(1, 4.0, 0.04)]}
+    assert gates.g_a({"vm1": ok}, capacity_s={"vm1": 4.0})["failures"] == []
+    assert gates.g_d({"vm1": ok})["failures"] == []
+    bad = {**ok, "max_concurrency": 3, "epochs": [ep(0, 4.2, 0.05), ep(1, 1.0, 0.0)]}
+    fa = gates.g_a({"vm1": bad}, capacity_s={"vm1": 3.0})["failures"]
+    assert len(fa) == 3  # concurrency above P*, busy above P* Delta, pool not sized to C_v / Delta
+    fd = gates.g_d({"vm1": bad})
+    assert fd["failures"] == ["G-d vm1 epoch 0 idle while queued 0.05 s > 1% of P* x Delta (0.04 s)"]
+    assert gates.g_d({"vm1": bad}, k0=1)["failures"] == []  # warm-up epochs excluded
+
+
+# ------------------------------------------------------------------ recipes and service times
+
+
+def test_every_admissible_recipe_fits_one_epoch():
+    from scripts.local_smoke_v2 import TOKENS_PER_DEMAND, capacity
+    from src.broker.b1_v2 import service_table_from_curves
+    from src.inference.server import load_models_yaml
+
+    vms = ("vm1", "vm2", "vm3", "vm4")
+    paths = {vm: ROOT / "deploy" / "local" / "capacity" / f"{vm}.json" for vm in vms}
+    table = service_table_from_curves(paths, load_models_yaml(ROOT / "deploy" / "local" / "models.yaml").stage_types,
+                                      TOKENS_PER_DEMAND)
+    delta = 0.25  # the laptop's Delta (scripts.local_smoke_v2.EPOCH_S)
+    cap = {vm: capacity(vm)["p_star"] * delta for vm in vms}
+    recipes = export.block_recipes(TOPO, routes.TEMPLATES, TOKENS_PER_DEMAND)
+    assert gates.recipe_fit(TOPO, cap, table, recipes, delta) == []  # the laptop fixtures pass
+    slow = {v: {k: 10 * s for k, s in t.items()} for v, t in table.items()}
+    f = gates.recipe_fit(TOPO, cap, slow, recipes, delta)
+    assert f and all(x.startswith("R-1 fit ") for x in f)
+    tiny = {v: c / 1e3 for v, c in cap.items()}
+    assert any("exceeds C_v" in x for x in gates.recipe_fit(TOPO, tiny, table, recipes, delta))
+
+
+def test_g_b_realised_mean_service_time_within_ten_percent(tmp_path):
+    dag = routes.TEMPLATES["cqi_chain"]()
+    model = [s for s in dag.stages.values() if routes.stage_class(s) == "model" and s.metadata["domain"] == "C"]
+    keys = {s.id: export.stage_key(s, TPD) for s in model}
+    table = {"vm3": {k: 0.1 for k in keys.values()}}
+    arr = Arrival("r1", "r1", "cqi_chain", "E1", 1.0, 1e6, False, [])
+    EpochLog(tmp_path, "C").write(EpochRecord("t", "C", 0, 0.0, service_s=table, arrivals=[arr]))
+    EpochLog(tmp_path, "E1").write(EpochRecord("t", "E1", 0, 0.0, arrivals=[arr]))
+
+    def rows(ms):
+        _write_stage_rows(tmp_path, {"C": [{"pipeline": "r1", "stage": s.id, "domain": "C", "vm": "vm3",
+                                            "backend": "endpoint", "model_sha256": "", "service_ms": ms,
+                                            "queue_ms": 0.0, "epoch": 0, "success": True} for s in model]})
+
+    rows(109.0)
+    got = gates.g_b(tmp_path, TPD)
+    assert got["failures"] == [] and set(got["ratio"]) == {f"vm3/{s.stage_type}" for s in model}
+    rows(111.0)
+    assert len(gates.g_b(tmp_path, TPD)["failures"]) == len({s.stage_type for s in model})
+    rows(50.0)  # faster than the recipe: conservative (exposure), reported, not gated
+    assert gates.g_b(tmp_path, TPD)["failures"] == []
+
+
+def test_freed_work_does_not_return_to_a_vm_within_the_epoch():
+    """F-1 per VM: a cloud stage that completes mid-epoch frees its VM only at the next export; the epoch's commits
+    are placed on the tick residuals minus what the epoch already committed, so O_v(k) plus them stays within C_v."""
+    clock, table = Clock(), _table()
+    rec = export.block_recipes(TOPO, routes.TEMPLATES, TPD)
+    dag = routes.TEMPLATES["cqi_chain"]()
+    cloud = [dag.get_stage(s) for s in routes.tier_segments(dag)["cloud"]]
+    a = sum(table["vm3"][export.stage_key(s, TPD)] for s in cloud if routes.stage_class(s) == "model")
+    h = adm.DomainHost("C", TOPO, {"vm3": 2 * a, "vm4": 2 * a}, table, rec, tokens_per_demand=TPD, now=clock)
+    h.tick(0)
+    first = h.commit(h.reserve(("C", "all"), "p0", 0)[0], cloud)
+    h.tick(1)
+    o_tick = {v: h.work.outstanding(v) for v in h.vms}
+    for sid in first:  # p0's stages finish early in epoch 1
+        h.complete_stage("p0", sid)
+    i = 1
+    while (hid := h.reserve(("C", "all"), f"p{i}", 1)[0]) is not None:
+        h.commit(hid, cloud)
+        i += 1
+    got = _epoch_commits(h)
+    assert i > 1 and all(o_tick[v] + got[v] <= h.capacity[v] + 1e-9 for v in h.vms), (o_tick, got, h.capacity)

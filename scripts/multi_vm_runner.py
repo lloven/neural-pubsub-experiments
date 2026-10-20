@@ -1008,6 +1008,22 @@ def wait_for_federation(
     return False
 
 
+def fetch_inference_metrics(run_dir: Path, dry_run: bool = False) -> None:
+    """Every VM's inference-server ``/metrics`` (per-epoch busy and idle-while-queued thread-seconds, the
+    concurrency counter) into ``<run_dir>/inference-metrics.json``, keyed by VM; a VM that answers nothing is
+    omitted (stream A, planning/16 section 2 item 5: gates G-a and G-d)."""
+    import json
+    out = {}
+    for vm in VMS:
+        raw = _exec(vm, "curl -sf --max-time 10 http://127.0.0.1:18080/metrics", dry_run=dry_run, timeout=30)
+        try:
+            out[vm.name] = json.loads(raw)
+        except (TypeError, ValueError):
+            logger.warning("no inference metrics from %s", vm.name)
+    Path(run_dir).mkdir(parents=True, exist_ok=True)
+    (Path(run_dir) / "inference-metrics.json").write_text(json.dumps(out, indent=1))
+
+
 def collect_results(run_id: str, results_subdir: str = "market", dry_run: bool = False) -> None:
     """Collect results from all VMs to the local results directory.
 
@@ -1426,6 +1442,10 @@ def run_single(
             if not dry_run:
                 _exec(VMS[0], f"docker run --rm -v $PWD/results:/results alpine "
                       f"chown -R $(id -u):$(id -g) /results/{results_subdir}/ 2>/dev/null || true")
+
+            # 6b. Each VM's inference-server accounts (gates G-a and G-d), before the teardown resets them
+            if v2 or centralised:
+                fetch_inference_metrics(run_dir, dry_run=dry_run)
 
             # 7. Collect results
             collect_results(run_id, results_subdir=results_subdir, dry_run=dry_run)

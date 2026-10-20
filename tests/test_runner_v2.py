@@ -421,3 +421,24 @@ def test_single_template_run_tells_the_brokers_what_it_offers(tmp_path, monkeypa
     assert env["OFFERED_TEMPLATES"] == flags["OFFERED_TEMPLATES"] == "cqi_chain"
     flags, env = _run_of(tmp_path / "b", monkeypatch)
     assert "OFFERED_TEMPLATES" not in env and flags["OFFERED_TEMPLATES"] == "all"
+
+
+def test_inference_metrics_of_every_vm_are_saved_with_the_run(tmp_path, monkeypatch):
+    """G-a and G-d (planning/16 section 2 item 5) read each VM's server accounts: fetched before the teardown."""
+    import json
+    metrics = {"p": 2, "epoch_s": 2.0, "max_concurrency": 2, "epochs": []}
+    monkeypatch.setattr(m, "_exec", lambda vm, cmd, **k: json.dumps({**metrics, "vm": vm.name})
+                        if "18080/metrics" in cmd else "")
+    m.fetch_inference_metrics(tmp_path)
+    got = json.loads((tmp_path / "inference-metrics.json").read_text())
+    assert set(got) == {vm.name for vm in m.VMS} and all(got[v]["vm"] == v for v in got)
+    monkeypatch.setattr(m, "_exec", lambda vm, cmd, **k: "")  # a VM without a server (or a dry run): omitted
+    m.fetch_inference_metrics(tmp_path / "b", dry_run=True)
+    assert json.loads((tmp_path / "b" / "inference-metrics.json").read_text()) == {}
+
+
+def test_run_fetches_inference_metrics_before_teardown(tmp_path, monkeypatch, n_w):
+    order = []
+    monkeypatch.setattr(m, "fetch_inference_metrics", lambda run_dir, **k: order.append(("fetch", run_dir.name)))
+    _run_of(tmp_path, monkeypatch)
+    assert order == [("fetch", "DEP_seed-4")]
