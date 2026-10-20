@@ -1,0 +1,155 @@
+"""Per-edge v2 workload generators (12-PLAN V4c, stream B): E1's on vm1 and E2's on vm2, each posting its
+own origin's requests of the one offered sequence to its own ingress's ``/v2/submit``; W5 events posted to the
+same endpoint ``delay_frac`` x deadline after admission. No sockets: posts are recorded, time is faked."""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import heapq
+import itertools
+
+import pytest
+
+from src.broker.admission import exa_wait_s
+from src.broker.domain_broker import dec_event, enc_request
+from src.market.allocators import EpochView
+from src.measurement.epoch_clock import EpochClock
+from src.workload import edge_generator as eg
+from src.workload import schedules as ws
+from tests.test_export import TPD, _table
+from tests.test_route_admission import RTT, TOPO
+
+@pytest.fixture(autouse=True)
+def _current_loop_after():
+    yield
+    asyncio.set_event_loop(asyncio.new_event_loop())
+
+
+SERVICE = EpochView.snapshot(0, {}, {}, TOPO, _table(), RTT, TPD).stage_s
+
+
+def _seq(seed=3, duration_s=60.0, f=0.0):
+    w = ws.workload("W5" if f else "W0", lam_star=6.0, f=f)
+    return ws.offered_sequence(duration_s=duration_s, topology=TOPO, service_s=SERVICE, rtt_min_s=RTT, kappa=1.0,
+                               substreams=ws.Substreams(seed), **w)
+
+
+class FakeTime:
+    """Virtual time: ``sleep`` parks the caller; ``run`` wakes the earliest sleeper once every task is blocked."""
+
+    def __init__(self, t=0.0):
+        self.t, self._q, self._n = t, [], itertools.count()
+
+    def now(self):
+        return self.t
+
+    async def sleep(self, dt):
+        fut = asyncio.get_running_loop().create_future()
+        heapq.heappush(self._q, (self.t + max(0.0, dt), next(self._n), fut))
+        await fut
+
+    def run(self, coro):
+        async def go():
+            task = asyncio.ensure_future(coro)
+            while not task.done():
+                for _ in range(50):
+                    await asyncio.sleep(0)
+                if self._q and not task.done():
+                    t, _, fut = heapq.heappop(self._q)
+                    self.t = max(self.t, t)
+                    fut.set_result(None)
+            return task.result()
+
+        return asyncio.run(go())
+
+
+class Poster:
+    def __init__(self, ft, reply):
+        self.ft, self.reply, self.calls = ft, reply, []
+
+    async def __call__(self, body):
+        self.calls.append((self.ft.t, body))
+        return self.reply(body)
+
+
+def _decided(route):
+    return lambda body: {"status": "decided", "decision": {"route_id": route}}
+
+
+def test_each_generator_posts_only_its_own_origin_on_schedule():
+    seq, t0 = _seq(), 500.0
+    posted = {}
+    for origin in ("E1", "E2"):
+        ft = FakeTime(400.0)
+        post = Poster(ft, _decided(None))
+        ft.run(eg.run_edge(origin, seq, post, t0=t0, clock=EpochClock(t0, 2.0), now=ft.now, sleep=ft.sleep))
+        mine = [r for r in seq if r.origin == origin]
+        assert [b for _, b in post.calls] == [{"request": enc_request(r)} for r in mine]
+        assert [t for t, _ in post.calls] == pytest.approx([t0 + r.t for r in mine])  # on the offered clock
+        posted[origin] = {r.req_id for r in mine}
+    assert not posted["E1"] & posted["E2"] and posted["E1"] | posted["E2"] == {r.req_id for r in seq}
+    share = len(posted["E1"]) / len(seq)
+    assert 0.45 < share < 0.65  # origin shares 0.55 / 0.45 split the one sequence across the two generators
+
+
+def test_both_generators_report_one_offered_sequence_hash():
+    a, b = eg.manifest("E1", _seq(seed=3)), eg.manifest("E2", _seq(seed=3))
+    assert a["offered_sequence_hash"] == b["offered_sequence_hash"] == ws.offered_sequence_hash(_seq(seed=3))
+    assert a["n_offered"] == b["n_offered"] and a["n_own"] + b["n_own"] == a["n_offered"]
+    assert eg.manifest("E1", _seq(seed=4))["offered_sequence_hash"] != a["offered_sequence_hash"]
+
+
+def test_event_round_trips_through_the_broker_codec():
+    seq = _seq(f=1.0, duration_s=20.0)
+    kinds = set()
+    for r in seq:
+        assert dec_event(eg.enc_event(r.event)) == r.event
+        kinds.add(r.event.kind)
+    assert kinds == {"revoke", "append"}
+
+
+def test_w5_posts_event_delay_frac_times_deadline_after_admission():
+    ev = ws.DynamicEvent("revoke", 0.25, stage_id="s1")
+    parent = ws.OfferedRequest("r1", "r1", 1.0, "cqi_chain", "E1", False, 1.5, 3.0, 2000.0, event=ev)
+    plain = dataclasses.replace(parent, req_id="r2", event=None)
+    ft = FakeTime(10.2)
+    post = Poster(ft, lambda b: {"status": "applied"})
+    w5 = eg.W5Events(post, now=ft.now, sleep=ft.sleep)
+    assert ft.run(w5.admitted(parent, t_admit=10.0)) == pytest.approx(10.5)  # 10 + 0.25 x 2 s
+    assert post.calls == [(pytest.approx(10.5), {"req_id": "r1", "event": eg.enc_event(ev)})]
+    assert ft.run(w5.admitted(plain, t_admit=10.0)) is None and len(post.calls) == 1  # no event, no post
+    ft.t = 99.0
+    ft.run(w5.admitted(parent, t_admit=10.0))
+    assert post.calls[-1][0] == 99.0  # overdue fires at once
+
+
+def test_admission_time_per_reply():
+    clock = EpochClock(100.0, 2.0)
+    assert eg.admission_time({"status": "decided", "decision": {"route_id": "x"}}, 105.3, clock) == 105.3
+    assert eg.admission_time({"status": "decided", "decision": {"route_id": None}}, 105.3, clock) is None
+    # Batched arms hold epoch k's arrival and admit it at tick k + 1, after the clearer's wait.
+    assert eg.admission_time({"status": "held", "epoch": 2}, 105.3, clock) == pytest.approx(106.0 + exa_wait_s(2.0))
+
+
+def test_admitted_parents_get_their_event_and_rejected_ones_do_not():
+    seq = [r for r in _seq(f=1.0, duration_s=20.0) if r.origin == "E1"][:6]
+    admit = {r.req_id for r in seq[::2]}
+    ft = FakeTime(0.0)
+
+    def reply(body):
+        if "event" in body:
+            return {"status": "applied"}
+        rid = body["request"]["req_id"]
+        return {"status": "decided", "decision": {"route_id": "r" if rid in admit else None}}
+
+    post = Poster(ft, reply)
+    out = ft.run(eg.run_edge("E1", seq, post, t0=0.0, clock=EpochClock(0.0, 2.0), now=ft.now, sleep=ft.sleep))
+    events = [(t, b) for t, b in post.calls if "event" in b]
+    assert sorted(b["req_id"] for _, b in events) == sorted(admit)
+    by_id = {r.req_id: r for r in seq}
+    for t, b in events:
+        r = by_id[b["req_id"]]
+        assert t == pytest.approx(r.t + r.event.delay_frac * r.deadline_ms / 1000)  # admitted at its arrival
+    assert [x["req_id"] for x in out if x["kind"] == "request"] == [r.req_id for r in seq]  # one log row each
+    assert sum(x["kind"] == "event" for x in out) == len(admit)
