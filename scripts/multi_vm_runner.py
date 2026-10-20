@@ -1297,7 +1297,7 @@ def run_single(
             knobs[k] = extra_env.setdefault(k, v)
     # Centralised arms (B1-v2, rr-global): the v2 edge generators post to vm1's broker, which writes its decisions
     # in the v2 epoch-log schema into the run directory (12-PLAN BINDING ruling 1, gate V-9).
-    centralised = placement_mode in ("b1_v2", "rr_global")
+    centralised = placement_mode in ("b1_v2", "rr_global", "b1_continuous")
     # SL is outside P1's proved region: labelled in the run id (hence the CSV name) and both records.
     outside = flags.arm in ("SL", "SL2")
     if outside and "outside-region" not in run_id:
@@ -1325,7 +1325,10 @@ def run_single(
     write_manifest(run_dir, manifest)
     write_flags(run_dir, {**flags.record(), "arm": arm, "config": config, "seed": seed,
                           "wan_emulation": wan_emulation, "outside_proved_region": outside,
-                          "failure_injection": failure_fn is not None, "deadline": deadline, **knobs})
+                          "failure_injection": failure_fn is not None, "deadline": deadline, **knobs,
+                          # the centralised arms' capacity semantics: F-1 epochs, or B1-continuous's reuse
+                          **({"placement_mode": placement_mode, "capacity_semantics":
+                              "continuous" if placement_mode == "b1_continuous" else "epoch"} if centralised else {})})
 
     def _finish(status: str) -> None:
         manifest.update(status=status, t_end=time.time())
@@ -1459,6 +1462,8 @@ CONFIG_MAP = {
     # --- Centralised arms on the v2 layout (V11): one broker on vm1, every worker ---
     "B1-v2":           {"placement": "b1_v2", "governance": "all", "oracle_mode": True},
     "rr-global":       {"placement": "rr_global", "governance": "all", "oracle_mode": True},
+    # B1-v2 with within-epoch reuse of freed capacity (E-C only, 12-PLAN BINDING ruling 2)
+    "B1-continuous":   {"placement": "b1_continuous", "governance": "all", "oracle_mode": True},
     # --- SL (V10s): stage-level ablation on the same broker, outside P1's proved region ---
     "SL":              {"placement": "sl", "governance": "all", "oracle_mode": True, "arm": "SL"},
     # --- v2 arms on the DomainBroker (V4c): brokers E1, E2, C; one generator per edge ---
@@ -1488,9 +1493,9 @@ CONFIG_MAP = {
 MATRIX_SUBDIR = "v2"
 #: Matrix arm -> CONFIG_MAP name.
 MATRIX_CONFIG = {**{a: a for a in ("DEP", "EXA", "CBBA", "HBA", "SL2", "MKT0", "FED0", "LED0", "GOV0", "PX0")},
-                 "B1": "B1-v2", "RR": "rr-global"}
+                 "B1": "B1-v2", "RR": "rr-global", "B1C": "B1-continuous"}
 #: Matrix arms on vm1's v1 broker (oracle mode), fed by the v2 edge generators (gate V-9).
-CENTRALISED = ("B1", "RR")
+CENTRALISED = ("B1", "RR", "B1C")
 MATRIX_FAULTS = ("none", "broker_kill", "partition_e1_c", "kill_quarter", "kill_half")
 #: Measurement second at which E-E's broker kill and E1-C cut start (08b E-E: the cut at second 240, 120 s long).
 FAULT_AT_S, PARTITION_S = 240, 120
@@ -1504,9 +1509,6 @@ def matrix_refusal(row: dict, wan: bool = True) -> str | None:
         return "off-testbed row (E-S scale-out, local smoke): not a 4-VM run"
     if row["arm"] not in MATRIX_CONFIG:
         return f"arm {row['arm']} is not built on the v2 layout"
-    if row["arm"] in CENTRALISED and row["fault"] == "broker_kill":
-        return ("a centralised arm has no E2 broker to kill (one broker, vm1's); E-E's B1 broker-kill cell needs "
-                "a ruling on its target")
     if row["refresh"] != "default":
         return "no peer-price refresh-interval knob on the DomainBroker"
     if row["fault"] not in MATRIX_FAULTS:
@@ -1532,6 +1534,8 @@ def completed_run_ids(results: Path) -> set[str]:
 def _matrix_failure_fn(row: dict, run_id: str):
     from functools import partial
     delay = row["warmup_s"] + FAULT_AT_S
+    if row["fault"] == "broker_kill" and row["arm"] in CENTRALISED:   # vm1's central broker (BINDING ruling 4)
+        return partial(inject_remote_kill, VMS[0], BROKER_CONTAINER, delay_s=delay)
     if row["fault"] == "broker_kill":   # E2's broker (vm2), restart policy "no" (docker run without --restart)
         return partial(inject_remote_kill, VMS[1], V2_BROKER_CONTAINER, delay_s=delay)
     if row["fault"] == "partition_e1_c":

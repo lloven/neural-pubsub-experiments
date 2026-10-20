@@ -34,7 +34,7 @@ MODELS = "deploy/local/models.yaml"
 ARMS = ("DEP", "EXA", "CBBA", "HBA", "SL2", "MKT0", "FED0", "LED0", "GOV0", "PX0")
 #: The centralised arms (V-9): vm1's v1 broker in oracle mode, every worker registered there, fed by the same two
 #: edge generators; replayed on the route-free path (W*(F) and W_dep; no counts, so no route-level gates).
-CENTRAL = {"B1": "b1_v2", "RR": "rr_global"}
+CENTRAL = {"B1": "b1_v2", "RR": "rr_global", "B1C": "b1_continuous"}
 #: The tiny model's passes cost about 0.18 ms per 1k tokens on the laptop; at this many tokens per demand unit a
 #: pipeline's model stages take tens of ms, so C_v = P* x Delta binds at a few tens of pipelines per second.
 TOKENS_PER_DEMAND = 262144.0

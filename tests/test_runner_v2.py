@@ -275,8 +275,7 @@ def test_matrix_refuses_rows_it_cannot_run_before_starting(tmp_path, monkeypatch
     """A row whose treatment the runner cannot apply fails the whole selection up front, never silently."""
     from scripts import experiment_matrix_v2 as mx
     rows = mx.build("full")
-    for expr in ("arm == 'LOC'", "refresh == '4x'", "experiment == 'E-S'", "fault == 'kill_half_cloud'",
-                 "arm == 'B1' and fault == 'broker_kill'"):
+    for expr in ("arm == 'LOC'", "refresh == '4x'", "experiment == 'E-S'", "fault == 'kill_half_cloud'"):
         path = _matrix(tmp_path, rows)
         with pytest.raises(SystemExit, match="cannot run"):
             _matrix_main(monkeypatch, ["--matrix", str(path), "--select", f"({expr}) or experiment == 'E-G'"])
@@ -335,15 +334,15 @@ def test_b1_rr_rows_no_longer_refused(tmp_path, monkeypatch, n_w):
     which post to vm1's broker, and the broker logs its decisions into the run directory."""
     from scripts import experiment_matrix_v2 as mx
     run_single = m.run_single  # _matrix_main stubs it
-    rows = [r for r in mx.build("right-sized") if r["arm"] in ("B1", "RR")]
-    runnable = [r for r in rows if not (r["arm"] == "B1" and r["fault"] == "broker_kill")]
-    assert len(rows) == 197 and all(m.matrix_refusal(r) is None for r in runnable)
-    # E-E's E2 broker kill has no E2 broker to kill in a centralised arm: refused, never run approximately.
-    assert all("E2 broker" in m.matrix_refusal(r) for r in rows if r not in runnable)
+    rows = [r for r in mx.build("right-sized") if r["arm"] in ("B1", "RR", "B1C")]
+    # E-E's broker kill on a centralised arm kills vm1's central broker (BINDING ruling 4): no row is refused.
+    assert len(rows) == 217 and all(m.matrix_refusal(r) is None for r in rows)
     path = _matrix(tmp_path, rows)
     monkeypatch.setattr(m, "RESULTS_BASE", tmp_path / "results")
     got = _matrix_main(monkeypatch, ["--matrix", str(path), "--select", "seed == 101 and fault == 'none'"])
-    assert {(k["config"], k["oracle_mode"], k["v2"]) for k in got} == {("B1-v2", True, False), ("rr-global", True, False)}
+    assert {(k["config"], k["oracle_mode"], k["v2"]) for k in got} == {
+        ("B1-v2", True, False), ("rr-global", True, False), ("B1-continuous", True, False)}
+    assert {k["placement_mode"] for k in got} == {"b1_v2", "rr_global", "b1_continuous"}
 
     # run_single of a centralised arm: v2 generators on their own VMs posting to vm1, the epoch log in the run dir.
     calls = _calls(monkeypatch)
@@ -363,6 +362,15 @@ def test_b1_rr_rows_no_longer_refused(tmp_path, monkeypatch, n_w):
     assert not any("src.workload.generator " in c for _, c in calls)
     assert starts[0]["oracle_mode"] and starts[0]["extra_env"]["EPOCH_LOG_DIR"] == "/results/v2/B1-v2_seed-7"
     assert starts[0]["extra_env"]["RUN_ID"] == "B1-v2_seed-7"
+    import json
+    flags = json.loads((tmp_path / "results" / "v2" / "B1-v2_seed-7" / "flags.json").read_text())
+    assert (flags["placement_mode"], flags["capacity_semantics"]) == ("b1_v2", "epoch")
+    run_single(config="B1-continuous", seed=7, placement_mode="b1_continuous", governance_config="all", warmup_s=0,
+               measurement_s=5, workload_env=W, results_subdir="v2", wan_emulation=False, session="NPS-test",
+               oracle_mode=True)
+    flags = json.loads((tmp_path / "results" / "v2" / "B1-continuous_seed-7" / "flags.json").read_text())
+    assert (flags["config"], flags["capacity_semantics"]) == ("B1-continuous", "continuous")
+    assert starts[1]["extra_env"]["EPOCH_LOG_DIR"] == "/results/v2/B1-continuous_seed-7"   # a centralised arm
 
 
 def test_compose_broker_takes_the_epoch_log_dir_and_the_deploy_files():
@@ -371,3 +379,20 @@ def test_compose_broker_takes_the_epoch_log_dir_and_the_deploy_files():
     assert "EPOCH_LOG_DIR=${EPOCH_LOG_DIR:-}" in broker["environment"]
     assert "RUN_ID=${RUN_ID:-}" in broker["environment"]
     assert "./:/app/deploy:ro" in broker["volumes"]  # placer_from_env reads topology, capacity and models there
+
+
+def test_e_e_central_kill_targets_vm1_broker(monkeypatch):
+    """E-E (12-PLAN BINDING ruling 4): a centralised arm's broker kill kills vm1's central broker (the compose
+    broker, no restart policy) at the market arms' measurement second; the market arms still kill vm2's broker."""
+    from scripts import experiment_matrix_v2 as mx
+    ee = [r for r in mx.build("right-sized") if r["experiment"] == "E-E" and r["fault"] == "broker_kill"]
+    central = [r for r in ee if r["arm"] in m.CENTRALISED]
+    market = [r for r in ee if r["arm"] not in m.CENTRALISED]
+    assert central and market and all(m.matrix_refusal(r) is None for r in ee)
+    for r in central:
+        fn = m._matrix_failure_fn(r, r["run_id"])
+        assert fn.func is m.inject_remote_kill and fn.args == (m.VMS[0], m.BROKER_CONTAINER)
+        assert fn.keywords["delay_s"] == r["warmup_s"] + m.FAULT_AT_S
+    for r in market:
+        fn = m._matrix_failure_fn(r, r["run_id"])
+        assert fn.args == (m.VMS[1], m.V2_BROKER_CONTAINER) and fn.keywords["delay_s"] == r["warmup_s"] + m.FAULT_AT_S

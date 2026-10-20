@@ -5,7 +5,7 @@ expected minutes, and the ledger rows or hypothesis it serves.
 Sources: planning/15 sections 3.1-3.5, 08b sections 2, 5 and 6, and the 12-PLAN section 12 rulings (deadline
 levels on E-A only; posted cap/onset and CBBA ``parallelism`` tuned on tuning seeds only; HBA warm-up excluded;
 SL2 on W0 only and outside the proved region; HBA also in the scale-out; right-sized 558 runs, 614 with reserve,
-157.1 h). The v1 matrix (``scripts/experiment_matrix.py``) is untouched.
+157.1 h; B1-continuous in E-C adds 20: 578 runs, 636 with reserve, 162.3 h). The v1 matrix (``scripts/experiment_matrix.py``) is untouched.
 
     python -m scripts.experiment_matrix_v2 --variant right-sized --out matrix.csv
     python -m scripts.experiment_matrix_v2 --tuning --out tuning.csv
@@ -62,6 +62,9 @@ ARM_HYPOTHESIS = {
     "LED0": "LED0: over-commitment above zero", "GOV0": "GOV0: violations above zero, welfare cost of residency",
     "PX0": "PX0: welfare below DEP in W1's high-rate segment",
     "SL2": "SL2: more control-plane messages per request than DEP (protocol fact only)",
+    "B1C": "B1-continuous: B1-v2 with within-epoch reuse of freed capacity, same route menu; the cost of epoch "
+           "accounting, compared with B1-v2 on realised welfare on the shared offered sequence, never against "
+           "the per-epoch W*(F) (12-PLAN BINDING ruling 2)",
 }
 HBA_NOTE = "consensus warm-up before the measurement window, excluded from measured epochs (V4c ruling 2)"
 
@@ -127,7 +130,7 @@ def _cells(full: bool):
         yield "E-B", arm, _workload("W1" if arm == "PX0" else "W0@1.3"), s(10 if full else 5)
         if full:
             yield "E-B", arm, _workload("W0@0.8"), s(10)
-    for arm, rho in product(("CBBA", "HBA", "RR") + (("LOC",) if full else ()), (0.8, 1.3)):
+    for arm, rho in product(("CBBA", "HBA", "RR", "B1C") + (("LOC",) if full else ()), (0.8, 1.3)):
         yield "E-C", arm, {"rho": rho}, s(10)
     if full:
         for arm, w in product(("CBBA", "HBA"), ("W1", "W2")):
