@@ -42,3 +42,56 @@ class TestPipelineValueBudget:
         """When value_budget is None (legacy), accept any cost."""
         dag = PipelineDAG()
         assert dag.accepts_cost(999999.0) is True
+
+
+# ---------------------------------------------------------------------------
+# V7 (M-3): per-request deadline = 2 x min over routes of (CP0_r + RTT_min_r)
+# ---------------------------------------------------------------------------
+
+
+def test_deadline_is_twice_min_route_critical_path():
+    from pathlib import Path
+
+    from src.market import routes
+    from src.workload import schedules as ws
+
+    topo = routes.load_topology(Path(__file__).resolve().parents[1] / "deploy" / "topology.yaml")
+    # Injected unloaded service times per (domain, stage); E2 is slower, so E1's route wins from E1.
+    speed = {"E1": 1.0, "E2": 3.0, "C": 0.5}
+    service = lambda domain, stage: stage.computational_demand * speed[domain]
+    rtt = {frozenset({"E1", "C"}): 0.010, frozenset({"E2", "C"}): 0.020, frozenset({"E1", "E2"}): 0.004}
+
+    # cqi_chain is a chain: CP0 = sum over stages at their hosts (DU at the origin device).
+    def chain(origin, edge):
+        dag = routes.cqi_prediction_chain_8stage()
+        host = {"local": origin, "edge": edge, "cloud": "C"}
+        seg = routes.tier_segments(dag)
+        return sum(service(host[t], dag.get_stage(s)) for t, ids in seg.items() for s in ids)
+
+    via_e1 = chain("E1", "E1") + rtt[frozenset({"E1", "C"})]
+    via_e2 = chain("E1", "E2") + rtt[frozenset({"E1", "E2"})] + rtt[frozenset({"E2", "C"})]
+    d = ws.deadline_s(routes.RouteRequest("cqi_chain", "E1"), topo, service, rtt)
+    assert d == pytest.approx(2 * min(via_e1, via_e2))
+    assert d == pytest.approx(2 * via_e1)
+
+    # ran_entangled is a DAG: CP0 is the longest path, not the sum. From E2 the E1 edge-only route
+    # (one hop E2-E1) is faster than E2's own edge.
+    dag = routes.ran_intelligence_suite_8stage()
+
+    def longest(origin, edge):
+        host = {"local": origin, "edge": edge, "cloud": "C"}
+        tier = {s: t for t, ids in routes.tier_segments(dag).items() for s in ids}
+        fin = {}
+        for s in dag.topological_sort():
+            fin[s] = max((fin[p] for p in dag.predecessors(s)), default=0.0) + service(host[tier[s]], dag.get_stage(s))
+        return max(fin.values())
+
+    expect = 2 * min(longest("E2", "E2"), longest("E2", "E1") + rtt[frozenset({"E1", "E2"})])
+    assert ws.deadline_s(routes.RouteRequest("ran_entangled", "E2"), topo, service, rtt) == pytest.approx(expect)
+    assert longest("E2", "E1") < sum(service("E1", st) for st in dag.stages.values())
+
+    # Fixed per (template, origin): the residency tag does not change the deadline.
+    assert ws.deadline_s(routes.RouteRequest("cqi_chain", "E1", sovereign=True), topo, service, rtt) == pytest.approx(d)
+    # A stage missing from the table is an error, never a default.
+    with pytest.raises(KeyError):
+        ws.deadline_s(routes.RouteRequest("cqi_chain", "E1"), topo, lambda dom, st: {"E1": 1.0}[dom], rtt)
