@@ -35,7 +35,7 @@ from src.market import export, routes
 from src.measurement.epoch_log import Arrival, EpochLog, EpochRecord, read_run
 from tests.test_dynamic_dag import route_of_decision, w5
 from tests.test_export import TPD, _table
-from tests.test_route_admission import RTT, TOPO, Clock
+from tests.test_route_admission import RTT, TOPO, Clock, offered
 
 ROOT = Path(__file__).resolve().parents[1]
 CAP = {"vm1": 1.5, "vm2": 1.5, "vm3": 0.4, "vm4": 0.4}  # every domain binds (as test_dynamic_dag.dynamic_run)
@@ -351,3 +351,59 @@ def test_a_hold_carried_over_a_tick_is_in_that_ticks_export():
         h.commit(hid, stages["cqi_chain"])
         i += 1
     assert i >= 1 and o_tick + _epoch_commits(h)["vm1"] <= cap["vm1"] + 1e-9, (i, o_tick, _epoch_commits(h), cap)
+
+
+def _carried_cloud_holds(run_dir=None):
+    """Seven E1/C route holds taken at tick 0; the cloud's service times triple before tick 1, so its export drops
+    to two. Each route then tries to Commit all, oldest first. Returns (hosts, recs, results)."""
+    import copy
+
+    clock, table = Clock(), copy.deepcopy(_table())
+    rec = export.block_recipes(TOPO, routes.TEMPLATES, TPD)
+    cap = {"vm1": 10.0, "vm2": 10.0, "vm3": 0.3, "vm4": 0.3}
+    hosts = {d: adm.DomainHost(d, TOPO, cap, table, rec, tokens_per_demand=TPD, now=clock, run_id="t")
+             for d in ("E1", "C")}
+    recs = [{d: h.tick(0) for d, h in hosts.items()}]
+    items = []
+    for i in range(7):
+        req = offered(f"r{i}")
+        route = next(r for r in routes.admissible_routes(req, TOPO) if r.edge == "E1")
+        held = [(hosts[b[0]], hosts[b[0]].reserve(b, req.req_id, 0)[0], b[0]) for b in route.blocks]
+        assert all(x is not None for _, x, _ in held)
+        items.append((req.req_id, held, adm._route_stages(route, req, None)))
+    for v in ("vm3", "vm4"):
+        for k in table[v]:
+            table[v][k] *= 3.0
+    clock.t += 0.1  # the tick falls within the holds' TTL
+    recs.append({d: h.tick(1) for d, h in hosts.items()})
+    assert recs[1]["C"].export[("C", "all")] == 2
+    out = [(rid, *adm._commit_all(held, stages, rid)) for rid, held, stages in items]
+    clock.t += 2.0
+    recs.append({d: h.tick(2) for d, h in hosts.items()})
+    if run_dir is not None:
+        for d in hosts:
+            for r in recs:
+                EpochLog(run_dir, d).write(r[d])
+    return hosts, recs, out
+
+
+def test_carried_holds_beyond_the_new_export_are_aborted():
+    """A cloud hold carried over a tick takes a unit of the new export; when the new count is below the carried
+    holds, the oldest are kept and every surplus hold is aborted at the tick (reason capacity, logged), and its
+    route's edge hold is aborted at Commit all: no partial commit, the route fully released."""
+    hosts, recs, out = _carried_cloud_holds()
+    assert [why for _, _, why in out] == [None, None] + ["capacity"] * 5
+    aborted = [e for e in recs[1]["C"].ledger if e["op"] == "abort"]
+    assert [e["req_id"] for e in aborted] == [f"r{i}" for i in range(2, 7)]
+    assert all(e["reason"] == "capacity" for e in aborted)
+    e1, c = hosts["E1"], hosts["C"]
+    assert set(c.work._open) == set(e1.work._open) == {"r0", "r1"}
+    assert e1.live[("E1", "cb")] == c.live[("C", "all")] == {"r0", "r1"}
+    assert not e1._holds and not c._holds
+    assert c.budget[("C", "all")] == 0  # the export at tick 1 is exactly the two kept holds
+
+
+def test_g_c_holds_when_carried_holds_exceed_the_new_export(tmp_path):
+    _carried_cloud_holds(tmp_path)
+    got = gates.g_c(tmp_path, TPD)
+    assert got["failures"] == [] and got["checks"] > 0, got

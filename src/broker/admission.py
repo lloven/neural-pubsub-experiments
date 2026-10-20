@@ -220,13 +220,22 @@ class DomainHost:
         return self._carry(self._tick_blocks(epoch, weights, fragments))
 
     def _carry(self, rec: EpochRecord) -> EpochRecord:
-        """Open holds survive the tick: each takes its unit (or its seconds) of the new epoch's budget."""
-        for h in self._holds.values():
+        """Open holds survive the tick: each takes its unit (or its seconds) of the new epoch's budget, oldest first.
+        A hold the new budget no longer covers is aborted here (reason capacity, on this tick's ledger), so it can
+        never commit and its route's Commit all aborts every other hold of the route."""
+        for hid, h in list(self._holds.items()):  # insertion order: oldest hold first
             if h.placed is not None:
-                for v, sec in h.placed.values():
-                    self.budget_s[v] -= sec
-            elif not self.flags.led0:
+                if all(self.budget_s[v] >= sec - 1e-12 for v, sec in h.placed.values()):
+                    for v, sec in h.placed.values():
+                        self.budget_s[v] -= sec
+                    continue
+            elif self.flags.led0:
+                continue
+            elif self.budget[h.block] > 0:
                 self.budget[h.block] -= 1
+                continue
+            del self._holds[hid]  # never charged to this budget: nothing to restore
+            rec.ledger.append({"op": "abort", "req_id": h.req_id, "t": self.now(), "hold": hid, "reason": "capacity"})
         return rec
 
     def _tick_blocks(self, epoch: int, weights, fragments) -> EpochRecord:

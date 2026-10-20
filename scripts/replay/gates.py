@@ -106,7 +106,6 @@ def v7(run_dir, models_yaml) -> dict:
 
 DRIFT = 0.10  # G-b: V-8's drift rule
 IDLE_SHARE = 0.01  # G-d
-CENTRAL_ARMS = ("b1_v2", "rr_global", "b1_continuous")  # the placer's own ledger: no host ledger events
 
 
 def _stage_rows(run_dir) -> list[dict]:
@@ -202,7 +201,7 @@ def g_c(run_dir, tpd: float) -> dict:
     fail, checks = [], 0
     by_dom = defaultdict(list)
     for r in recs:
-        if r.domain != "exa" and r.control.get("arm") not in CENTRAL_ARMS:
+        if r.domain != "exa":  # centralised arms log their placer's ledger per domain too
             by_dom[r.domain].append(r)
     for dom, lines in sorted(by_dom.items()):
         open_: dict[tuple, tuple] = {}
