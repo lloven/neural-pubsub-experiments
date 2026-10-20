@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Statistical analysis pipeline for Neural Pub/Sub experiment results.
+"""RETIRED for the v2 campaign (C-S1): use scripts/analyze_v2.py.
+
+This script pools requests across seeds (it groups by config name), so its
+tests treat thousands of requests as independent when the run is the unit;
+v2 analysis is seed-as-unit with paired contrasts in scripts/analyze_v2.py.
+Kept unchanged only to reproduce the v1.0.0 tables.
+
+Statistical analysis pipeline for Neural Pub/Sub experiment results.
 
 Implements the manuscript's statistical methodology (Section 5):
 - KS test with Holm-Bonferroni correction for 3 planned contrasts
@@ -20,6 +27,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import sys
 from pathlib import Path
 from typing import Sequence
 
@@ -465,6 +473,8 @@ def to_json_summary(result: dict) -> str:
 
 
 def main():
+    print("analyze_results.py is retired for v2 (pooled seeds); use scripts/analyze_v2.py",
+          file=sys.stderr)
     parser = argparse.ArgumentParser(
         description="Statistical analysis of Neural Pub/Sub experiment results"
     )
