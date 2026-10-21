@@ -132,3 +132,12 @@ def test_tuning_pilot_and_campaign_rows_refuse_to_build_without_kappa_yaml_or_an
     mx.main(["--stage", "pilot", "--kappa-file", str(missing), "--out", str(tmp_path / "p.csv")])
     rows = mx.read_matrix(tmp_path / "p.csv")
     assert {r["kappa"] for r in rows} == {6.0} and [r["run_id"] for r in rows] == [r["run_id"] for r in mx.build_stage("pilot")]
+
+
+def test_cli_tuning_and_pilot_rows_take_delta_from_epoch_s(tmp_path):
+    (tmp_path / "t.yaml").write_text("posted_cap: 5.0\nposted_onset: 0.0\ncbba_parallelism: 2.0\n")
+    mx.main(["--tuning", "--epoch-s", "1.5", "--kappa", "1", "--out", str(tmp_path / "t.csv")])
+    mx.main(["--stage", "pilot", "--epoch-s", "1.5", "--tuned", str(tmp_path / "t.yaml"), "--kappa", "1", "--out", str(tmp_path / "p.csv")])
+    for f in ("t.csv", "p.csv"):
+        assert {r["delta"] for r in mx.read_matrix(tmp_path / f)} == {1.5}
+    assert [r["run_id"] for r in mx.read_matrix(tmp_path / "t.csv")] == [r["run_id"] for r in mx.build_tuning()]

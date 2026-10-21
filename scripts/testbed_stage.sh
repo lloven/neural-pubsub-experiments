@@ -33,10 +33,10 @@ argval() {  # the value of driver option $1 in the remaining arguments ("--opt v
 kappa=$(argval --kappa "$@")  # an explicit driver --kappa builds the tuning and pilot rows at it, else kappa.yaml
 if [ -n "$kappa" ]; then kappa_file=(--kappa "$kappa"); else kappa_file=(--kappa-file "${NPS_KAPPA:-$root/deploy/kappa.yaml}"); fi
 case $stage in
-    tuning) matrix=(--tuning "${kappa_file[@]}") ;;
+    tuning) matrix=(--tuning --epoch-s "$(argval --epoch-s "$@")" "${kappa_file[@]}") ;;
     knee@*) matrix=(--stage knee --knee-delta "${stage#*@}") ;;
     kappa) matrix=(--stage kappa --epoch-s "$(argval --epoch-s "$@")" ${NPS_KAPPA_GRID:+--kappa-grid $NPS_KAPPA_GRID}) ;;
-    pilot) matrix=(--stage pilot --tuned "${NPS_TUNED:-$root/deploy/tuned.yaml}" "${kappa_file[@]}") ;;
+    pilot) matrix=(--stage pilot --epoch-s "$(argval --epoch-s "$@")" --tuned "${NPS_TUNED:-$root/deploy/tuned.yaml}" "${kappa_file[@]}") ;;
     *) matrix=(--stage "$stage") ;;
 esac
 if [ ! -f "$csv" ]; then

@@ -213,12 +213,12 @@ def build(variant: str = "right-sized") -> list[dict]:
     return [_row(exp, arm, seed, **kw) for exp, arm, kw, seeds in _cells(variant == "full") for seed in seeds]
 
 
-def build_tuning(seeds=TUNING_SEEDS) -> list[dict]:
+def build_tuning(seeds=TUNING_SEEDS, delta: float = TESTBED_DELTA) -> list[dict]:
     """The tuning cells only: DEP's posted cap/onset grid and CBBA's ``parallelism``, at W0 rho 1.3, short runs."""
     bad = sorted(set(seeds) & set(EVALUATION_SEEDS))
     if bad:
         raise ValueError(f"tuning never uses evaluation seeds: {bad}")
-    common = {"rho": 1.3, "seed_role": "tuning", "short": True, "ledger": ""}
+    common = {"rho": 1.3, "seed_role": "tuning", "short": True, "ledger": "", "delta": delta}
     rows = [_row("TUNE", "DEP", s, knob="posted_cap_onset", cap=c, onset=o,
                  hypothesis="tuning: posted cap and onset (12-PLAN V5 ruling 2), grid logged", **common)
             for c, o, s in product(POSTED_CAPS, POSTED_ONSETS, seeds)]
@@ -260,8 +260,7 @@ def _timed(row: dict, warmup_s: int, measurement_s: int, tag: str) -> dict:
 
 
 def build_stage(stage: str, delta: float = TESTBED_DELTA, kappas=KAPPA_GRID) -> list[dict]:
-    """The rows of one pre-campaign stage (smoke, knee, kappa or pilot), development seeds only. ``delta`` (knee and
-    kappa): the stage's Delta, with its own run ids (the knee rerun at a Delta other than 2 s is B1 only); ``kappas`` (kappa only): the grid, one row per value."""
+    """The rows of one pre-campaign stage (smoke, knee, kappa or pilot), development seeds only. ``delta`` (knee, kappa and pilot): the stage's Delta, with its own run ids (the knee rerun at a Delta other than 2 s is B1 only); ``kappas`` (kappa only): the grid, one row per value."""
     dev = {"seed_role": "development", "ledger": ""}
     if stage == "kappa":
         seed = DEVELOPMENT_SEEDS[0]
@@ -277,7 +276,7 @@ def build_stage(stage: str, delta: float = TESTBED_DELTA, kappas=KAPPA_GRID) -> 
                 for arm, rate in product(KNEE_ARMS if not tag else ("B1",), KNEE_RATES)]  # the rerun: B1 only
     if stage == "pilot":
         return [_row("PILOT", arm, seed, hypothesis="pilot: sigma_d, wall clock, R-5, gates, E1 saturation",
-                     **_workload(w), **dev)
+                     **_workload(w), delta=delta, **dev)
                 for w, arm, seed in product(PILOT_WORKLOADS, PILOT_ARMS, DEVELOPMENT_SEEDS)]
     if stage == "smoke":
         seed, smoke = DEVELOPMENT_SEEDS[0], {"rho": 1.3, "hypothesis": "remote smoke", **dev}
@@ -371,7 +370,7 @@ def main(argv=None) -> None:
     ap.add_argument("--seeds", type=int, nargs="+", default=None, help="tuning seeds (default TUNING_SEEDS)")
     ap.add_argument("--stage", choices=["smoke", "knee", "kappa", "pilot"], help="emit one pre-campaign stage's rows")
     ap.add_argument("--knee-delta", type=float, default=TESTBED_DELTA, help="knee rows at this Delta (fixed-point rerun)")
-    ap.add_argument("--epoch-s", type=float, default=None, help="kappa stage: the Delta its rows run at (required)")
+    ap.add_argument("--epoch-s", type=float, default=None, help="the Delta the rows run at: required for the kappa stage; the label of the tuning and pilot rows")
     ap.add_argument("--kappa-grid", type=float, nargs="+", default=list(KAPPA_GRID), help="kappa stage: the grid")
     ap.add_argument("--kappa", type=float, default=None,
                     help="tuning, pilot and campaign rows: this kappa, not --kappa-file's")
@@ -396,7 +395,8 @@ def main(argv=None) -> None:
     if a.stage:
         if a.stage == "kappa" and a.epoch_s is None:
             ap.error("--stage kappa needs --epoch-s (the Delta the stage runs at)")
-        kw = {"knee": {"delta": a.knee_delta}, "kappa": {"delta": a.epoch_s, "kappas": tuple(a.kappa_grid)}}
+        kw = {"knee": {"delta": a.knee_delta}, "kappa": {"delta": a.epoch_s, "kappas": tuple(a.kappa_grid)},
+              "pilot": {"delta": a.epoch_s or TESTBED_DELTA}}
         rows = build_stage(a.stage, **kw.get(a.stage, {}))
         if kappa is not None:
             rows = apply_kappa(rows, kappa)
@@ -406,7 +406,7 @@ def main(argv=None) -> None:
         print(f"{a.stage}: {len(rows)} runs, {sum(r['minutes'] for r in rows) / 60:.2f} h serial -> {a.out}")
         return
     try:
-        rows = build_tuning(tuple(a.seeds or TUNING_SEEDS)) if a.tuning else build(a.variant)
+        rows = build_tuning(tuple(a.seeds or TUNING_SEEDS), a.epoch_s or TESTBED_DELTA) if a.tuning else build(a.variant)
     except ValueError as e:
         ap.error(str(e))
     if kappa is not None:
