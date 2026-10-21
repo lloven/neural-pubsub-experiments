@@ -45,7 +45,8 @@ def test_collect_merges_each_vm_run_dir_into_the_run_dir(monkeypatch, tmp_path):
     m.collect_results("RUN", results_subdir="v2", merge=True)
     assert len(cmds) == 3 and (tmp_path / "v2" / "RUN").is_dir()
     for vm, cmd in zip(m.VMS[1:], cmds):
-        assert vm.ssh_host in cmd and f"{m.REMOTE_PROJECT_DIR}/results/v2/RUN" in cmd
+        assert vm.ssh_host in cmd and f"cd {m.REMOTE_PROJECT_DIR}/results/v2/RUN 2>/dev/null && tar -cf - ." in cmd
+        assert "|| tar -cf - -T /dev/null" in cmd  # no broker or generator on that VM: an empty archive, no failure
         assert f"tar -C {tmp_path / 'v2' / 'RUN'} -xf -" in cmd and "/vm" not in cmd.split("| tar")[1]
 
 

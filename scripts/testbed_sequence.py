@@ -526,6 +526,9 @@ def main(argv=None) -> int:
     import logging
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
     m._LOCAL_VM_OVERRIDE = args.local_vm
+    if args.dry_run:  # the runner writes manifests even on a dry run; keep them out of results/ (and --resume)
+        import tempfile
+        m.RESULTS_BASE = Path(tempfile.mkdtemp(prefix="nps-dry-run-"))
     try:
         run_stage(args.stage, rows, lam_star=args.lam_star, kappa=args.kappa, epoch_s=args.epoch_s,
                   tokens_per_demand=args.tokens_per_demand, opslog=args.opslog, resume=args.resume,

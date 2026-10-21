@@ -1046,7 +1046,8 @@ def collect_results(run_id: str, results_subdir: str = "market", dry_run: bool =
             if is_local_vm(vm):
                 continue
             cmd = (f"ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 {vm.ssh_host} "
-                   f"'tar -C {REMOTE_PROJECT_DIR}/results/{results_subdir}/{run_id} -cf - .' | tar -C {local} -xf -")
+                   f"'cd {REMOTE_PROJECT_DIR}/results/{results_subdir}/{run_id} 2>/dev/null && tar -cf - . "
+                   f"|| tar -cf - -T /dev/null' | tar -C {local} -xf -")  # a VM that wrote nothing sends an empty tar
             if dry_run:
                 logger.info("[DRY RUN] %s", cmd)
                 continue
