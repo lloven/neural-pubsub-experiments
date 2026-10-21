@@ -3,7 +3,8 @@
 # the other domain by rtt_ms / 2, so the pair's round trip is rtt_ms; the two
 # cloud VMs form one domain and are not delayed between themselves. The runner
 # records the applied table and the agents' read-backs in <run dir>/wan.json.
-# PROVISIONAL values: the S-1 probe's measured RTT matrix (11b) sets them.
+# Unshaped base RTT measured on the testbed (ping -c 5): 0.53-1.06 ms
+# between VMs, so the shaped round trip is rtt_ms plus at most about 1 ms.
 jitter_ms: 0
 pairs:
   E1-C: {rtt_ms: 20}
