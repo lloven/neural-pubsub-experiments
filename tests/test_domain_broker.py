@@ -808,3 +808,62 @@ def test_stage_rows_carry_the_dispatch_columns(tmp_path):
     # the first cloud stage is ready when its edge predecessor finished, before the segment reached C
     assert float(rows[("r1", "nrt_aggregate")]["t_ready"]) < seg_start["r1"]
     assert float(rows[("r1", "nrt_aggregate")]["t_ready"]) > float(rows[("r1", "ric_validate")]["t_send"])
+
+
+# ------------------------------------------------------------ a real partition (first 5GTN smoke)
+
+
+def test_tick_does_not_wait_on_an_export_push_to_a_cut_peer():
+    """C's tick awaited its Export push to the cut E1 for the HTTP timeout (10 s): C ticked every fifth epoch for the
+    whole cut (ticks 195, 200, ..., 245, four skipped each), starving E2 too. The push is bounded by Delta / 4."""
+    import time
+
+    async def go():
+        fed = Fed(workers=(), http_timeout_s=30.0)
+        await fed.start()
+        await fed.tick(0)
+        fed.router.cut.add("e1")
+        fed.clock.t = T0 + DELTA
+        t = time.monotonic()
+        await asyncio.wait_for(fed.brokers["C"].epoch_tick(1), 10)
+        waited = time.monotonic() - t
+        e2 = [m["epoch"] for m in fed.router.calls("e2", "/v2/export") if m["domain_id"] == "C"]
+        await fed.close()
+        return waited, e2
+
+    waited, e2 = asyncio.run(go())
+    assert waited < DELTA / 4 + 0.3 and e2 == [0, 1]
+
+
+def test_tick_does_not_queue_behind_admissions_blocked_on_a_cut_peer():
+    """E1's admissions to the cut C held the shared admission threads for the HTTP timeout each; E1's tick waited
+    for a thread (tick 212 ran 17.5 s after its epoch began; 53 epochs skipped). The tick has its own thread."""
+    import concurrent.futures
+    import time
+
+    async def go():
+        asyncio.get_running_loop().set_default_executor(concurrent.futures.ThreadPoolExecutor(1))
+        fed = Fed(workers=(), http_timeout_s=30.0)
+        await fed.start()
+        await fed.tick(0)
+        fed.router.cut.add("c")
+        blocked = asyncio.get_running_loop().create_task(fed.submit(offered("r1")))  # cqi_chain: Reserve at C
+        await asyncio.sleep(0.2)
+        fed.clock.t = T0 + DELTA
+        t = time.monotonic()
+        await asyncio.wait_for(fed.brokers["E1"].epoch_tick(1), 10)
+        waited = time.monotonic() - t
+        blocked.cancel()
+        await fed.close()
+        return waited
+
+    assert asyncio.run(go()) < DELTA
+
+
+def test_hba_agents_cap_their_cbra_rounds_per_epoch():
+    """The broker's HBA allocator caps one epoch's CBRA rounds (DEVIATION 9 in src.market.hba): 16 rounds of about
+    55 ms each on 5GTN fit a 2 s epoch with its Reserves and the hormone round."""
+    cfg = DomainConfig(domain="E1", topology=TOPO, capacity_s=CAP, table=_table(), tokens_per_demand=TPD,
+                       flags=Flags(allocator="hormone"))
+    assert cfg.hba_epoch_steps == 16
+    assert DomainBroker(cfg)._hba_allocator().params.epoch_cbra_steps == 16

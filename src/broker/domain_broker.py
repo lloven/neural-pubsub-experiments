@@ -438,7 +438,7 @@ class DomainBroker:
             ttl_s=c.ttl_s, now=now, run_id=c.run_id, epoch_s=c.clock.delta_s, flags=c.flags)
         self.host = LockedHost(self.domain_host)
         self._host_pool = concurrent.futures.ThreadPoolExecutor(4, thread_name_prefix=f"host-{self.domain}")
-        # the tick never waits on a peer, so admissions blocked on a cut peer cannot delay it (smoke 2026-10-21)
+        # the tick never waits on a peer, so admissions blocked on a cut peer cannot delay it (first testbed smoke)
         self._tick_pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix=f"tick-{self.domain}")
         self.peers = {d: PeerHost(d, u, c.topology, c.flags, self._call_sync) for d, u in c.peers.items()}
         self.workers: dict[str, WorkerRef] = {}
