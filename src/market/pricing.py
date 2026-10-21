@@ -12,10 +12,9 @@ from __future__ import annotations
 from collections import Counter
 from typing import Iterable, Mapping
 
+from src.market.defaults import DEFAULT_MAX_FACTOR
 from src.market.export import ServiceTable, recipe_seconds
 from src.market.routes import Block, Route
-
-DEFAULT_MAX_FACTOR = 10.0
 
 
 def block_price(unit_cost: float, used: int, full: int, onset: float = 0.0,

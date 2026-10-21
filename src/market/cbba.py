@@ -41,10 +41,9 @@ from dataclasses import dataclass, replace
 from typing import Callable, Hashable, Sequence
 
 from src.market.allocators import EpochView
+from src.market.defaults import DEFAULT_MAX_ROUNDS
 from src.market.routes import TEMPLATES, Route, Topology, admissible_routes, tier_segments
 from src.measurement.epoch_log import Decision
-
-DEFAULT_MAX_ROUNDS = 10
 
 
 def _is_fragment(task) -> bool:

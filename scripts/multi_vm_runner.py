@@ -72,7 +72,8 @@ CAPACITY_DIR = DEPLOY_DIR / "capacity"  # <vm>.json, written by calibrate_infere
 #: 8080 + N_w, tc agent 8092 (15 section 1, F-14). So at most 11 workers.
 N_W_MAX = 11
 RESULTS_BASE = Path(__file__).parent.parent / "results"
-REMOTE_PROJECT_DIR = "~/neural-pubsub"
+#: The code directory on every VM; NPS_REMOTE_DIR overrides it (the v2 testbed tree is not the v1 one).
+REMOTE_PROJECT_DIR = os.environ.get("NPS_REMOTE_DIR", "~/neural-pubsub")
 
 # Module-level override for local VM detection.
 # Set via --local-vm CLI flag or auto-detected from hostname.
@@ -975,17 +976,20 @@ def wait_for_federation(
     timeout_s: int = 120,
     oracle_mode: bool = False,
     dry_run: bool = False,
+    v2: bool = False,
 ) -> bool:
     """Wait until brokers respond to health checks.
 
     In normal mode, checks all 4 VMs' brokers.
     In oracle mode, checks only VM1's broker (the sole broker).
+    ``v2``: the brokers of deploy/topology.yaml (none on the cloud's second VM).
     """
     if dry_run:
         logger.info("[DRY RUN] Would wait for %s...",
                      "oracle broker" if oracle_mode else "federation")
         return True
-    vms_to_check = [VMS[0]] if oracle_mode else VMS
+    owner = _broker_vm_names()
+    vms_to_check = [VMS[0]] if oracle_mode else [v for v in VMS if owner.get(v.name) == v.name] if v2 else VMS
     label = "Oracle broker" if oracle_mode else "All 4 brokers"
     deadline = time.time() + timeout_s
     while time.time() < deadline:
@@ -1024,14 +1028,30 @@ def fetch_inference_metrics(run_dir: Path, dry_run: bool = False) -> None:
     (Path(run_dir) / "inference-metrics.json").write_text(json.dumps(out, indent=1))
 
 
-def collect_results(run_id: str, results_subdir: str = "market", dry_run: bool = False) -> None:
+def collect_results(run_id: str, results_subdir: str = "market", dry_run: bool = False,
+                    merge: bool = False) -> None:
     """Collect results from all VMs to the local results directory.
 
     For the local VM: copies results locally (no rsync needed).
     For remote VMs: rsyncs over SSH.
+    ``merge`` (v2 and centralised arms): each remote VM's ``results/<subdir>/<run id>`` is unpacked into the local
+    run directory, where the replay reads every domain's files (their names are unique per domain or origin).
     """
     results_dir = RESULTS_BASE / results_subdir
     results_dir.mkdir(parents=True, exist_ok=True)
+    if merge:
+        local = results_dir / run_id
+        local.mkdir(parents=True, exist_ok=True)
+        for vm in VMS:
+            if is_local_vm(vm):
+                continue
+            cmd = (f"ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 {vm.ssh_host} "
+                   f"'tar -C {REMOTE_PROJECT_DIR}/results/{results_subdir}/{run_id} -cf - .' | tar -C {local} -xf -")
+            if dry_run:
+                logger.info("[DRY RUN] %s", cmd)
+                continue
+            subprocess.run(cmd, shell=True, check=True, timeout=300)
+        return
     for vm in VMS:
         dst = str(results_dir / run_id / vm.name) + "/"
         if is_local_vm(vm):
@@ -1266,6 +1286,7 @@ def run_single(
     arm: str | None = None,
     v2: bool = False,
     dry_run: bool = False,
+    hold_lock: bool = False,
 ) -> None:
     """Execute a single experiment run on the 4-VM cluster.
 
@@ -1314,8 +1335,7 @@ def run_single(
     # v2 knobs (V4c ruling 5): the HBA consensus seed defaults to the run's seed, CBBA's to the broker's defaults.
     knobs = {}
     if v2:
-        from src.market.cbba import DEFAULT_MAX_ROUNDS
-        from src.market.pricing import DEFAULT_MAX_FACTOR
+        from src.market.defaults import DEFAULT_MAX_FACTOR, DEFAULT_MAX_ROUNDS
         for k, v in (("HBA_SEED", str(seed)), ("CBBA_PARALLELISM", "1.0"), ("CBBA_MAX_ROUNDS", str(DEFAULT_MAX_ROUNDS)),
                      ("POSTED_CAP", str(DEFAULT_MAX_FACTOR)), ("POSTED_ONSET", "0.0")):
             knobs[k] = extra_env.setdefault(k, v)
@@ -1364,9 +1384,10 @@ def run_single(
 
     for vm in VMS:
         assert_cluster_idle(vm, session, dry_run=dry_run)
-    for vm in VMS:
-        write_lock(vm, session, time.time() + warmup_s + measurement_s + 900,
-                   dry_run=dry_run)
+    if not hold_lock:  # a stage driver that holds the lock for its whole stage keeps it between runs
+        for vm in VMS:
+            write_lock(vm, session, time.time() + warmup_s + measurement_s + 900,
+                       dry_run=dry_run)
     failure_errors: list[BaseException] = []
     try:
         # 1. tc agents and the WAN delay table (deploy/wan.yaml), recorded per run
@@ -1398,7 +1419,7 @@ def run_single(
             )
 
             # 3. Wait for federation (oracle: only VM1 broker)
-            if not wait_for_federation(oracle_mode=oracle_mode, dry_run=dry_run):
+            if not wait_for_federation(oracle_mode=oracle_mode, dry_run=dry_run, v2=v2):
                 logger.error("Federation failed, skipping run %s", run_id)
                 stop_cluster(compose_file=compose_file, dry_run=dry_run)
                 _finish("failed")
@@ -1456,7 +1477,7 @@ def run_single(
                 fetch_inference_metrics(run_dir, dry_run=dry_run)
 
             # 7. Collect results
-            collect_results(run_id, results_subdir=results_subdir, dry_run=dry_run)
+            collect_results(run_id, results_subdir=results_subdir, dry_run=dry_run, merge=v2 or centralised)
 
             # 8. Teardown
             stop_cluster(compose_file=compose_file, dry_run=dry_run)
@@ -1466,7 +1487,8 @@ def run_single(
                 stop_tc_agents(dry_run=dry_run)
         finally:
             for vm in VMS:
-                remove_lock(vm, session, dry_run=dry_run)
+                if not hold_lock:
+                    remove_lock(vm, session, dry_run=dry_run)
             if manifest["status"] == "started":     # an exception left the run
                 _finish("aborted")
     if failure_errors:
@@ -1598,24 +1620,32 @@ def run_matrix(args) -> None:
     todo = [r for r in rows if r["run_id"] not in done]
     logger.info("matrix: %d selected, %d completed, %d to run", len(rows), len(rows) - len(todo), len(todo))
     for r in todo:
-        cfg = CONFIG_MAP[MATRIX_CONFIG[r["arm"]]]
-        workload_env = {"LAM_STAR": args.lam_star, "KAPPA": args.kappa, "WORKLOAD": r["workload"],
-                        "RHO": str(r["rho"]), "DYNAMIC_F": str(r["dynamic_f"]), "DEADLINE": r["deadline"],
-                        "MISREPORT": r["misreport"], "MISREPORT_FRACTION": str(r["misreport_fraction"])}
-        if r["mix"] != "uniform":
-            workload_env["TEMPLATE"] = r["mix"]
-        extra_env = {}
-        if r["knob"] == "parallelism":
-            extra_env["CBBA_PARALLELISM"] = str(r["parallelism"])
-        if r["knob"] == "posted_cap_onset":  # the DomainBroker CLI's POSTED_CAP / POSTED_ONSET (stream A)
-            extra_env.update(POSTED_CAP=str(r["cap"]), POSTED_ONSET=str(r["onset"]))
-        run_single(config=MATRIX_CONFIG[r["arm"]], seed=r["seed"], run_id=r["run_id"],
-                   placement_mode=cfg["placement"], governance_config=cfg["governance"],
-                   oracle_mode=cfg.get("oracle_mode", False), arm=cfg.get("arm"), v2=cfg.get("v2", False),
-                   workload_env=workload_env, extra_env=extra_env, results_subdir=MATRIX_SUBDIR,
-                   warmup_s=r["warmup_s"], measurement_s=r["measurement_s"],
-                   failure_fn=_matrix_failure_fn(r, r["run_id"]), wan_emulation=not args.no_wan,
-                   dry_run=args.dry_run)
+        run_row(r, lam_star=args.lam_star, kappa=args.kappa, epoch_s=args.epoch_s,
+                tokens_per_demand=args.tokens_per_demand, wan=not args.no_wan, dry_run=args.dry_run)
+
+
+def run_row(r: dict, *, lam_star, kappa, epoch_s: float = EPOCH_S, tokens_per_demand: float = TOKENS_PER_DEMAND,
+            wan: bool = True, session: str | None = None, hold_lock: bool = False, dry_run: bool = False):
+    """One matrix row as one run: real inference (the endpoint backend) at the stage's Delta and tokens per demand."""
+    cfg = CONFIG_MAP[MATRIX_CONFIG[r["arm"]]]
+    workload_env = {"LAM_STAR": str(lam_star), "KAPPA": str(kappa), "WORKLOAD": r["workload"],
+                    "RHO": str(r["rho"]), "DYNAMIC_F": str(r["dynamic_f"]), "DEADLINE": r["deadline"],
+                    "MISREPORT": r["misreport"], "MISREPORT_FRACTION": str(r["misreport_fraction"])}
+    if r["mix"] != "uniform":
+        workload_env["TEMPLATE"] = r["mix"]
+    extra_env = {"WORKER_COMPUTE_BACKEND": "endpoint", "EPOCH_S": str(float(epoch_s)),
+                 "WORKER_INFERENCE_TOKENS_PER_DEMAND": str(float(tokens_per_demand))}
+    if r["knob"] == "parallelism":
+        extra_env["CBBA_PARALLELISM"] = str(r["parallelism"])
+    if r["knob"] == "posted_cap_onset":  # the DomainBroker CLI's POSTED_CAP / POSTED_ONSET (stream A)
+        extra_env.update(POSTED_CAP=str(r["cap"]), POSTED_ONSET=str(r["onset"]))
+    return run_single(config=MATRIX_CONFIG[r["arm"]], seed=r["seed"], run_id=r["run_id"],
+                      placement_mode=cfg["placement"], governance_config=cfg["governance"],
+                      oracle_mode=cfg.get("oracle_mode", False), arm=cfg.get("arm"), v2=cfg.get("v2", False),
+                      workload_env=workload_env, extra_env=extra_env, results_subdir=MATRIX_SUBDIR,
+                      warmup_s=r["warmup_s"], measurement_s=r["measurement_s"],
+                      failure_fn=_matrix_failure_fn(r, r["run_id"]), wan_emulation=wan, session=session,
+                      hold_lock=hold_lock, dry_run=dry_run)
 
 
 # ---------------------------------------------------------------------------
@@ -1654,6 +1684,9 @@ def main() -> None:
                     help="Python expression over a row's columns, e.g. \"experiment == 'E-A' and seed <= 105\"")
     mx.add_argument("--resume", action="store_true", help="skip run ids whose manifest says completed")
     mx.add_argument("--no-wan", action="store_true", help="matrix runs without tc WAN emulation (local development)")
+    mx.add_argument("--epoch-s", type=float, default=EPOCH_S, help="Delta, from the knee (08b section 1.1)")
+    mx.add_argument("--tokens-per-demand", type=float, default=TOKENS_PER_DEMAND,
+                    help="WORKER_INFERENCE_TOKENS_PER_DEMAND, from the knee (08b section 1.1)")
     args = parser.parse_args()
 
     logging.basicConfig(level=getattr(logging, args.log_level), format="%(asctime)s %(levelname)s %(message)s")
