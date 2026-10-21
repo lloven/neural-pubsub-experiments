@@ -247,6 +247,44 @@ def g_c(run_dir, tpd: float) -> dict:
     return {"checks": checks, "failures": fail}
 
 
+def g_traffic(run_dir) -> dict:
+    """The traffic log (``src.measurement.traffic``) against the epoch log, on the DomainBroker arms: every tick line
+    of domain d at epoch k has one Export row per peer sent by d tagged k (a failed push has no row, and fails
+    this), and every CBBA line's logged consensus ``messages`` equals the round messages (keys ``p<i>/r<j>``) of
+    its clearing on the wire (epoch k - 1's bids, cleared at tick k). Central arms push no Exports: n/a."""
+    import re
+
+    from src.broker.b1_v2 import MODES
+
+    run_dir = Path(run_dir)
+    paths = sorted(run_dir.glob("traffic-*.csv"))
+    recs = [r for r in read_run(run_dir) if r.domain != "exa"]
+    if not paths or any(r.control.get("arm") in MODES for r in recs):
+        return "n/a (no traffic log, or a centralised arm)"
+    exports, rounds = Counter(), Counter()
+    for p in paths:
+        with p.open(newline="") as f:
+            for x in csv.DictReader(f):
+                if x["dir"] != "req" or x["tag"] == "":
+                    continue
+                if x["kind"] == "/v2/export":
+                    exports[(x["sender"], int(x["tag"]))] += 1
+                elif x["kind"] == "/cbba/round" and re.fullmatch(r"p\d+/r\d+", x["key"]):
+                    rounds[int(x["tag"])] += 1
+    peers = len({r.domain for r in recs}) - 1
+    checks, fail = 0, []
+    for r in recs:
+        checks += 1
+        if exports[(r.domain, r.epoch)] != peers:
+            fail.append(f"{r.domain} epoch {r.epoch}: {exports[(r.domain, r.epoch)]} Export rows, {peers} peers")
+        if r.control.get("arm") == "cbba" and "messages" in r.control:
+            checks += 1
+            if rounds[r.epoch - 1] != r.control["messages"]:
+                fail.append(f"{r.domain} epoch {r.epoch}: CBBA logged {r.control['messages']} messages, "
+                            f"{rounds[r.epoch - 1]} on the wire")
+    return {"checks": checks, "failures": fail}
+
+
 def recipe_fit(topology, capacity_s, table, recipes, delta: float) -> list[str]:
     """Every recipe at most C_v = P*_v Delta and every model stage at most Delta on each VM of its block."""
     fail = []
@@ -278,7 +316,7 @@ def report(run_dir, tpd: float | None = None, k0: int | None = None, topology=No
     cap = {v: c for r in recs for v, c in r.capacity_s.items()}
     mpath = run_dir / "inference-metrics.json"
     metrics = json.loads(mpath.read_text()) if mpath.exists() else None
-    out = {"G-b": g_b(run_dir, tpd), "G-c": g_c(run_dir, tpd)}
+    out = {"G-b": g_b(run_dir, tpd), "G-c": g_c(run_dir, tpd), "traffic": g_traffic(run_dir)}
     if metrics:
         out["G-a"] = g_a(metrics, capacity_s=cap if set(metrics) <= set(cap) else None, k0=k0)
         out["G-d"] = g_d(metrics, k0=k0)

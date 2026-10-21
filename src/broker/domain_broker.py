@@ -87,6 +87,7 @@ from src.market.routes import TEMPLATES, Route, Topology, is_cloud_bound
 from src.measurement.epoch_clock import EpochClock
 from src.measurement.epoch_log import EpochLog, EpochRecord, block_id, export_message, parse_block
 from src.measurement.rtt import RttTable
+from src.measurement.traffic import Inbound, TrafficLog
 from src.pipeline.dag import Stage
 from src.workload.schedules import DynamicEvent, OfferedRequest
 
@@ -441,6 +442,8 @@ class DomainBroker:
         self._rr = itertools.count()
         self._log = EpochLog(c.run_dir, c.domain) if c.run_dir is not None else None
         self._exa_log = EpochLog(c.run_dir, "exa") if c.run_dir is not None and c.role == "cloud" else None
+        self.traffic = (TrafficLog(c.run_dir, c.domain, "SL2" if c.flags.sl else c.flags.allocator,
+                                   epoch_of=c.clock.index, now=now) if c.run_dir is not None else None)
         self._rec: Optional[EpochRecord] = None
         self._last_tick: Optional[int] = None
         self._inflight: dict[int, int] = {}  # id(record) -> posted decisions in flight on it
@@ -486,8 +489,30 @@ class DomainBroker:
     async def _post(self, url: str, path: str, body: dict, timeout: float | None = None) -> dict:
         r = await self.client.post(f"{url.rstrip('/')}{path}", json=body,
                                    timeout=timeout or self.config.http_timeout_s)
+        self._observe(r)
         r.raise_for_status()
         return r.json()
+
+    def _observe(self, r: httpx.Response) -> None:
+        """Every outbound call goes on the traffic log (12-PLAN section 13 package 2), its receiver's domain from
+        its URL."""
+        if self.traffic is not None:
+            self.traffic.observe(r, self.domain, self._domain_at(r.request.url))
+
+    def _domain_at(self, url) -> str:
+        """The domain of a broker or worker URL: a peer's (or this) broker, a worker registered here, or a worker a
+        peer exported (direct data plane); "?" if unknown."""
+        def key(u):
+            u = httpx.URL(str(u))
+            return u.host, u.port
+
+        k = key(url)
+        for d, u in {**self.config.peers, self.domain: self.config.self_url}.items():
+            if u and key(u) == k:
+                return d
+        if any(key(w.url) == k for w in self.workers.values()):
+            return self.domain
+        return next((d for d, p in self.peers.items() if any(key(u) == k for _, u in p.workers.values())), "?")
 
     def _call_sync(self, url: str, path: str, body: dict) -> dict:
         """Blocking HTTP from a market thread, run on the broker's loop (never call it on the loop thread)."""
@@ -533,6 +558,8 @@ class DomainBroker:
         """Write the open epoch's line (at shutdown; a tick closes it with ``_close`` once the next one is open)."""
         self._close(self._rec)
         self._rec = None
+        if self.traffic is not None:
+            self.traffic.close()
 
     def _close(self, rec: Optional[EpochRecord]) -> None:
         if rec is not None and self._log is not None:
@@ -687,6 +714,7 @@ class DomainBroker:
             except (httpx.HTTPError, asyncio.TimeoutError):
                 return
             self.rtt.observe(d, 1000 * (time.perf_counter() - t))
+            self._observe(r)
 
         for _ in range(self.config.rtt_probes):
             await asyncio.gather(*(one(d, u) for d, u in self.config.peers.items()))
@@ -985,6 +1013,7 @@ class DomainBroker:
     async def _send_stage(self, plan: dict, sid: str, t_done_in: Mapping[str, float], url: str) -> None:
         body = {**stage_assignment(plan, sid, t_done_in), "t_send": self.now()}
         r = await self.client.post(f"{url.rstrip('/')}/execute", json=body, timeout=self.config.http_timeout_s)
+        self._observe(r)
         r.raise_for_status()
 
     async def _run_origin(self, req_id: str, stage_vms: dict) -> None:
@@ -1145,6 +1174,7 @@ class DomainBroker:
             try:
                 r = await self.client.post(f"{w.url.rstrip('/')}/execute", json=payload,
                                            timeout=self.config.dispatch_timeout_s)
+                self._observe(r)
                 r.raise_for_status()
                 return
             except httpx.HTTPError as exc:
@@ -1522,6 +1552,10 @@ class DomainBroker:
             broker.close_record()
 
         app = FastAPI(title=f"DomainBroker [{self.domain}]", lifespan=lifespan)
+        # inbound calls no broker sends: a worker registers and reports here only if it is this domain's (refused
+        # otherwise; its result_url is its host broker), a generator submits at its own origin edge
+        app.add_middleware(Inbound, get_log=lambda: broker.traffic, sender_of=lambda path, body: broker.domain,
+                           receiver=self.domain)
 
         @app.get("/rtt")
         def rtt() -> dict:

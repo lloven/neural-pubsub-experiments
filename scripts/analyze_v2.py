@@ -158,6 +158,67 @@ def misreport_gain(rows: Iterable[Mapping], n_boot: int = 5000, seed: int = 0) -
     return out
 
 
+# ------------------------------------------------------------------ cross-domain information (12-PLAN section 13 item 2)
+
+#: The control exchanges between an arrival and its decision; each distinct (kind, key) crossing a domain boundary in
+#: an epoch is one round (parallel calls to several hosts are one round). Exports are per epoch, not per decision.
+DECISION_KINDS = ("/v2/bids", "/cbba/round", "/hba/round", "/v2/reserve", "/v2/alive", "/v2/commit", "/v2/submit")
+TRAFFIC_METRICS = ("messages", "bytes", "fields_leaf", "fields_top", "rounds", "data_messages", "data_bytes",
+                   "control_messages_all")
+
+
+def traffic_summary(run_dir, k0: int | None = None, k1: int | None = None) -> dict:
+    """A run's ``traffic-*.csv`` (``src.measurement.traffic``) per epoch in [k0, k1] and per arm.
+
+    Per epoch, over messages whose sender and receiver domains differ: ``messages`` (control requests), ``bytes``,
+    ``fields_leaf`` and ``fields_top`` (control requests and replies), ``rounds`` (``DECISION_KINDS``),
+    ``data_messages`` and ``data_bytes`` (worker-to-worker stage hand-offs, requests); ``control_messages_all``
+    counts control requests inside domains too. Every epoch with a tick line or a message is a row (zeros
+    included). Per arm (the manifest's, else the CSV's): the mean and median of each metric over the epochs.
+    """
+    from pathlib import Path
+
+    from src.measurement.epoch_log import read_manifest, read_run
+
+    run_dir = Path(run_dir)
+    rows = []
+    for p in sorted(run_dir.glob("traffic-*.csv")):
+        with p.open(newline="") as f:
+            rows += list(csv.DictReader(f))
+    arm = read_manifest(run_dir).get("arm") or next((r["arm"] for r in rows), "")
+    inside = lambda k: (k0 is None or k >= k0) and (k1 is None or k <= k1)  # noqa: E731
+    per = {k: dict.fromkeys(TRAFFIC_METRICS, 0) for k in sorted({r.epoch for r in read_run(run_dir)
+                                                                 if r.domain != "exa" and inside(r.epoch)})}
+    rounds: dict[int, set] = defaultdict(set)
+    for r in rows:
+        k = int(r["epoch"])
+        if not inside(k):
+            continue
+        e = per.setdefault(k, dict.fromkeys(TRAFFIC_METRICS, 0))
+        cross, req = r["sender"] != r["receiver"], r["dir"] == "req"
+        if r["plane"] == "data":
+            if cross and req:
+                e["data_messages"] += 1
+                e["data_bytes"] += int(r["bytes"])
+            continue
+        e["control_messages_all"] += req
+        if not cross:
+            continue
+        e["messages"] += req
+        e["bytes"] += int(r["bytes"])
+        e["fields_leaf"] += int(r["fields_leaf"])
+        e["fields_top"] += int(r["fields_top"])
+        if req and r["kind"] in DECISION_KINDS:
+            rounds[k].add((r["kind"], r["key"]))
+    epochs = [{"arm": arm, "epoch": k, **e, "rounds": len(rounds[k])} for k, e in sorted(per.items())]
+    summ = {"epochs": len(epochs)}
+    for m in TRAFFIC_METRICS:
+        v = [e[m] for e in epochs]
+        summ[f"{m}_mean"] = float(np.mean(v)) if v else float("nan")
+        summ[f"{m}_median"] = float(np.median(v)) if v else float("nan")
+    return {"epochs": epochs, "arms": {arm: summ}}
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("csv")

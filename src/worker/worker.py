@@ -719,15 +719,19 @@ class Worker:
                 pipeline_id=a.pipeline_id, stage_id=sid, stage_type=a.stage_type,
                 computational_demand=a.computational_demand, input_data=a.input_data, metadata=a.metadata,
                 result_url=a.result_url))
-        error = None
+        error, sent = None, []
         if result.success:  # forward first (the data plane), then report (the broker's ledger, off the path)
-            error = await self._forward(plan, sid, result.end_time)
+            error = await self._forward(plan, sid, result.end_time, sent)
         await self._report_result(result, result_url=a.result_url, extra={
             "route_plan": plan, "t_ready": t_ready, "t_send": st["t_send"], "skipped": st["skipped"],
-            "next_hop_error": error})
+            "next_hop_error": error, "forwarded": sent})
 
-    async def _forward(self, plan: dict, sid: str, t_done: float) -> Optional[str]:
-        """POST the stage's output to every successor's reserved worker; the first failure, or None."""
+    async def _forward(self, plan: dict, sid: str, t_done: float, sent: Optional[list] = None) -> Optional[str]:
+        """POST the stage's output to every successor's reserved worker; the first failure, or None. ``sent``
+        collects each delivered hand-off's measured size (``traffic.measure`` of request and reply), which the
+        stage report carries to the host broker's traffic log (12-PLAN section 13 package 2)."""
+        from src.measurement.traffic import measure
+
         succ = [y for x, y in plan["edges"] if x == sid and y in plan["stages"]]
 
         async def one(nxt: str) -> Optional[str]:
@@ -735,6 +739,8 @@ class Worker:
             try:
                 r = await self._http_client.post(f"{plan['stages'][nxt]['url'].rstrip('/')}/execute", json=body,
                                                  timeout=5.0)
+                if sent is not None:
+                    sent.append({"to": nxt, "req": measure(r.request.content), "resp": measure(r.content)})
                 r.raise_for_status()
             except httpx.HTTPError as exc:
                 logger.warning("next hop %s of %s/%s unreachable: %s", nxt, plan["req_id"], sid, exc)
