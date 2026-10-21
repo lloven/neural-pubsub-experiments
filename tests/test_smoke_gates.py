@@ -174,3 +174,13 @@ def test_hba_counter_check_holds_from_consensus_when_the_data_show_it():
     never = _hba_lines({**{k: None for k in range(25)}, **{k: 16 for k in range(25, 40)}})
     assert ts.non_vacuity(row, {}, never, **kw) == [
         "vacuous: HBA counter cbra_steps on 30 of 70 measured edge tick lines"]  # no consensus: from k0 = 5
+
+
+def test_traffic_gate_skips_the_first_common_tick_where_a_late_peer_is_not_yet_up():
+    """kappa k4 on the testbed: C began ticking at epoch 9, after E1's and E2's epoch-9 Exports to it had
+    failed; brokers start one after another as they stop one after another, so the first common tick
+    is a boundary like the last."""
+    run = Path(__file__).parent / "fixtures" / "smoke" / "startup"
+    out = gates.g_traffic(run)
+    assert out["failures"] == []
+    assert out["checks"] > 0

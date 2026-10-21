@@ -150,7 +150,9 @@ def test_gate_flags_a_missing_export_row(tmp_path):
     assert g_traffic(tmp_path)["failures"] == []
     p = tmp_path / "traffic-E2.csv"
     lines = p.read_text().splitlines()
-    drop = next(i for i, ln in enumerate(lines) if "/v2/export" in ln and ",req," in ln)
+    tag = lines[0].split(",").index("tag")  # epoch 1: inside the checked span (the first and last common ticks are not)
+    drop = next(i for i, ln in enumerate(lines)
+                if "/v2/export" in ln and ",req," in ln and ln.split(",")[tag] == "1")
     p.write_text("\n".join(lines[:drop] + lines[drop + 1:]) + "\n")
     assert g_traffic(tmp_path)["failures"]
 

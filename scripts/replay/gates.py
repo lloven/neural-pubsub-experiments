@@ -281,8 +281,9 @@ def g_traffic(run_dir, window=None) -> dict:
     of domain d at epoch k has one Export row per peer sent by d tagged k (a failed push has no row, and fails
     this), and every CBBA line's logged consensus ``messages`` equals the round messages (keys ``p<i>/r<j>``) of
     its clearing on the wire (epoch k - 1's bids, cleared at tick k). Only epochs every domain ticked are checked,
-    the last of them excluded: brokers stop one after another, so the run's last common tick and any tick after it
-    can find a peer gone (teardown). Central arms push no Exports: n/a. ``window`` (``fault_window``): inside it a
+    the first and last of them excluded: brokers start and stop one after another, so the run's first common tick
+    can push to a peer not yet up (start-up) and its last common tick, or any tick after it, can find a peer gone
+    (teardown). Central arms push no Exports: n/a. ``window`` (``fault_window``): inside it a
     push across a cut pair may fail; every other push of the window still needs its row."""
     import re
 
@@ -309,6 +310,7 @@ def g_traffic(run_dir, window=None) -> dict:
         ticked[r.domain].add(r.epoch)
     common = set.intersection(*ticked.values()) if ticked else set()
     common.discard(max(common, default=None))
+    common.discard(min(common, default=None))  # start-up: a peer may begin ticking after the others' pushes
     peers = len(ticked) - 1
     checks, fail = 0, []
     for r in (r for r in recs if r.epoch in common):
