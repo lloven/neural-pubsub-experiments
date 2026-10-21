@@ -275,3 +275,16 @@ def test_distributed_capped_rounds_keep_the_agents_in_lockstep():
     got = _threads([0, 1], run)
     assert got[0][1] == got[1][1] == 7 and sent[0] == sent[1] == list(range(8))
     assert got[0][0] == pytest.approx(got[1][0])
+
+
+def test_testbed_pools_reach_consensus_inside_the_full_runs_warm_up():
+    """Full runs warm up 120 s = 60 epochs at Delta 2 s; at 16 rounds per epoch the 5GTN pools (P* 3 and 7) reach
+    consensus in about 18 epochs (then 0 rounds per epoch)."""
+    cap = {**CAP, "vm1": 3 * 2.0, "vm2": 7 * 2.0}
+    _, view, _ = federation(cap=cap)
+    alloc = hba.HbaAllocator(TOPO, cap, params=hba.HbaParams(epoch_cbra_steps=16))
+    for k in range(60):
+        alloc.allocate(batch(view, []))
+        if alloc.last.cbra_steps == 0:
+            break
+    assert alloc.last.cbra_steps == 0 and k <= 25, k

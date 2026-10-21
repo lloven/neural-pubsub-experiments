@@ -245,6 +245,12 @@ def measured_epochs(recs, k0: int) -> int:
     return len({r.epoch for r in recs if r.epoch >= k0})
 
 
+def hba_consensus_epoch(recs, edges):
+    """The first epoch whose edge lines took 0 CBRA rounds: the pools agreed (they move only by CBRA steps, so they
+    stay agreed); None if the run never got there."""
+    return min((r.epoch for r in recs if r.domain in edges and r.control.get("cbra_steps") == 0), default=None)
+
+
 def non_vacuity(row, rep, recs, *, arm, rho, expected_epochs, edges, r5=None) -> list[str]:
     fail = []
     if rho >= VACUITY_RHO and not row["admitted"]:
@@ -258,7 +264,9 @@ def non_vacuity(row, rep, recs, *, arm, rho, expected_epochs, edges, r5=None) ->
     if isinstance(rep.get("G-b"), dict) and not sum(rep["G-b"].get("rows", {}).values()):
         fail.append("vacuous: G-b checked 0 stage rows")
     if (key := ARM_COUNTER.get(arm)) is not None:
-        lines = [r for r in recs if r.domain in edges and r.epoch >= row["k0"]]
+        # HBA: from consensus when the data show it (the warm-up may end before it), else from the warm-up end
+        k = hba_consensus_epoch(recs, edges) if arm == "HBA" else None
+        lines = [r for r in recs if r.domain in edges and r.epoch >= (row["k0"] if k is None else k)]
         have = sum(key in r.control for r in lines)
         if not lines or have < VACUITY_SHARE * len(lines):
             fail.append(f"vacuous: {arm} counter {key} on {have} of {len(lines)} measured edge tick lines")
@@ -329,6 +337,12 @@ def gate_run(run_dir) -> dict:
         r5 = gates.r5(run_dir)
         out["r5"] = {k: r5[k] for k in ("exa_epochs", "over_bid_epochs", "share", "valid")}
         fail += r5["failures"]
+    if arm == "HBA":
+        out["hba_consensus_epoch"] = k_c = hba_consensus_epoch(recs, set(topo.edges))
+        if k_c is None or k_c > k0:
+            out.setdefault("pre_warnings", []).append(
+                f"HBA pools reached consensus {'never' if k_c is None else f'at epoch {k_c}'}, after the warm-up "
+                f"(k0 {k0})")
     fail += non_vacuity(row, rep, recs, arm=arm, rho=max((g["rho"] for g in gens), default=0.0),
                         expected_epochs=man["measurement_s"] / man["epoch_s"], edges=set(topo.edges), r5=out.get("r5"))
     if arm not in CENTRAL.values():
@@ -336,7 +350,7 @@ def gate_run(run_dir) -> dict:
         out["prices"] = manipulation(run_dir)
     cpath = run_dir / "core0.json"
     out["core0"] = json.loads(cpath.read_text()) if cpath.exists() else {}
-    out["warnings"] = core0_warnings(out["core0"]) if out["core0"] else ["no core0.json"]
+    out["warnings"] = out.pop("pre_warnings", []) + (core0_warnings(out["core0"]) if out["core0"] else ["no core0.json"])
     out.update(failures=fail, ok=not fail)
     (run_dir / "gates.json").write_text(json.dumps(out, indent=1, default=str))
     return out

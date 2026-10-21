@@ -151,3 +151,26 @@ def test_no_admission_is_fine_below_half_load():
 def test_exa_without_r5_epochs_is_vacuous():
     assert "vacuous: EXA R-5 counted 0 EXA epochs" in _vac("cbba", arm="EXA", r5={"exa_epochs": 0})
     assert "vacuous: EXA R-5 counted 0 EXA epochs" not in _vac("cbba", arm="EXA", r5={"exa_epochs": 40})
+
+
+def _hba_lines(steps_by_epoch):
+    from types import SimpleNamespace
+    return [SimpleNamespace(domain=d, epoch=k, control={} if s is None else {"arm": "hormone", "cbra_steps": s})
+            for k, s in steps_by_epoch.items() for d in ("E1", "E2")]
+
+
+def test_hba_consensus_epoch_is_the_first_with_zero_rounds():
+    lines = _hba_lines({**{k: 16 for k in range(18)}, **{k: 0 for k in range(18, 40)}})
+    assert ts.hba_consensus_epoch(lines, EDGES) == 18
+    assert ts.hba_consensus_epoch(_hba_lines({k: 16 for k in range(40)}), EDGES) is None
+
+
+def test_hba_counter_check_holds_from_consensus_when_the_data_show_it():
+    """The counter is required from the consensus epoch (when the data show one), else from the warm-up end."""
+    row = {"admitted": 5, "offered": 9, "epochs": 30, "k0": 5}
+    kw = dict(arm="HBA", rho=1.3, expected_epochs=30, edges=EDGES)
+    late = _hba_lines({**{k: None for k in range(30)}, **{k: 16 for k in range(30, 32)}, **{k: 0 for k in range(32, 40)}})
+    assert ts.non_vacuity(row, {}, late, **kw) == []  # missing on 50 of 70 lines from k0, none from consensus (32)
+    never = _hba_lines({**{k: None for k in range(25)}, **{k: 16 for k in range(25, 40)}})
+    assert ts.non_vacuity(row, {}, never, **kw) == [
+        "vacuous: HBA counter cbra_steps on 30 of 70 measured edge tick lines"]  # no consensus: from k0 = 5
