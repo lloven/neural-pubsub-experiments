@@ -1,0 +1,27 @@
+{
+ "arm": "CBBA",
+ "commit": "",
+ "compose_file": "deploy/docker-compose.vm.yaml",
+ "config": "CBBA",
+ "deadline": "tight",
+ "epoch_s": 2.0,
+ "epoch_t0": 1792573931.0,
+ "generator_t0": 1792573967.0,
+ "governance_config": "all",
+ "measurement_s": 30,
+ "outside_proved_region": false,
+ "placement_mode": "v2",
+ "run_id": "SMOKE_CBBA_quick_W0-rho1.3_tight_seed-1",
+ "seed": 1,
+ "service_curve_sha256": {
+  "vm1": "6c3a8815c056507480e17cfacfaecc3c6e36465062e5b689925d0269c0169c32",
+  "vm2": "73d568ed36b173c0b38ee768c72d937234ec68ea85e75f852eb99c93439f993f",
+  "vm3": "a76d4b9979f8cc27ab6e16a1b9387fcf4838826f340b356c720281554ba83a26",
+  "vm4": "dd2343b6b2f74fb8315a47df73b75e23c0dd69742279e3375b9a93095a5f793a"
+ },
+ "status": "completed",
+ "t_end": 1792574032.4810503,
+ "t_start": 1792573931.0780897,
+ "tokens_per_demand": 3615.0,
+ "warmup_s": 15
+}

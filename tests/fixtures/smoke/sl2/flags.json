@@ -1,0 +1,23 @@
+{
+ "ALLOCATOR": "posted",
+ "ARM": "SL2",
+ "CBBA_MAX_ROUNDS": "10",
+ "CBBA_PARALLELISM": "1.0",
+ "CENTRE_DOMAIN": "third_party",
+ "DATA_PLANE": "direct",
+ "FEDERATION": "on",
+ "GOVERNANCE": "on",
+ "HBA_SEED": "1",
+ "OFFERED_TEMPLATES": "all",
+ "POSTED_CAP": "10.0",
+ "POSTED_ONSET": "0.0",
+ "PRICES": "posted",
+ "RESERVATION_LEDGER": "on",
+ "arm": "SL2",
+ "config": "SL2",
+ "deadline": "tight",
+ "failure_injection": false,
+ "outside_proved_region": true,
+ "seed": 1,
+ "wan_emulation": true
+}

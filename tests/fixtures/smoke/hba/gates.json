@@ -1,0 +1,47 @@
+{
+ "arm": "HBA",
+ "summary": {
+  "k0": 25,
+  "offered": 275,
+  "admitted": 0,
+  "post_errors": 0,
+  "epochs": 21,
+  "V-1": 0,
+  "V-2": 0,
+  "V-6": 0,
+  "other_gate_failures": 0,
+  "warmup_gate_failures": 0,
+  "skipped_epochs": 0,
+  "epoch_skipped": 0,
+  "inference_gate": "pass",
+  "max_busy_share": 0.0,
+  "G-e": "n/a",
+  "arm": "HBA"
+ },
+ "report": {
+  "G-b": {
+   "ratio": {},
+   "rows": {},
+   "failures": []
+  },
+  "G-c": {
+   "checks": 159,
+   "failures": []
+  },
+  "G-a": {
+   "epochs": 0,
+   "failures": [],
+   "max_busy_share": 0.0
+  },
+  "G-d": {
+   "epochs": 0,
+   "failures": [],
+   "max_idle_queued_share": 0.0
+  },
+  "recipe_fit": {
+   "failures": []
+  },
+  "wait_vs_service_ms": {},
+  "failures": 0
+ }
+}
