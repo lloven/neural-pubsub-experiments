@@ -137,10 +137,13 @@ def test_gate_flags_a_missing_export_row(tmp_path):
         await fed.start()
         for k in range(2):
             await fed.tick(k)
-        # teardown: E1 ticks once more after its peers stopped; its pushes fail, outside the common epochs
+        # teardown: every broker ticks epoch 2 while E1 is already stopping (pushes to it fail), then E1 ticks once
+        # more after its peers stopped; the run's last common tick and the ticks after it race the shutdown
+        fed.router.down |= {"e1"}
+        await fed.tick(2)
         fed.router.down |= {"e2", "c"}
         fed.clock.t += 2.0
-        await fed.brokers["E1"].epoch_tick(2)
+        await fed.brokers["E1"].epoch_tick(3)
         await fed.close()
 
     asyncio.run(go())
