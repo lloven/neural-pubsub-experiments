@@ -166,20 +166,31 @@ def test_central_arm_reports_dispatch_and_requests_cross_to_the_centre(tmp_path)
     b._traffic_log.close()
     rows = _rows(tmp_path)
     assert {p.name for p in tmp_path.glob("traffic-*.csv")} == {"traffic-E1.csv"}
-    # the E2 generator's request crosses to the centre on vm1 (E1)
-    assert any(x["kind"] == "/v2/submit" and x["sender"] == "E2" and x["receiver"] == "E1" and x["dir"] == "req"
+    # the centre is its own endpoint "E1:centre" (hosted on vm1, E1's VM; CENTRE_DOMAIN picks the view)
+    assert any(x["kind"] == "/v2/submit" and x["sender"] == "E2" and x["receiver"] == "E1:centre" and x["dir"] == "req"
                for x in rows)
     # the route plan goes from the centre to the source stage's worker on E2's VM, the reports come back
-    assert any(x["kind"] == "/execute" and x["plane"] == "control" and x["sender"] == "E1" and x["receiver"] == "E2"
-               for x in rows)
-    assert any(x["kind"] == "/result" and x["sender"] != "E1" and x["receiver"] == "E1" for x in rows)
+    assert any(x["kind"] == "/execute" and x["plane"] == "control" and x["sender"] == "E1:centre"
+               and x["receiver"] == "E2" for x in rows)
+    reports = [x for x in rows if x["kind"] == "/result" and x["dir"] == "req"]
+    assert reports and all(x["receiver"] == "E1:centre" and x["sender"] in ("E1", "E2", "C") for x in reports)
     assert all(x["arm"] == "b1_v2" for x in rows)
+    # the centre made the plan: no report carries it back
+    plan_bytes = min(len(json.dumps(b["route_plan"])) for _, _, path, b in seen if path == "/execute")
+    assert all(not b.get("route_plan") for _, _, path, b in seen if path == "/result")
+    assert max(int(x["bytes"]) for x in reports) < plan_bytes
+
+
+def _gen(run_dir, t0=10.0, warmup=0.0, epoch_t0=10.0, epoch_s=1.0):
+    (run_dir / "gen-E1.json").write_text(json.dumps({"t0": t0, "warmup": warmup, "epoch_t0": epoch_t0,
+                                                     "epoch_s": epoch_s}))
 
 
 def test_traffic_summary_per_epoch_and_per_arm(tmp_path):
     from scripts.analyze_v2 import traffic_summary
 
     (tmp_path / "manifest.json").write_text(json.dumps({"arm": "DEP"}))
+    _gen(tmp_path)
     log = traffic.TrafficLog(tmp_path, "E1", "posted", epoch_of=lambda t: int(t), now=lambda: 0.0)
 
     def row(epoch, s, r, kind, b, plane="control", key="", direction="req"):
@@ -194,12 +205,15 @@ def test_traffic_summary_per_epoch_and_per_arm(tmp_path):
     row(0, "E1", "C", "/v2/reserve", 40)
     row(0, "E1", "C", "/v2/commit", 40)
     row(0, "E1", "C", "/execute", 500, plane="data")
+    row(0, "E1", "C", "/health", 0)  # an RTT probe: out of the headline (every arm could probe), in the *_all
+    row(0, "C", "E1", "/health", 105, direction="resp")
     row(1, "E1", "C", "/v2/export", 100)
     log.close()
     s = traffic_summary(tmp_path)
     e0, e1 = s["epochs"]
     assert e0 == {"arm": "DEP", "epoch": 0, "messages": 4, "bytes": 290, "fields_leaf": 10, "fields_top": 5,
-                  "rounds": 2, "data_messages": 1, "data_bytes": 500, "control_messages_all": 5}
+                  "rounds": 2, "data_messages": 1, "data_bytes": 500, "control_messages_in_domain": 5,
+                  "messages_all": 5, "bytes_all": 395}
     assert e1["messages"] == 1 and e1["rounds"] == 0 and e1["bytes"] == 100
     a = s["arms"]["DEP"]
     assert a["epochs"] == 2 and a["messages_mean"] == 2.5 and a["messages_median"] == 2.5
@@ -209,3 +223,68 @@ def test_traffic_summary_per_epoch_and_per_arm(tmp_path):
     assert a["by_kind"]["control /v2/export"] == {"messages": 1.5, "bytes": 155.0}
     assert a["by_kind"]["data /execute"] == {"messages": 0.5, "bytes": 250.0}
     assert "control /v2/submit" not in a["by_kind"]
+    assert a["by_kind"]["control /health"] == {"messages": 0.5, "bytes": 52.5}
+    assert traffic_summary(tmp_path, exclude_kinds=())["epochs"][0]["messages"] == 5
+
+
+def test_traffic_summary_k0_from_the_warmup(tmp_path):
+    from scripts.analyze_v2 import traffic_summary
+
+    log = traffic.TrafficLog(tmp_path, "E1", "posted", epoch_of=lambda t: int(t), now=lambda: 0.0)
+    for k in range(6):
+        log._write({"t": 0.0, "epoch": k, "tag": "", "arm": "posted", "sender": "E1", "receiver": "C",
+                    "kind": "/v2/export", "plane": "control", "dir": "req", "bytes": 1, "fields_top": 1,
+                    "fields_leaf": 1, "req_id": "", "key": ""})
+    log.close()
+    with pytest.raises(ValueError, match="warm-up"):  # no k0 and no generator record: never silently all epochs
+        traffic_summary(tmp_path)
+    _gen(tmp_path, t0=12.0, warmup=2.0, epoch_t0=10.0, epoch_s=1.0)  # measurement from t = 14: epoch 4
+    assert [e["epoch"] for e in traffic_summary(tmp_path)["epochs"]] == [4, 5]
+
+
+def test_centre_domain_view_from_flags(tmp_path):
+    from scripts.analyze_v2 import traffic_summary
+
+    _gen(tmp_path)
+    log = traffic.TrafficLog(tmp_path, "E1", "b1_v2", epoch_of=lambda t: 0, now=lambda: 0.0)
+    for s_, r in (("E1", "E1:centre"), ("E2", "E1:centre")):
+        log._write({"t": 0.0, "epoch": 0, "tag": "", "arm": "b1_v2", "sender": s_, "receiver": r,
+                    "kind": "/result", "plane": "control", "dir": "req", "bytes": 10, "fields_top": 1,
+                    "fields_leaf": 1, "req_id": "", "key": ""})
+    log.close()
+    assert traffic_summary(tmp_path)["epochs"][0]["messages"] == 2  # default: the centre is a third party
+    (tmp_path / "flags.json").write_text(json.dumps({"CENTRE_DOMAIN": "host"}))
+    assert traffic_summary(tmp_path)["epochs"][0]["messages"] == 1  # host view: E1's own report stays inside E1
+    assert Flags().centre_domain == "third_party" and Flags().record()["CENTRE_DOMAIN"] == "third_party"
+    with pytest.raises(ValueError):
+        Flags(centre_domain="nowhere")
+
+
+def test_reports_carry_the_plan_only_where_the_host_lacks_it(tmp_path):
+    """A worker's stage report never carries a route plan its broker holds: the origin built it, a peer host asks
+    for it once per pipeline (``need_plan``), so report bytes do not grow with the plan."""
+    async def go():
+        fed = Fed(tmp_path)
+        await fed.start()
+        await fed.tick(0)
+        for i in range(3):
+            fed.clock.t += 0.1
+            await fed.submit(offered(f"r{i}", template="cqi_chain", origin="E2" if i % 2 else "E1"))
+        await fed.drain()
+        await fed.close()
+        return fed
+
+    fed = asyncio.run(go())
+    plan_bytes = min(len(json.dumps(b["route_plan"])) for b in fed.router.calls(None, "/execute"))
+    carried = {}
+    for host, method, path, body in fed.router.log:
+        if path == "/result" and body.get("route_plan"):
+            carried.setdefault((host, body["pipeline_id"]), 0)
+            carried[(host, body["pipeline_id"])] += 1
+    origin = {"r0": "e1", "r1": "e2", "r2": "e1"}
+    assert carried and all(n == 1 and host != origin[pid] for (host, pid), n in carried.items())
+    assert all(fed.brokers[d].completed[r]["success"] for r, d in (("r0", "E1"), ("r1", "E2"), ("r2", "E1")))
+    planless = [x for x in _rows(tmp_path) if x["kind"] == "/result" and x["dir"] == "req"]
+    assert max(int(x["bytes"]) for x in planless if int(x["bytes"]) < plan_bytes)  # plan-free reports exist
+    small = sum(int(x["bytes"]) < plan_bytes for x in planless)
+    assert small == len(planless) - sum(carried.values())

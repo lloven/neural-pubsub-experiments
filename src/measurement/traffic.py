@@ -8,8 +8,8 @@ wire at run time:
 - inbound: the calls that no broker sends (``INBOUND``: worker registrations and stage reports, generator submits),
   recorded by the receiving broker (``Inbound``), so every message is counted once;
 - data plane: a worker's stage-output hand-off to the next reserved worker (``DATA_PLANE=direct``) is measured by
-  the sending worker and carried in its stage report (``forwarded``); the host broker writes it with
-  ``plane=data``.
+  the sending worker and carried in its stage report's ``x-nps-forwarded`` header (outside the measured body, so
+  the measurement adds no bytes to the report); the host broker writes it with ``plane=data``.
 
 A row's ``sender`` and ``receiver`` are topology domains (a worker's is its VM's); a message crosses a domain
 boundary iff they differ. ``bytes`` is the HTTP body (headers excluded); ``fields_top`` the top-level fields and
@@ -100,16 +100,15 @@ class TrafficLog:
         self.record(sender, receiver, req.url.path, measure(req.content), measure(response.content),
                     body=_json(req.content))
 
-    def inbound(self, path: str, body_bytes: bytes, reply_bytes: bytes, sender: str, receiver: str) -> None:
-        """An inbound call; a direct-plane stage report also yields the worker's measured data hand-offs."""
+    def inbound(self, path: str, body_bytes: bytes, reply_bytes: bytes, sender: str, receiver: str,
+                forwarded: bytes = b"") -> None:
+        """An inbound call; a direct-plane stage report's ``x-nps-forwarded`` header also yields the worker's
+        measured data hand-offs ([{to, src, dst, req, resp}])."""
         body = _json(body_bytes)
         self.record(sender, receiver, path, measure(body_bytes), measure(reply_bytes), body=body)
-        if path == "/result" and isinstance(body, dict) and body.get("forwarded") and body.get("route_plan"):
-            st = body["route_plan"]["stages"]
-            src = st[body["stage_id"]]["domain"]
-            for f in body["forwarded"]:
-                self.record(src, st[f["to"]]["domain"], "/execute", f["req"], f["resp"],
-                            body={"req_id": body["pipeline_id"]}, plane="data")
+        rid = body.get("pipeline_id", "") if isinstance(body, dict) else ""
+        for f in _json(forwarded) or ():
+            self.record(f["src"], f["dst"], "/execute", f["req"], f["resp"], body={"req_id": rid}, plane="data")
 
     def close(self) -> None:
         if self._f is not None:
@@ -143,4 +142,6 @@ class Inbound:
 
         await self.app(scope, rcv, snd)
         path = scope["path"]
-        log.inbound(path, bytes(req), bytes(resp), self.sender_of(path, _json(bytes(req))) or "?", self.receiver)
+        fwd = dict(scope.get("headers") or ()).get(b"x-nps-forwarded", b"")
+        log.inbound(path, bytes(req), bytes(resp), self.sender_of(path, _json(bytes(req))) or "?", self.receiver,
+                    fwd)

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import time
@@ -722,9 +723,14 @@ class Worker:
         error, sent = None, []
         if result.success:  # forward first (the data plane), then report (the broker's ledger, off the path)
             error = await self._forward(plan, sid, result.end_time, sent)
-        await self._report_result(result, result_url=a.result_url, extra={
-            "route_plan": plan, "t_ready": t_ready, "t_send": st["t_send"], "skipped": st["skipped"],
-            "next_hop_error": error, "forwarded": sent})
+        extra = {"direct": True, "t_ready": t_ready, "t_send": st["t_send"], "skipped": st["skipped"],
+                 "next_hop_error": error}
+        # the hand-offs' measured sizes ride in a header, outside the measured body (traffic.Inbound)
+        headers = {"x-nps-forwarded": json.dumps([{**f, "src": plan["stages"][sid]["domain"],
+                                                   "dst": plan["stages"][f["to"]]["domain"]} for f in sent])}
+        reply = await self._report_result(result, result_url=a.result_url, extra=extra, headers=headers)
+        if (reply or {}).get("status") == "need_plan":  # the host has not seen this pipeline yet: send the plan once
+            await self._report_result(result, result_url=a.result_url, extra={**extra, "route_plan": plan})
 
     async def _forward(self, plan: dict, sid: str, t_done: float, sent: Optional[list] = None) -> Optional[str]:
         """POST the stage's output to every successor's reserved worker; the first failure, or None. ``sent``
@@ -752,7 +758,8 @@ class Worker:
 
     async def _report_result(
         self, result: StageResult, *, result_url: str = "", extra: Optional[dict] = None,
-    ) -> None:
+        headers: Optional[dict] = None,
+    ) -> Optional[dict]:
         """POST the stage result back to the broker.
 
         Sends to ``{result_url}/result`` if ``result_url`` is supplied
@@ -801,9 +808,10 @@ class Worker:
                     f"{target_url}/result",
                     json=payload,
                     timeout=5.0,
+                    headers=headers,
                 )
                 response.raise_for_status()
-                return  # success
+                return response.json()  # success
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
                 if attempt == 0:

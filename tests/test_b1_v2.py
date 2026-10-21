@@ -567,7 +567,8 @@ def test_direct_plane_forwards_worker_to_worker(tmp_path):
         assert src == (placement[preds[0]] if preds else None), sid  # roots from the broker, the rest worker-to-worker
     b._send_to_worker.assert_not_called()
     reports = [body for _, host, path, body in seen if path == "/result"]
-    assert {r["stage_id"] for r in reports} == set(dag.stages) and all(r["route_plan"] for r in reports)
+    assert {r["stage_id"] for r in reports} == set(dag.stages) and all(r["direct"] for r in reports)
+    assert not any(r.get("route_plan") for r in reports)  # the centre made the plan: no report carries it back
     assert all(b.central.outstanding(vm) == 0 for vm in P_STAR)
 
 

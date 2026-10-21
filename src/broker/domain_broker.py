@@ -1191,7 +1191,7 @@ class DomainBroker:
         return max([run.t_admit, *done])
 
     async def stage_result(self, req: StageResultRequest) -> dict:
-        if req.route_plan is not None:
+        if req.direct or req.route_plan is not None:
             return await self._direct_result(req)
         run = self.segs.get(req.pipeline_id)
         if run is None or req.stage_id not in run.stages or run.over:
@@ -1222,12 +1222,18 @@ class DomainBroker:
                           plan=dict(plan), sent=True)
 
     async def _direct_result(self, req: StageResultRequest) -> dict:
-        """Direct data plane: a worker's completion event. The segment's books open with its first report."""
-        pid, sid, plan = req.pipeline_id, req.stage_id, req.route_plan
+        """Direct data plane: a worker's completion event. The segment's books open with its first report. A report
+        carries no route plan; the plan used is the one this broker holds (its segment's, or the origin's own); a peer
+        host that holds none yet answers ``need_plan`` and the worker resends the report with it, once per pipeline."""
+        pid, sid = req.pipeline_id, req.stage_id
         run = self.segs.get(pid)
-        mine = (plan["stages"].get(sid) or {}).get("domain") == self.domain
-        if run is None and mine and pid not in self._ended and pid not in self._failed:
-            run = self.segs[pid] = self._run_from_plan(plan)
+        p = self.pipelines.get(pid)
+        plan = req.route_plan or (run.plan if run is not None else None) or (p.plan if p is not None else None)
+        if run is None and pid not in self._ended and pid not in self._failed:
+            if plan is None:
+                return {"status": "need_plan", "pipeline_id": pid}
+            if (plan["stages"].get(sid) or {}).get("domain") == self.domain:
+                run = self.segs[pid] = self._run_from_plan(plan)
         if run is None or sid not in run.stages or run.over:
             return {"status": "unknown_pipeline", "pipeline_id": pid}
         run.attempts[sid] = max(run.attempts[sid], 1)

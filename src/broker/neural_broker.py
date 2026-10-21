@@ -740,6 +740,12 @@ class NeuralBroker:
                                        epoch_of=self._central_log.clock.index)
         return self._traffic
 
+    @property
+    def _centre(self) -> str:
+        """This broker's endpoint in the traffic log, "<host domain>:centre": the analysis counts it as a third
+        party or as its host's domain (``CENTRE_DOMAIN``)."""
+        return f"{self.config.domain_id}:centre"
+
     def _domain_of_label(self, label: str) -> str:
         """A worker label "dN" (vmN's) as its topology domain."""
         return self.central.domain_of.get(f"vm{label[1:]}", "?") if label else "?"
@@ -769,7 +775,7 @@ class NeuralBroker:
             await r.aread()
             k = key(r.request.url)
             w = next((w for w in self._workers.values() if key(w.url) == k), None)
-            log.observe(r, self.config.domain_id, self._domain_of_label(w.domain_id) if w else "?")
+            log.observe(r, self._centre, self._domain_of_label(w.domain_id) if w else "?")
 
         self._http_client.event_hooks["response"].append(on_response)
 
@@ -1757,7 +1763,7 @@ class NeuralBroker:
         )
         from src.measurement.traffic import Inbound
         app.add_middleware(Inbound, get_log=lambda: self._traffic_log, sender_of=self._traffic_sender,
-                           receiver=self.config.domain_id)
+                           receiver=self._centre)
 
         # ------------------------------------------------------------------
         # Lifecycle hooks
@@ -2161,8 +2167,8 @@ class NeuralBroker:
                         self.central.done(req.pipeline_id, req.stage_id)
                     self._central_log.done_at(req.pipeline_id, req.stage_id, t_received)
                     # direct data plane: the stage's ready and dispatch times are the workers', from the report
-                    times = {} if req.route_plan is None else {"t_ready": req.t_ready, "t_send": req.t_send,
-                                                               "t_dispatch": req.t_send}
+                    times = {} if not (req.direct or req.route_plan) else {"t_ready": req.t_ready, "t_send": req.t_send,
+                                                                       "t_dispatch": req.t_send}
                     self._central_log.stage_result(req.pipeline_id, req.stage_id, {
                         "backend": req.compute_backend, "model_sha256": req.model_sha256,
                         "ms": req.processing_time_ms, "server_ms": req.server_ms, "success": req.success,

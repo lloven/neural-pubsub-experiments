@@ -12,6 +12,8 @@
 
 ``DATA_PLANE=direct|broker`` (default ``direct``) selects the data plane of every arm (the
 DomainBroker's worker-to-worker route plan, or the broker-dispatched path); it is recorded like the switches.
+``CENTRE_DOMAIN=third_party|host`` (default ``third_party``) is the analysis view of a centralised arm's broker in
+the cross-domain information metric (``analyze_v2.traffic_summary``), recorded the same way.
 
 F2-off is not built (12:103; 15 F-8). ``ALLOCATOR=exact`` selects the batched arm,
 ``cbba`` and ``hormone`` are later packages. Every switch is written to the run's
@@ -31,6 +33,7 @@ _VALUES = {
     "governance": ("on", "off"),
     "prices": ("posted", "fixed"),
     "data_plane": ("direct", "broker"),
+    "centre_domain": ("third_party", "host"),
 }
 
 
@@ -45,6 +48,10 @@ class Flags:
     # 12-PLAN section 13 package 1: "direct" = workers forward stage outputs to the next reserved worker; "broker" =
     # every stage dispatched by its host broker. A run-level switch, not an arm: every arm runs on either plane.
     data_plane: str = "direct"
+    # 12-PLAN section 13 package 2: the domain of a centralised arm's broker in the cross-domain information metric,
+    # read by the analysis only: "third_party" (headline; every message to the centre crosses) or "host" (the
+    # centre counts as the domain of its VM, a sensitivity view)
+    centre_domain: str = "third_party"
 
     def __post_init__(self) -> None:
         for name, allowed in _VALUES.items():
