@@ -251,7 +251,8 @@ def g_traffic(run_dir) -> dict:
     """The traffic log (``src.measurement.traffic``) against the epoch log, on the DomainBroker arms: every tick line
     of domain d at epoch k has one Export row per peer sent by d tagged k (a failed push has no row, and fails
     this), and every CBBA line's logged consensus ``messages`` equals the round messages (keys ``p<i>/r<j>``) of
-    its clearing on the wire (epoch k - 1's bids, cleared at tick k). Central arms push no Exports: n/a."""
+    its clearing on the wire (epoch k - 1's bids, cleared at tick k). Only epochs every domain ticked are checked:
+    a broker that ticks after its peers stopped (teardown) cannot reach them. Central arms push no Exports: n/a."""
     import re
 
     from src.broker.b1_v2 import MODES
@@ -271,9 +272,13 @@ def g_traffic(run_dir) -> dict:
                     exports[(x["sender"], int(x["tag"]))] += 1
                 elif x["kind"] == "/cbba/round" and re.fullmatch(r"p\d+/r\d+", x["key"]):
                     rounds[int(x["tag"])] += 1
-    peers = len({r.domain for r in recs}) - 1
-    checks, fail = 0, []
+    ticked = defaultdict(set)
     for r in recs:
+        ticked[r.domain].add(r.epoch)
+    common = set.intersection(*ticked.values()) if ticked else set()
+    peers = len(ticked) - 1
+    checks, fail = 0, []
+    for r in (r for r in recs if r.epoch in common):
         checks += 1
         if exports[(r.domain, r.epoch)] != peers:
             fail.append(f"{r.domain} epoch {r.epoch}: {exports[(r.domain, r.epoch)]} Export rows, {peers} peers")

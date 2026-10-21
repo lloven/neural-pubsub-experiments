@@ -137,6 +137,10 @@ def test_gate_flags_a_missing_export_row(tmp_path):
         await fed.start()
         for k in range(2):
             await fed.tick(k)
+        # teardown: E1 ticks once more after its peers stopped; its pushes fail, outside the common epochs
+        fed.router.down |= {"e2", "c"}
+        fed.clock.t += 2.0
+        await fed.brokers["E1"].epoch_tick(2)
         await fed.close()
 
     asyncio.run(go())
@@ -201,3 +205,7 @@ def test_traffic_summary_per_epoch_and_per_arm(tmp_path):
     assert a["epochs"] == 2 and a["messages_mean"] == 2.5 and a["messages_median"] == 2.5
     assert a["bytes_mean"] == 195.0 and a["rounds_mean"] == 1.0
     assert traffic_summary(tmp_path, k0=1)["arms"]["DEP"]["epochs"] == 1
+    # per kind, crossing domains, per epoch (requests counted, request and reply bytes summed)
+    assert a["by_kind"]["control /v2/export"] == {"messages": 1.5, "bytes": 155.0}
+    assert a["by_kind"]["data /execute"] == {"messages": 0.5, "bytes": 250.0}
+    assert "control /v2/submit" not in a["by_kind"]

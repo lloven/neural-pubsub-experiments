@@ -174,7 +174,8 @@ def traffic_summary(run_dir, k0: int | None = None, k1: int | None = None) -> di
     ``fields_leaf`` and ``fields_top`` (control requests and replies), ``rounds`` (``DECISION_KINDS``),
     ``data_messages`` and ``data_bytes`` (worker-to-worker stage hand-offs, requests); ``control_messages_all``
     counts control requests inside domains too. Every epoch with a tick line or a message is a row (zeros
-    included). Per arm (the manifest's, else the CSV's): the mean and median of each metric over the epochs.
+    included). Per arm (the manifest's, else the CSV's): the mean and median of each metric over the epochs, and
+    ``by_kind``: per "plane kind" crossing domains, requests and bytes (requests and replies) per epoch.
     """
     from pathlib import Path
 
@@ -190,12 +191,16 @@ def traffic_summary(run_dir, k0: int | None = None, k1: int | None = None) -> di
     per = {k: dict.fromkeys(TRAFFIC_METRICS, 0) for k in sorted({r.epoch for r in read_run(run_dir)
                                                                  if r.domain != "exa" and inside(r.epoch)})}
     rounds: dict[int, set] = defaultdict(set)
+    kinds: dict[str, list] = defaultdict(lambda: [0, 0])  # "plane kind" -> [requests, bytes] crossing domains
     for r in rows:
         k = int(r["epoch"])
         if not inside(k):
             continue
         e = per.setdefault(k, dict.fromkeys(TRAFFIC_METRICS, 0))
         cross, req = r["sender"] != r["receiver"], r["dir"] == "req"
+        if cross:
+            kinds[f"{r['plane']} {r['kind']}"][0] += req
+            kinds[f"{r['plane']} {r['kind']}"][1] += int(r["bytes"])
         if r["plane"] == "data":
             if cross and req:
                 e["data_messages"] += 1
@@ -216,6 +221,8 @@ def traffic_summary(run_dir, k0: int | None = None, k1: int | None = None) -> di
         v = [e[m] for e in epochs]
         summ[f"{m}_mean"] = float(np.mean(v)) if v else float("nan")
         summ[f"{m}_median"] = float(np.median(v)) if v else float("nan")
+    n = max(len(epochs), 1)
+    summ["by_kind"] = {k: {"messages": m / n, "bytes": b / n} for k, (m, b) in sorted(kinds.items())}
     return {"epochs": epochs, "arms": {arm: summ}}
 
 
