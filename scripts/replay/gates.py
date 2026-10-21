@@ -14,7 +14,7 @@ per epoch and VM, on the inference servers' ``/metrics`` (``inference-metrics.js
 - G-c (A4): the host's O_v at each tick equals O_v recomputed from its logged ledger events, whose commits
   match the decisions' stage VMs and the tick's recipe seconds and whose completions match stage-log rows;
   and O_v(k) plus the work committed in epoch k is at most C_v.
-- G-d (A1): thread-seconds idle while a call waited for a thread at most 1% of P*_v Delta.
+- G-d (A1): thread-seconds idle while a call waited for a thread (min(idle, waiting) integrated) at most 1% of P*_v Delta.
 - ``recipe_fit``: every recipe at most P*_v Delta and every model stage at most Delta on each VM of its block
   (``test_every_admissible_recipe_fits_one_epoch``; a failure replaces 11b's bench stop condition).
 

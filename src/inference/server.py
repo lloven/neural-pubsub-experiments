@@ -11,7 +11,7 @@ The server owns the VM's capacity: at most P calls run at once (P from the
 bench, P*). Calls wait in the pool's one FIFO queue, and a thread that
 finishes a call takes the next one itself (work conservation, A1), and every call's busy time is booked per epoch into an
 ``EpochWorkAccount`` of P x epoch_s thread-seconds, with the thread-seconds
-idle while a call waited for a thread. ``GET /metrics`` exposes the
+idle while a call waited for a thread (min(idle threads, waiting calls)). ``GET /metrics`` exposes the
 concurrency counter and the per-epoch accounts (gates G-a and G-d).
 
 The model outputs are a compute workload only: they are logged by the caller
@@ -226,10 +226,13 @@ class InferenceServer:
             t, k = boundary, k + 1
 
     def _change(self, t: float, running: int = 0, queued: int = 0) -> None:
-        """Book the idle threads while a call waited since the last change (G-d), then apply the change."""
+        """Book the idle threads a waiting call could have taken since the last change (G-d), then apply it.
+
+        A waiting call can use one thread, so the idle thread-time is min(idle threads, waiting calls) integrated
+        (as G-e's dispatch lag): one call delayed 21 ms on an idle P* = 7 pool wastes 21 ms, not 7 x 21 ms."""
         with self._lock:
             if self._waiting and self._t_mark is not None and t > self._t_mark:
-                idle = max(0, self.p - self._in_flight)
+                idle = min(max(0, self.p - self._in_flight), self._waiting)
                 self._spread(self._t_mark, t, lambda acct, part: setattr(
                     acct, "idle_queued_s", acct.idle_queued_s + idle * part))
             self._t_mark = max(t, self._t_mark or t)
