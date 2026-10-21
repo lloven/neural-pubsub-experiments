@@ -126,3 +126,65 @@ for r in (mx.build_stage('knee')[0], mx.build_stage('pilot')[0]):
     m.run_row(r, lam_star='6', kappa='1', epoch_s=2.0, tokens_per_demand=256.0, session='S', dry_run=True)
 """
     subprocess.run([sys.executable, "-c", code], cwd=ROOT, check=True, capture_output=True, text=True)
+
+
+# ------------------------------------------------------------------ ruling R4: tuned values; R5: core 0
+
+
+def test_rows_carrying_tuned_values_reach_the_brokers(monkeypatch):
+    got = []
+    monkeypatch.setattr(m, "run_single", lambda **k: got.append(k) or {"status": "completed"})
+    tuned = {"posted_cap": 20.0, "posted_onset": 0.5, "cbba_parallelism": 4.0}
+    for r in mx.apply_tuned(mx.build_stage("pilot")[:1], tuned):
+        m.run_row(r, lam_star="6", kappa="1")
+    env = got[0]["extra_env"]
+    assert (env["POSTED_CAP"], env["POSTED_ONSET"], env["CBBA_PARALLELISM"]) == ("20.0", "0.5", "4.0")
+
+
+def test_matrix_cli_takes_tuned_values(tmp_path, monkeypatch):
+    path = tmp_path / "p.csv"
+    mx.write_csv(mx.build_stage("pilot")[:2], path)
+    (tmp_path / "t.yaml").write_text("posted_cap: 5.0\nposted_onset: 0.0\ncbba_parallelism: 2.0\n")
+    got = []
+    monkeypatch.setattr(m, "run_single", lambda **k: got.append(k) or {"status": "completed"})
+    monkeypatch.setattr("sys.argv", ["x", "--lam-star", "6", "--kappa", "1", "--matrix", str(path),
+                                     "--tuned", str(tmp_path / "t.yaml")])
+    m.main()
+    assert {(k["extra_env"]["POSTED_CAP"], k["extra_env"]["CBBA_PARALLELISM"]) for k in got} == {("5.0", "2.0")}
+
+
+def test_every_non_inference_container_and_the_tc_agent_run_on_core_0(tmp_path, monkeypatch):
+    """Ruling R5: brokers, workers, generators and the tc agent on the control core, the same for every arm."""
+    import yaml
+    services = yaml.safe_load((m.DEPLOY_DIR / "docker-compose.vm.yaml").read_text())["services"]
+    for name, svc in services.items():
+        assert svc.get("cpuset") == ("${INFERENCE_CPUSET:-0}" if name == "inference" else m.CONTROL_CPUSET), name
+    write_capacity_files(tmp_path, monkeypatch)
+    assert f"--cpuset-cpus {m.CONTROL_CPUSET} " in m._v2_broker_launch(m.VMS[0], [], "r", "v2")
+    gen = m._build_edge_generator_cmd(run_id="r", results_subdir="v2", seed=1, warmup_s=0, measurement_s=1, origin="E1",
+                                      t0=0.0, epoch_t0=0.0, epoch_s=2.0, workload_env={"LAM_STAR": "6", "KAPPA": "1"})
+    assert f"--cpuset-cpus {m.CONTROL_CPUSET} " in gen
+    cmds = []
+    monkeypatch.setattr(m, "_exec", lambda vm, cmd, **k: cmds.append(cmd) or "")
+    m.start_tc_agents(dry_run=True)
+    assert all(f"taskset -c {m.CONTROL_CPUSET} python3 -m src.measurement.tc_agent" in c for c in cmds)
+
+
+def test_core0_busy_share_from_two_proc_stat_lines():
+    before = "cpu0 100 0 100 700 100 0 0 0 0 0"
+    after = "cpu0 200 0 200 800 100 0 0 0 0 0"   # +200 busy, +100 idle
+    assert m.core0_busy(before, after) == pytest.approx(200 / 300)
+
+
+def test_run_records_core0_utilisation_per_vm(tmp_path, monkeypatch):
+    import json
+    write_capacity_files(tmp_path, monkeypatch)
+    _fake_cluster(monkeypatch)
+    ticks = iter(range(1, 100))
+    monkeypatch.setattr(m, "_exec", lambda vm, cmd, **k: (f"cpu0 {10 * next(ticks)} 0 0 {10} 0 0 0 0 0 0"
+                                                         if "/proc/stat" in cmd else ""))
+    m.run_single(config="DEP", seed=1, placement_mode="v2", governance_config="all", warmup_s=0, measurement_s=1,
+                 workload_env={"LAM_STAR": "6", "KAPPA": "1"}, results_subdir="v2", wan_emulation=False,
+                 session="S", arm="DEP", v2=True, run_id="R")
+    doc = json.loads((m.RESULTS_BASE / "v2" / "R" / "core0.json").read_text())
+    assert set(doc) == {v.name for v in m.VMS} and all(0 < x <= 1 for x in doc.values())

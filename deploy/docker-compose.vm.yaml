@@ -12,6 +12,8 @@
 x-worker-common: &worker-common
   image: neural-pubsub:latest
   network_mode: host
+  # Control core (ruling R5): every non-inference container on core 0, the inference server on the bench's cpuset.
+  cpuset: "0"
   volumes:
     # deploy/capacity/<vm>.json (service curve) and deploy/models.yaml.
     - ./:/app/deploy:ro
@@ -63,6 +65,7 @@ services:
   broker:
     image: neural-pubsub:latest
     network_mode: host
+    cpuset: "0"
     ulimits:
       # /execute holds a connection for the whole downstream chain, so every
       # in-flight stage costs an fd. With 48 workers, a 200-connection outbound

@@ -179,7 +179,10 @@ WAN_FILE = DEPLOY_DIR / "wan.yaml"
 TC_AGENT_PORT = 8092      # src.measurement.tc_agent.AGENT_PORT (stdlib, VM side)
 TC_HEARTBEAT_TIMEOUT_S = 180
 TC_HEARTBEAT_EVERY_S = 30.0
-TC_SESSION = "nps-tc"     # tmux session running the agent on each VM
+TC_SESSION = "nps-tc"
+#: Every non-inference process on a VM (brokers, workers, generators, the tc agent) runs on the control core, the
+#: same for every arm (orchestrator ruling R5); the inference server has the bench's cpuset.
+CONTROL_CPUSET = "0"     # tmux session running the agent on each VM
 TC_TOKEN_FILE = "~/.nps-tc-token"   # 0600, one token per run (V13 ruling 2)
 TC_TOKEN_HEADER = "X-NPS-Token"     # src.measurement.tc_agent.TOKEN_HEADER
 #: The current run's agent token; never logged, never on a command line.
@@ -293,7 +296,7 @@ def start_tc_agents(dry_run: bool = False) -> None:
             f"'NPS_TC_PEERS={peers} NPS_TC_IFACE={WAN_INTERFACE} "
             f"NPS_TC_TOKEN_FILE={TC_TOKEN_FILE} "
             f"NPS_TC_TIMEOUT={TC_HEARTBEAT_TIMEOUT_S} "
-            f"python3 -m src.measurement.tc_agent >> tc-agent.log 2>&1'"),
+            f"taskset -c {CONTROL_CPUSET} python3 -m src.measurement.tc_agent >> tc-agent.log 2>&1'"),
             dry_run=dry_run, check=True)
     _wait_for_agents(dry_run=dry_run)
 
@@ -799,7 +802,7 @@ def _v2_broker_launch(vm: VMConfig, env_parts: list[str], run_id: str, results_s
     """docker run of ``v2_broker_cmd`` with the VM's env file, the run's env and the deploy files."""
     env = "".join(f"-e {p} " for p in env_parts)
     return (f"cd {REMOTE_PROJECT_DIR} && (docker rm -f {V2_BROKER_CONTAINER} 2>/dev/null || true) && "
-            f"mkdir -p results && docker run -d --name {V2_BROKER_CONTAINER} --network=host "
+            f"mkdir -p results && docker run -d --name {V2_BROKER_CONTAINER} --network=host --cpuset-cpus {CONTROL_CPUSET} "
             f"--user $(id -u):$(id -g) --env-file deploy/{vm.env_file} {env}"
             f"-v $PWD/deploy:/app/deploy:ro -v $PWD/results:/results --entrypoint '' "
             f"neural-pubsub:latest {v2_broker_cmd(vm.name, run_id, results_subdir)}")
@@ -1110,7 +1113,7 @@ def _build_workload_cmd(
     return (
         f"cd {REMOTE_PROJECT_DIR} && "
         f"mkdir -p results/{results_subdir} && "
-        f"docker run --rm --name npubsub-workload --network=host --user $(id -u):$(id -g) "
+        f"docker run --rm --name npubsub-workload --network=host --cpuset-cpus {CONTROL_CPUSET} --user $(id -u):$(id -g) "
         f"--entrypoint python3 "
         f"{env_flags}"
         f"-v $PWD/results:/results "
@@ -1142,7 +1145,7 @@ def _build_edge_generator_cmd(
             raise ValueError(f"workload_env must contain {k} for a v2 generator")
     return (
         f"cd {REMOTE_PROJECT_DIR} && mkdir -p results/{results_subdir}/{run_id} && "
-        f"docker run --rm --name npubsub-gen-{origin} --network=host --user $(id -u):$(id -g) "
+        f"docker run --rm --name npubsub-gen-{origin} --network=host --cpuset-cpus {CONTROL_CPUSET} --user $(id -u):$(id -g) "
         f"-v $PWD/deploy:/app/deploy:ro -v $PWD/results:/results --entrypoint python3 "
         f"neural-pubsub:latest -m src.workload.edge_generator "
         f"--origin {origin} --broker-url {broker_url} --seed {seed} "
@@ -1262,6 +1265,29 @@ def _run_edge_generators(run_id, results_subdir, seed, warmup_s, measurement_s, 
     with ThreadPoolExecutor(len(jobs)) as pool:
         for f in [pool.submit(_exec, vm, cmd, dry_run=dry_run, timeout=timeout) for vm, cmd in jobs]:
             f.result()
+
+
+def core0_stat(dry_run: bool = False) -> dict:
+    """Each VM's ``cpu0`` line of /proc/stat (the control core's jiffies)."""
+    return {vm.name: "" if dry_run else _exec(vm, "grep '^cpu0 ' /proc/stat").strip() for vm in VMS}
+
+
+def core0_busy(before: str, after: str) -> float | None:
+    """Busy share of core 0 between two ``cpu0`` lines: 1 - (idle + iowait) / total jiffies."""
+    try:
+        a, b = ([int(x) for x in line.split()[1:]] for line in (before, after))
+    except (ValueError, IndexError):
+        return None
+    d = [y - x for x, y in zip(a, b)]
+    total = sum(d[:8])  # user nice system idle iowait irq softirq steal (guest is inside user)
+    return 1 - (d[3] + d[4]) / total if total > 0 else None
+
+
+def record_core0(run_dir: Path, before: dict, after: dict) -> None:
+    """``<run_dir>/core0.json``: core-0 busy share per VM over the generators' run (ruling R5; gate warns > 80%)."""
+    import json
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "core0.json").write_text(json.dumps({v: core0_busy(before.get(v, ""), after.get(v, "")) for v in after}))
 
 
 def run_single(
@@ -1452,8 +1478,10 @@ def run_single(
             # 5. Start the workload via Docker (blocks until done): v2, one
             #    generator per edge on its VM; v1, one generator on VM1.
             if v2 or centralised:
+                stat0 = core0_stat(dry_run=dry_run)
                 _run_edge_generators(run_id, results_subdir, seed, warmup_s, measurement_s,
                                      workload_env, extra_env, manifest, dry_run, oracle_mode=centralised)
+                record_core0(run_dir, stat0, core0_stat(dry_run=dry_run))
             else:
                 workload_cmd = _build_workload_cmd(
                     run_id=run_id,
@@ -1470,7 +1498,7 @@ def run_single(
 
             # 6. Fix result file ownership (Docker writes as root)
             if not dry_run:
-                _exec(VMS[0], f"docker run --rm -v $PWD/results:/results alpine "
+                _exec(VMS[0], f"docker run --rm --cpuset-cpus {CONTROL_CPUSET} -v $PWD/results:/results alpine "
                       f"chown -R $(id -u):$(id -g) /results/{results_subdir}/ 2>/dev/null || true")
 
             # 6b. Each VM's inference-server accounts (gates G-a and G-d), before the teardown resets them
@@ -1606,8 +1634,10 @@ def _matrix_failure_fn(row: dict, run_id: str):
 def run_matrix(args) -> None:
     """Run the selected rows of an experiment_matrix_v2 CSV in order; refuse the whole selection up front if
     any row cannot be run as specified; with --resume skip run ids already completed."""
-    from scripts.experiment_matrix_v2 import read_matrix
+    from scripts.experiment_matrix_v2 import apply_tuned, load_tuned, read_matrix
     rows = read_matrix(args.matrix)
+    if args.tuned:
+        rows = apply_tuned(rows, load_tuned(args.tuned))
     if args.select:
         code = compile(args.select, "--select", "eval")
         rows = [r for r in rows if eval(code, {"__builtins__": {}}, dict(r))]  # noqa: S307 (the PI's own CLI)
@@ -1636,9 +1666,10 @@ def run_row(r: dict, *, lam_star, kappa, epoch_s: float = EPOCH_S, tokens_per_de
         workload_env["TEMPLATE"] = r["mix"]
     extra_env = {"WORKER_COMPUTE_BACKEND": "endpoint", "EPOCH_S": str(float(epoch_s)),
                  "WORKER_INFERENCE_TOKENS_PER_DEMAND": str(float(tokens_per_demand))}
-    if r["knob"] == "parallelism":
+    # a tuning cell's own value, or the tuned value the row carries (deploy/tuned.yaml, ruling R4)
+    if r["parallelism"] is not None:
         extra_env["CBBA_PARALLELISM"] = str(r["parallelism"])
-    if r["knob"] == "posted_cap_onset":  # the DomainBroker CLI's POSTED_CAP / POSTED_ONSET (stream A)
+    if r["cap"] is not None:  # the DomainBroker CLI's POSTED_CAP / POSTED_ONSET (stream A)
         extra_env.update(POSTED_CAP=str(r["cap"]), POSTED_ONSET=str(r["onset"]))
     return run_single(config=MATRIX_CONFIG[r["arm"]], seed=r["seed"], run_id=r["run_id"],
                       placement_mode=cfg["placement"], governance_config=cfg["governance"],
@@ -1685,6 +1716,7 @@ def main() -> None:
                     help="Python expression over a row's columns, e.g. \"experiment == 'E-A' and seed <= 105\"")
     mx.add_argument("--resume", action="store_true", help="skip run ids whose manifest says completed")
     mx.add_argument("--no-wan", action="store_true", help="matrix runs without tc WAN emulation (local development)")
+    mx.add_argument("--tuned", type=Path, default=None, help="deploy/tuned.yaml: tuned posted cap, onset, CBBA parallelism")
     mx.add_argument("--epoch-s", type=float, default=EPOCH_S, help="Delta, from the knee (08b section 1.1)")
     mx.add_argument("--tokens-per-demand", type=float, default=TOKENS_PER_DEMAND,
                     help="WORKER_INFERENCE_TOKENS_PER_DEMAND, from the knee (08b section 1.1)")
