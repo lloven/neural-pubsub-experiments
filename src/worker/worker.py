@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import time
@@ -719,15 +720,24 @@ class Worker:
                 pipeline_id=a.pipeline_id, stage_id=sid, stage_type=a.stage_type,
                 computational_demand=a.computational_demand, input_data=a.input_data, metadata=a.metadata,
                 result_url=a.result_url))
-        error = None
+        error, sent = None, []
         if result.success:  # forward first (the data plane), then report (the broker's ledger, off the path)
-            error = await self._forward(plan, sid, result.end_time)
-        await self._report_result(result, result_url=a.result_url, extra={
-            "route_plan": plan, "t_ready": t_ready, "t_send": st["t_send"], "skipped": st["skipped"],
-            "next_hop_error": error})
+            error = await self._forward(plan, sid, result.end_time, sent)
+        extra = {"direct": True, "t_ready": t_ready, "t_send": st["t_send"], "skipped": st["skipped"],
+                 "next_hop_error": error}
+        # the hand-offs' measured sizes ride in a header, outside the measured body (traffic.Inbound)
+        headers = {"x-nps-forwarded": json.dumps([{**f, "src": plan["stages"][sid]["domain"],
+                                                   "dst": plan["stages"][f["to"]]["domain"]} for f in sent])}
+        reply = await self._report_result(result, result_url=a.result_url, extra=extra, headers=headers)
+        if (reply or {}).get("status") == "need_plan":  # the host has not seen this pipeline yet: send the plan once
+            await self._report_result(result, result_url=a.result_url, extra={**extra, "route_plan": plan})
 
-    async def _forward(self, plan: dict, sid: str, t_done: float) -> Optional[str]:
-        """POST the stage's output to every successor's reserved worker; the first failure, or None."""
+    async def _forward(self, plan: dict, sid: str, t_done: float, sent: Optional[list] = None) -> Optional[str]:
+        """POST the stage's output to every successor's reserved worker; the first failure, or None. ``sent``
+        collects each delivered hand-off's measured size (``traffic.measure`` of request and reply), which the
+        stage report carries to the host broker's traffic log (12-PLAN section 13 package 2)."""
+        from src.measurement.traffic import measure
+
         succ = [y for x, y in plan["edges"] if x == sid and y in plan["stages"]]
 
         async def one(nxt: str) -> Optional[str]:
@@ -735,6 +745,8 @@ class Worker:
             try:
                 r = await self._http_client.post(f"{plan['stages'][nxt]['url'].rstrip('/')}/execute", json=body,
                                                  timeout=5.0)
+                if sent is not None:
+                    sent.append({"to": nxt, "req": measure(r.request.content), "resp": measure(r.content)})
                 r.raise_for_status()
             except httpx.HTTPError as exc:
                 logger.warning("next hop %s of %s/%s unreachable: %s", nxt, plan["req_id"], sid, exc)
@@ -746,7 +758,8 @@ class Worker:
 
     async def _report_result(
         self, result: StageResult, *, result_url: str = "", extra: Optional[dict] = None,
-    ) -> None:
+        headers: Optional[dict] = None,
+    ) -> Optional[dict]:
         """POST the stage result back to the broker.
 
         Sends to ``{result_url}/result`` if ``result_url`` is supplied
@@ -795,13 +808,21 @@ class Worker:
                     f"{target_url}/result",
                     json=payload,
                     timeout=5.0,
+                    **({"headers": headers} if headers else {}),
                 )
                 response.raise_for_status()
-                return  # success
+                break  # success
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
                 if attempt == 0:
                     await asyncio.sleep(1.0)
+        else:
+            response = None
+        if response is not None:  # delivered: a reply that is not JSON is no reason to resend
+            try:
+                return response.json()
+            except Exception:  # noqa: BLE001
+                return None
 
         # Both attempts failed
         logger.warning(

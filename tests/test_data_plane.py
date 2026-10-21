@@ -110,12 +110,15 @@ def test_completion_reported_to_broker_for_ledger(tmp_path):
 
     asyncio.run(go())
     host_of = {"E1": "e1", "E2": "e2", "C": "c"}
+    # once per stage, a join included; a peer host's first report of a pipeline is resent once with the plan
+    # (``need_plan``), the only report that carries it
+    first = [b for _, _, p, b in seen if p == "/result" and not b.get("route_plan")]
     results = {(b["pipeline_id"], b["stage_id"]): (src, host) for src, host, p, b in seen if p == "/result"}
-    assert len(results) == len([p for _, _, p, _ in seen if p == "/result"])  # once per stage, a join included
+    assert len(results) == len(first)
     assert len([1 for _, _, p, b in seen if p == "/execute" and b["stage_id"] == "ric_fuse"]) == 2  # its 2 inputs
     for _, _, p, b in seen:  # the broker dispatched none of them: the worker reports its own G-e timestamps
         if p == "/result":
-            assert b["t_ready"] is not None and b["t_send"] is not None and b["route_plan"], b["stage_id"]
+            assert b["t_ready"] is not None and b["t_send"] is not None and b["direct"], b["stage_id"]
     for pid, origin, template in (("r1", "E1", "cqi_chain"), ("r2", "E2", "anomaly_sp")):
         assert fed.brokers[origin].completed[pid]["success"] is True
         dag = routes.TEMPLATES[template]()

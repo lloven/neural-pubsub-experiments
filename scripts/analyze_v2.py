@@ -158,6 +158,109 @@ def misreport_gain(rows: Iterable[Mapping], n_boot: int = 5000, seed: int = 0) -
     return out
 
 
+# ------------------------------------------------------------------ cross-domain information (12-PLAN section 13 item 2)
+
+#: The control exchanges between an arrival and its decision; each distinct (kind, key) crossing a domain boundary in
+#: an epoch is one round (parallel calls to several hosts are one round). Exports are per epoch, not per decision.
+DECISION_KINDS = ("/v2/bids", "/cbba/round", "/hba/round", "/v2/reserve", "/v2/alive", "/v2/commit", "/v2/submit")
+TRAFFIC_METRICS = ("messages", "bytes", "fields_leaf", "fields_top", "rounds", "data_messages", "data_bytes",
+                   "control_messages_in_domain", "messages_all", "bytes_all")
+#: Kinds out of the headline counts: RTT and health probing is network measurement every arm could do (the market
+#: brokers probe their peers, the centre polls its workers); ``by_kind`` and the ``*_all`` columns keep them.
+EXCLUDE_KINDS = ("/health",)
+
+
+def measured_k0(run_dir) -> int:
+    """The first measured epoch: the generators' start plus their warm-up (``gen-*.json``), on the run's clock."""
+    import json
+    import math
+    from pathlib import Path
+
+    gens = [json.loads(p.read_text()) for p in sorted(Path(run_dir).glob("gen-*.json"))]
+    if not gens:
+        raise ValueError(f"{run_dir}: no generator record (gen-*.json) to place the warm-up; pass k0")
+    return max(math.floor((g["t0"] + g["warmup"] - g["epoch_t0"]) / g["epoch_s"] + 1e-9) for g in gens)
+
+
+def traffic_summary(run_dir, k0: int | None = None, k1: int | None = None, *,
+                    exclude_kinds: Iterable[str] = EXCLUDE_KINDS, centre: str | None = None) -> dict:
+    """A run's ``traffic-*.csv`` (``src.measurement.traffic``) per measured epoch in [k0, k1] and per arm.
+
+    ``k0`` defaults to the end of the warm-up (``measured_k0``; no record: an error, never all epochs). A
+    centralised arm's broker is the endpoint "<host>:centre"; ``centre`` ("third_party" or "host", default the
+    run's ``CENTRE_DOMAIN`` in flags.json, else "third_party") says whether it is a domain of its own or its host's.
+
+    Per epoch, over messages whose sender and receiver domains differ and whose kind is not in ``exclude_kinds``:
+    ``messages`` (control requests), ``bytes``, ``fields_leaf`` and ``fields_top`` (control requests and replies),
+    ``rounds`` (``DECISION_KINDS``), ``data_messages`` and ``data_bytes`` (worker-to-worker stage hand-offs,
+    requests); ``control_messages_in_domain`` counts control requests inside domains too; ``messages_all`` and
+    ``bytes_all`` are ``messages`` and ``bytes`` over every kind. Every epoch with a tick line or a message is a
+    row (zeros included). Per arm (the manifest's, else the CSV's): the mean and median of each metric over the
+    epochs, and ``by_kind``: per "plane kind" crossing domains (every kind), requests and bytes per epoch.
+    """
+    import json
+    from pathlib import Path
+
+    from src.measurement.epoch_log import FLAGS, read_manifest, read_run
+
+    run_dir = Path(run_dir)
+    k0 = measured_k0(run_dir) if k0 is None else k0
+    if centre is None:
+        fp = run_dir / FLAGS
+        centre = (json.loads(fp.read_text()) if fp.exists() else {}).get("CENTRE_DOMAIN") or "third_party"
+    if centre not in ("third_party", "host"):
+        raise ValueError(f"CENTRE_DOMAIN={centre!r}")
+    dom = (lambda x: x.split(":")[0]) if centre == "host" else (lambda x: x)  # noqa: E731
+    excluded = set(exclude_kinds)
+    rows = []
+    for p in sorted(run_dir.glob("traffic-*.csv")):
+        with p.open(newline="") as f:
+            rows += list(csv.DictReader(f))
+    arm = read_manifest(run_dir).get("arm") or next((r["arm"] for r in rows), "")
+    inside = lambda k: k >= k0 and (k1 is None or k <= k1)  # noqa: E731
+    per = {k: dict.fromkeys(TRAFFIC_METRICS, 0) for k in sorted({r.epoch for r in read_run(run_dir)
+                                                                 if r.domain != "exa" and inside(r.epoch)})}
+    rounds: dict[int, set] = defaultdict(set)
+    kinds: dict[str, list] = defaultdict(lambda: [0, 0])  # "plane kind" -> [requests, bytes] crossing domains
+    for r in rows:
+        k = int(r["epoch"])
+        if not inside(k):
+            continue
+        e = per.setdefault(k, dict.fromkeys(TRAFFIC_METRICS, 0))
+        cross, req = dom(r["sender"]) != dom(r["receiver"]), r["dir"] == "req"
+        if cross:
+            kinds[f"{r['plane']} {r['kind']}"][0] += req
+            kinds[f"{r['plane']} {r['kind']}"][1] += int(r["bytes"])
+        if r["plane"] == "data":
+            if cross and req:
+                e["data_messages"] += 1
+                e["data_bytes"] += int(r["bytes"])
+            continue
+        if cross:
+            e["messages_all"] += req
+            e["bytes_all"] += int(r["bytes"])
+        if r["kind"] in excluded:
+            continue
+        e["control_messages_in_domain"] += req
+        if not cross:
+            continue
+        e["messages"] += req
+        e["bytes"] += int(r["bytes"])
+        e["fields_leaf"] += int(r["fields_leaf"])
+        e["fields_top"] += int(r["fields_top"])
+        if req and r["kind"] in DECISION_KINDS:
+            rounds[k].add((r["kind"], r["key"]))
+    epochs = [{"arm": arm, "epoch": k, **e, "rounds": len(rounds[k])} for k, e in sorted(per.items())]
+    summ = {"epochs": len(epochs), "centre_domain": centre, "exclude_kinds": sorted(excluded)}
+    for m in TRAFFIC_METRICS:
+        v = [e[m] for e in epochs]
+        summ[f"{m}_mean"] = float(np.mean(v)) if v else float("nan")
+        summ[f"{m}_median"] = float(np.median(v)) if v else float("nan")
+    n = max(len(epochs), 1)
+    summ["by_kind"] = {k: {"messages": m / n, "bytes": b / n} for k, (m, b) in sorted(kinds.items())}
+    return {"epochs": epochs, "arms": {arm: summ}}
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("csv")

@@ -300,6 +300,7 @@ class NeuralBroker:
         # its committed-work ledger, loaded from deploy/ at the first publish.
         self.central = None
         self.central_log = None                      # its v2 epoch log (b1_v2.CentralEpochLog)
+        self._traffic = None                         # its traffic log (src.measurement.traffic), with the epoch log
         self._v2_runs: dict[str, tuple] = {}         # v2 req_id -> (pipeline_id, route) for W5 events
         self._central_tick: asyncio.Task | None = None
         # 12-PLAN section 13 package 1: a centralised arm on ``direct`` sends each pipeline's route plan to its
@@ -728,6 +729,55 @@ class NeuralBroker:
                 EpochClock(float(env.get("EPOCH_T0") or 0.0), float(env.get("EPOCH_S") or 2.0)),
                 {**Flags.from_env(env).record(), "DATA_PLANE": self.data_plane})
         return self.central_log
+
+    @property
+    def _traffic_log(self):
+        """A centralised arm's traffic log (12-PLAN section 13 package 2) in its epoch log's run directory; None
+        without one. This broker's domain is its VM's (vm1's broker: E1)."""
+        if self._traffic is None and self.central is not None and self._central_log.run_dir is not None:
+            from src.measurement.traffic import TrafficLog
+            self._traffic = TrafficLog(self._central_log.run_dir, self.config.domain_id, self.central.mode,
+                                       epoch_of=self._central_log.clock.index)
+        return self._traffic
+
+    @property
+    def _centre(self) -> str:
+        """This broker's endpoint in the traffic log, "<host domain>:centre": the analysis counts it as a third
+        party or as its host's domain (``CENTRE_DOMAIN``)."""
+        return f"{self.config.domain_id}:centre"
+
+    def _domain_of_label(self, label: str) -> str:
+        """A worker label "dN" (vmN's) as its topology domain."""
+        return self.central.domain_of.get(f"vm{label[1:]}", "?") if label else "?"
+
+    def _traffic_sender(self, path: str, body) -> str:
+        """The domain an inbound call comes from: a worker's VM's, a generator's origin edge."""
+        body = body if isinstance(body, dict) else {}
+        if path == "/v2/submit":
+            req = body.get("request") or {}
+            return req.get("origin") or self._central_log.origin_of.get(body.get("req_id"), "?")
+        if path == "/register":
+            return self._domain_of_label(body.get("domain_id", ""))
+        w = self._workers.get(body.get("node_id", ""))
+        return self._domain_of_label(w.domain_id) if w else "?"
+
+    def _watch_traffic(self) -> None:
+        """Every outbound call of the HTTP client (dispatch, route plans, skips, health probes) goes on the traffic
+        log, its receiver's domain from the worker its URL names."""
+        def key(u):
+            u = httpx.URL(str(u))
+            return u.host, u.port
+
+        async def on_response(r: httpx.Response) -> None:
+            log = self._traffic_log
+            if log is None:
+                return
+            await r.aread()
+            k = key(r.request.url)
+            w = next((w for w in self._workers.values() if key(w.url) == k), None)
+            log.observe(r, self._centre, self._domain_of_label(w.domain_id) if w else "?")
+
+        self._http_client.event_hooks["response"].append(on_response)
 
     async def _central_tick_loop(self) -> None:
         """Snapshot every epoch at its tick, arrivals or not (the replay needs each epoch's residuals)."""
@@ -1711,6 +1761,9 @@ class NeuralBroker:
             ),
             version="0.1.0",
         )
+        from src.measurement.traffic import Inbound
+        app.add_middleware(Inbound, get_log=lambda: self._traffic_log, sender_of=self._traffic_sender,
+                           receiver=self._centre)
 
         # ------------------------------------------------------------------
         # Lifecycle hooks
@@ -1732,6 +1785,8 @@ class NeuralBroker:
                     max_keepalive_connections=500,
                 ),
             )
+            if self.central is not None:
+                self._watch_traffic()
             if self.config.transport == "kafka" and self.config.kafka_bootstrap:
                 import json as _json
                 from aiokafka import AIOKafkaProducer
@@ -1761,6 +1816,8 @@ class NeuralBroker:
                 self._central_tick = None
             if self.central_log is not None:
                 self.central_log.flush()   # the open epoch's lines
+            if self._traffic is not None:
+                self._traffic.close()
             if self._health_check_task is not None:
                 self._health_check_task.cancel()
                 try:
@@ -2110,8 +2167,8 @@ class NeuralBroker:
                         self.central.done(req.pipeline_id, req.stage_id)
                     self._central_log.done_at(req.pipeline_id, req.stage_id, t_received)
                     # direct data plane: the stage's ready and dispatch times are the workers', from the report
-                    times = {} if req.route_plan is None else {"t_ready": req.t_ready, "t_send": req.t_send,
-                                                               "t_dispatch": req.t_send}
+                    times = {} if not (req.direct or req.route_plan) else {"t_ready": req.t_ready, "t_send": req.t_send,
+                                                                       "t_dispatch": req.t_send}
                     self._central_log.stage_result(req.pipeline_id, req.stage_id, {
                         "backend": req.compute_backend, "model_sha256": req.model_sha256,
                         "ms": req.processing_time_ms, "server_ms": req.server_ms, "success": req.success,

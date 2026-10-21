@@ -87,6 +87,8 @@ class StageResultRequest(BaseModel):
     t_send: Optional[float] = None
     skipped: bool = False
     next_hop_error: Optional[str] = None
+    # a direct-plane report; its route plan travels only when the receiving broker asks for it (``need_plan``)
+    direct: bool = False
 
 
 class HealthResponse(BaseModel):

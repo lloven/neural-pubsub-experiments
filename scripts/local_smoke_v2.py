@@ -315,6 +315,11 @@ def run_arm(arm: str, out_root, *, epochs: int = 20, epoch_s: float = EPOCH_S, l
         ctl = [r.control for r in read_run(run_dir) if r.epoch < k0 and r.control.get("arm") == "hormone"]
         row.update(warmup_epochs=warmup_epochs(arm), warmup_cbra_steps=sum(c.get("cbra_steps", 0) for c in ctl),
                    warmup_control_ms=sum(c.get("control_ms", 0.0) for c in ctl))
+    from scripts.analyze_v2 import traffic_summary
+    from scripts.replay.gates import g_traffic
+
+    # cross-domain information per measured epoch (12-PLAN section 13 package 2) and its wire-vs-log check
+    row.update(traffic=traffic_summary(run_dir, k0=row.get("k0"))["arms"], traffic_gate=g_traffic(run_dir))
     (run_dir / "summary.json").write_text(json.dumps(row, indent=1))
     return row
 
