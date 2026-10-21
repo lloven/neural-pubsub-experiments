@@ -260,7 +260,7 @@ def _timed(row: dict, warmup_s: int, measurement_s: int, tag: str) -> dict:
 
 def build_stage(stage: str, delta: float = TESTBED_DELTA, kappas=KAPPA_GRID) -> list[dict]:
     """The rows of one pre-campaign stage (smoke, knee, kappa or pilot), development seeds only. ``delta`` (knee and
-    kappa): the stage's Delta, with its own run ids; ``kappas`` (kappa only): the grid, one row per value."""
+    kappa): the stage's Delta, with its own run ids (the knee rerun at a Delta other than 2 s is B1 only); ``kappas`` (kappa only): the grid, one row per value."""
     dev = {"seed_role": "development", "ledger": ""}
     if stage == "kappa":
         seed = DEVELOPMENT_SEEDS[0]
@@ -273,7 +273,7 @@ def build_stage(stage: str, delta: float = TESTBED_DELTA, kappas=KAPPA_GRID) -> 
         return [{**_row("KNEE", arm, DEVELOPMENT_SEEDS[0], rho=rate / KNEE_LAM_REF, short=True, delta=delta,
                         hypothesis="knee: completion against offered rate (segmented regression)", **dev),
                  "run_id": f"KNEE_{arm}_rate{rate:g}{tag}_seed-{DEVELOPMENT_SEEDS[0]}"}
-                for arm, rate in product(KNEE_ARMS, KNEE_RATES)]
+                for arm, rate in product(KNEE_ARMS if not tag else ("B1",), KNEE_RATES)]  # the rerun: B1 only
     if stage == "pilot":
         return [_row("PILOT", arm, seed, hypothesis="pilot: sigma_d, wall clock, R-5, gates, E1 saturation",
                      **_workload(w), **dev)

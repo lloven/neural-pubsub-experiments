@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One pre-campaign stage on VM1, the command a tmux session runs:
 #     scripts/testbed_stage.sh STAGE [scripts.testbed_sequence run arguments...]
-# STAGE, in order: smoke, knee (and knee@DELTA, the one fixed-point rerun at the derived Delta), kappa, tuning, pilot.
+# STAGE, in order: smoke, knee (and knee@DELTA, the one fixed-point rerun at the derived Delta, B1 only), kappa, tuning, pilot.
 # Writes the stage's rows to $NPS_STAGE_DIR/STAGE.csv unless that file exists (default results/stages); the kappa
 # rows run at the driver's --epoch-s over $NPS_KAPPA_GRID (default 2 3 4 6 8 12); the tuning and pilot rows carry
 # the driver's explicit --kappa, else that of $NPS_KAPPA (default deploy/kappa.yaml, refused if missing), and the pilot's the tuned values of

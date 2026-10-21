@@ -70,6 +70,7 @@ def test_knee_rerun_at_the_derived_delta_has_its_own_run_ids():
     assert {r["delta"] for r in first} == {mx.TESTBED_DELTA} and {r["delta"] for r in again} == {2.5}
     assert not {r["run_id"] for r in first} & {r["run_id"] for r in again}
     assert all("_D2.5_" in r["run_id"] for r in again)
+    assert {r["arm"] for r in again} == {"B1"} and len(again) == len(mx.KNEE_RATES)  # B1, the reference, only
 
 
 def test_tuned_values_fill_every_non_tuning_row_without_changing_run_ids(tmp_path):
