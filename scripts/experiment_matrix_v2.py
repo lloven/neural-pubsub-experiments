@@ -10,6 +10,7 @@ SL2 on W0 only and outside the proved region; HBA also in the scale-out; E-S ove
 
     python -m scripts.experiment_matrix_v2 --variant right-sized --out matrix.csv
     python -m scripts.experiment_matrix_v2 --tuning --out tuning.csv
+    python -m scripts.experiment_matrix_v2 --stage knee --out knee.csv    # also: smoke, pilot
 """
 
 from __future__ import annotations
@@ -206,6 +207,48 @@ def build_tuning(seeds=TUNING_SEEDS) -> list[dict]:
     return rows
 
 
+#: Knee calibration (08 section 1.1, 08b section 1.1): completion against offered rate, B1 the reference arm and
+#: DEP's knee reported; eight rates spanning 15's accepted band [2.4, 12]. Rows carry rho = rate / KNEE_LAM_REF and
+#: run with --lam-star KNEE_LAM_REF, so the offered rate is the row's rate.
+KNEE_ARMS = ("B1", "DEP")
+KNEE_RATES = (2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0)
+KNEE_LAM_REF = 6.0
+#: Pilot (08b section 5): three arms x the development seeds at W0 rho 1.3 and W4, full length.
+PILOT_ARMS = ("DEP", "EXA", "B1")
+PILOT_WORKLOADS = ("W0@1.3", "W4")
+#: Remote smoke (08 section 5.1 rung 7): quick (15 s + 30 s) per arm family the pre-campaign stages use, extended
+#: (30 s + 60 s) on the pilot arms, and one short partition rehearsal through the tc agents.
+SMOKE_QUICK = ("DEP", "EXA", "B1", "RR", "CBBA", "HBA", "SL2")
+SMOKE_EXTENDED = ("DEP", "EXA", "B1")
+
+
+def _timed(row: dict, warmup_s: int, measurement_s: int, tag: str) -> dict:
+    """A smoke row at its own length; the tag keeps quick and extended run ids apart."""
+    parts = row["run_id"].split("_")
+    return {**row, "run_id": "_".join(parts[:2] + [tag] + parts[2:]), "warmup_s": warmup_s,
+            "measurement_s": measurement_s, "minutes": round((warmup_s + measurement_s) / 60 + 0.4, 4)}
+
+
+def build_stage(stage: str) -> list[dict]:
+    """The rows of one pre-campaign stage (smoke, knee or pilot), development seeds only."""
+    dev = {"seed_role": "development", "ledger": ""}
+    if stage == "knee":
+        return [{**_row("KNEE", arm, DEVELOPMENT_SEEDS[0], rho=rate / KNEE_LAM_REF, short=True,
+                        hypothesis="knee: completion against offered rate (segmented regression)", **dev),
+                 "run_id": f"KNEE_{arm}_rate{rate:g}_seed-{DEVELOPMENT_SEEDS[0]}"}
+                for arm, rate in product(KNEE_ARMS, KNEE_RATES)]
+    if stage == "pilot":
+        return [_row("PILOT", arm, seed, hypothesis="pilot: sigma_d, wall clock, R-5, gates, E1 saturation",
+                     **_workload(w), **dev)
+                for w, arm, seed in product(PILOT_WORKLOADS, PILOT_ARMS, DEVELOPMENT_SEEDS)]
+    if stage == "smoke":
+        seed, smoke = DEVELOPMENT_SEEDS[0], {"rho": 1.3, "hypothesis": "remote smoke", **dev}
+        rows = [_timed(_row("SMOKE", a, seed, **smoke), 15, 30, "quick") for a in SMOKE_QUICK]
+        rows += [_timed(_row("SMOKE", a, seed, **smoke), 30, 60, "extended") for a in SMOKE_EXTENDED]
+        return rows + [_row("SMOKE", "DEP", seed, fault="partition_e1_c", short=True, **{**smoke, "rho": 0.8})]
+    raise ValueError(f"unknown stage {stage!r}")
+
+
 def summary(rows: list[dict]) -> dict:
     """Counts and hours: testbed runs with 10% reserve (rounded up) x 14.4 min plus the fixed costs; local and
     tuning runs separately."""
@@ -251,10 +294,16 @@ def main(argv=None) -> None:
     ap.add_argument("--variant", default="right-sized", choices=["right-sized", "full", "minimal-smoke"])
     ap.add_argument("--tuning", action="store_true", help="emit only the tuning cells (refuses evaluation seeds)")
     ap.add_argument("--seeds", type=int, nargs="+", default=None, help="tuning seeds (default TUNING_SEEDS)")
+    ap.add_argument("--stage", choices=["smoke", "knee", "pilot"], help="emit one pre-campaign stage's rows")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args(argv)
     if a.seeds and not a.tuning:
         ap.error("--seeds applies to --tuning only; evaluation seeds are fixed")
+    if a.stage:
+        rows = build_stage(a.stage)
+        write_csv(rows, a.out)
+        print(f"{a.stage}: {len(rows)} runs, {sum(r['minutes'] for r in rows) / 60:.2f} h serial -> {a.out}")
+        return
     try:
         rows = build_tuning(tuple(a.seeds or TUNING_SEEDS)) if a.tuning else build(a.variant)
     except ValueError as e:
