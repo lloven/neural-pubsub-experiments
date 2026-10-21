@@ -15,7 +15,7 @@ import yaml
 from scripts import multi_vm_runner as m
 from src.market.ablation import Flags
 
-SWITCHES = ("ALLOCATOR", "FEDERATION", "RESERVATION_LEDGER", "GOVERNANCE", "PRICES", "ARM", "DATA_PLANE")
+SWITCHES = ("ALLOCATOR", "FEDERATION", "RESERVATION_LEDGER", "GOVERNANCE", "PRICES", "ARM", "DATA_PLANE", "CENTRE_DOMAIN")
 ROOT = Path(__file__).resolve().parents[1]
 
 
