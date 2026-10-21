@@ -216,7 +216,25 @@ def test_server_books_idle_threads_while_calls_wait():
     s._queued(-1, 10.5)
     s._running(-1, 11.0)
     by_k = {e["k"]: e["idle_queued_s"] for e in s.metrics()["epochs"]}
-    assert by_k[4] == pytest.approx(2 * 0.5) and by_k[5] == pytest.approx(2 * 0.5)
+    assert by_k[4] == pytest.approx(0.5) and by_k[5] == pytest.approx(0.5)  # one waiting call can use one thread
+
+
+def test_idle_while_queued_counts_only_threads_a_waiting_call_could_take():
+    """G-d (5GTN knee, KNEE_DEP_rate5_seed-1 vm2 epoch 106): one call waited ~21 ms for a thread on an idle P* = 7
+    pool. Only one thread could have taken it, so it wasted ~21 ms thread-time, not 7 x 21 ms (0.15 s, over G-d's
+    0.14 s). Idle while queued is min(idle threads, waiting calls) integrated, as G-e's dispatch lag already is."""
+    s = srv.InferenceServer({}, p=7, epoch_s=2.0, epoch_t0=0.0)
+    s._queued(+1, 1.000)
+    s._change(1.021, running=+1, queued=-1)  # the lone call starts 21 ms later
+    s._running(-1, 1.5)
+    s._running(+1, 3.0)  # six of seven threads busy, two calls wait 0.1 s: one thread idle, one call could run
+    for _ in range(5):
+        s._running(+1, 3.0)
+    s._queued(+2, 3.0)
+    s._change(3.1, running=+1, queued=-1)
+    by_k = {e["k"]: e["idle_queued_s"] for e in s.metrics()["epochs"]}
+    assert by_k[0] == pytest.approx(0.021) and by_k[1] == pytest.approx(0.1)
+    assert gates.g_d({"vm2": s.metrics()})["failures"] == []
 
 
 def test_g_a_and_g_d_on_server_metrics():
