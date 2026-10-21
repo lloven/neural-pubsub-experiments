@@ -5,12 +5,20 @@ started for the bench with a pool at least as large as the largest
 concurrency level, so the sweep measures contention, not queueing:
 
 1. Concurrency sweep. Every candidate at the reference length, at each
-   concurrency level (default 1, 2, 4, 8): ``calls`` decide calls per level,
+   concurrency level (default every c from 1 to the cpuset size + 1, so the
+   knee check below sees every level): ``calls`` decide calls per level,
    ``c`` at a time.
 2. Ranking. Candidates by median service time at concurrency 1 and the
    reference length, ties to the smaller file.
-3. P*. The largest concurrency whose mean service time stays within
-   ``departure`` (default 20%) of the unloaded mean, for the chosen model.
+3. P*. The cpuset size (one intra-op thread per call), confirmed by a knee
+   check on the chosen model: at every concurrency c up to the cpuset size,
+   cv <= ``max_cv`` (default 0.15) and p95 <= ``max_p95_ratio`` (default 1.5)
+   x the c = 1 p95. If a level fails, P* is the largest level below the first
+   failure. The sweep must reach the cpuset size. The mean-departure rule
+   (largest c whose mean stays within ``departure``, default 20%, of the c = 1
+   mean) is recorded as ``p_star_departure``, a diagnostic only: on a gradual
+   slope it is unstable from run to run. ``--p-star N`` skips the choice and
+   measures the curve at N (re-measuring a curve); the sweep still runs.
 4. Curve. The chosen model at each length (default three), at P*.
 5. N_w. Enough worker processes to keep P* calls in flight (one call per
    worker): N_w = min(P*, N_W_MAX), N_W_MAX = 11 from the port band. A VM's
@@ -24,6 +32,8 @@ Output (``--out``, ``deploy/capacity/<vm>.json`` with <vm> the runner's VM
 name, e.g. vm1)::
 
     {"schema": "nps.service-curve/1", "vm": ..., "p_star": .., "n_w": ..,
+     "p_star_rule": "cores_knee" | "given", "p_star_departure": ..,
+     "knee": {"max_cv": .., "max_p95_ratio": ..},
      "cpuset": .., "departure": .., "reference_n_tokens": ..,
      "models": {name: {"sha256": .., "file_bytes": ..}},
      "ranking": [name, ...],
@@ -38,6 +48,8 @@ Usage::
 
     python -m scripts.calibrate_inference --vm vm1 --cpuset 1-3 \\
         --models deploy/models.yaml --out deploy/capacity/vm1.json
+
+(the server for the bench pinned to the same cpuset, with P >= the cpuset size + 1).
 """
 
 from __future__ import annotations
@@ -76,6 +88,38 @@ def choose_p_star(rows: list[dict], departure: float = 0.2) -> int:
     return max(ok)
 
 
+def cpuset_size(cpuset: str) -> int:
+    """CPUs in a cpuset list such as ``1-3`` or ``0,2,4-5``."""
+    n = 0
+    for part in cpuset.split(","):
+        lo, _, hi = part.partition("-")
+        n += int(hi or lo) - int(lo) + 1
+    return n
+
+
+def choose_p_star_knee(rows: list[dict], cores: int, max_cv: float = 0.15,
+                       max_p95_ratio: float = 1.5) -> int:
+    """P* = ``cores`` (one intra-op thread per call), confirmed level by level up to it.
+
+    A level c <= cores fails the knee check if its cv exceeds ``max_cv`` or its p95
+    exceeds ``max_p95_ratio`` x the c = 1 p95; P* is then the largest level below the
+    first failure (at least 1).
+    """
+    by_c = sorted(rows, key=lambda r: r["concurrency"])
+    if by_c[-1]["concurrency"] < cores:
+        raise ValueError(f"the sweep stops at c = {by_c[-1]['concurrency']}, below the cpuset size {cores}")
+    p95_1 = by_c[0]["p95_ms"]
+    last_ok = 1
+    for r in by_c:
+        c = r["concurrency"]
+        if c > cores:
+            break
+        if r["cv"] > max_cv or r["p95_ms"] > max_p95_ratio * p95_1:
+            return last_ok if c > 1 else 1
+        last_ok = c
+    return cores
+
+
 def n_workers_for(p_star: int) -> int:
     """Workers per VM: P* calls in flight at one call per worker, within the band."""
     return min(p_star, N_W_MAX)
@@ -112,7 +156,8 @@ async def _point(client, model: str, n_tokens: int, concurrency: int,
 async def calibrate(client, *, vm: str, candidates: dict[str, int],
                     reference_n_tokens: int, lengths: list[int],
                     concurrency: list[int], calls: int, cpuset: str,
-                    departure: float = 0.2) -> dict:
+                    departure: float = 0.2, max_cv: float = 0.15,
+                    max_p95_ratio: float = 1.5, p_star: int | None = None) -> dict:
     """The bench; ``candidates`` maps model name to its file size in bytes."""
     if 1 not in concurrency:
         raise ValueError("the concurrency sweep needs the unloaded level 1")
@@ -126,10 +171,16 @@ async def calibrate(client, *, vm: str, candidates: dict[str, int],
     medians = {r["model"]: r["median_ms"] for r in sweep if r["concurrency"] == 1}
     ranking = rank(medians, candidates)
     chosen = ranking[0]
-    p_star = choose_p_star([r for r in sweep if r["model"] == chosen], departure)
+    rows = [r for r in sweep if r["model"] == chosen]
+    p_star_departure = choose_p_star(rows, departure)    # diagnostic only
+    rule = "given" if p_star is not None else "cores_knee"
+    if p_star is None:
+        p_star = choose_p_star_knee(rows, cpuset_size(cpuset), max_cv, max_p95_ratio)
     curve = [(await _point(client, chosen, n, p_star, calls))[0]
              for n in sorted(lengths)]
-    return {"schema": CURVE_SCHEMA, "vm": vm, "p_star": p_star,
+    return {"schema": CURVE_SCHEMA, "vm": vm, "p_star": p_star, "p_star_rule": rule,
+            "p_star_departure": p_star_departure,
+            "knee": {"max_cv": max_cv, "max_p95_ratio": max_p95_ratio},
             "n_w": n_workers_for(p_star), "cpuset": cpuset,
             "departure": departure, "reference_n_tokens": reference_n_tokens,
             "models": {m: {"sha256": shas[m], "file_bytes": candidates[m]}
@@ -171,9 +222,7 @@ def _ints(s: str) -> list[int]:
     return [int(x) for x in s.split(",") if x.strip()]
 
 
-def main(argv=None) -> None:
-    from src.inference.server import load_models_yaml
-
+def parse_args(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--vm", required=True, help="runner VM name, e.g. vm1")
     ap.add_argument("--cpuset", required=True,
@@ -183,11 +232,26 @@ def main(argv=None) -> None:
     ap.add_argument("--url", default="http://127.0.0.1:18080")
     ap.add_argument("--reference-n-tokens", type=int, default=256)
     ap.add_argument("--lengths", type=_ints, default=[128, 256, 512])
-    ap.add_argument("--concurrency", type=_ints, default=[1, 2, 4, 8])
+    ap.add_argument("--concurrency", type=_ints, default=None,
+                    help="levels; default every c from 1 to the cpuset size + 1")
     ap.add_argument("--calls", type=int, default=64)
-    ap.add_argument("--departure", type=float, default=0.2)
+    ap.add_argument("--departure", type=float, default=0.2,
+                    help="the mean-departure rule, recorded as p_star_departure (diagnostic)")
+    ap.add_argument("--max-cv", type=float, default=0.15, help="knee check: cv at every c <= cpuset size")
+    ap.add_argument("--max-p95-ratio", type=float, default=1.5,
+                    help="knee check: p95 at every c <= cpuset size, as a multiple of the c = 1 p95")
+    ap.add_argument("--p-star", type=int, default=None,
+                    help="measure the curve at this P* (the sweep still runs and is recorded)")
     ap.add_argument("--out", required=True)
     args = ap.parse_args(argv)
+    args.concurrency = args.concurrency or list(range(1, cpuset_size(args.cpuset) + 2))
+    return args
+
+
+def main(argv=None) -> None:
+    from src.inference.server import load_models_yaml
+
+    args = parse_args(argv)
 
     cfg = load_models_yaml(args.models)
     candidates = {n: os.path.getsize(s.path) for n, s in cfg.models.items()}
@@ -200,7 +264,8 @@ def main(argv=None) -> None:
                 c, vm=args.vm, candidates=candidates,
                 reference_n_tokens=args.reference_n_tokens, lengths=args.lengths,
                 concurrency=args.concurrency, calls=args.calls,
-                cpuset=args.cpuset, departure=args.departure)
+                cpuset=args.cpuset, departure=args.departure, max_cv=args.max_cv,
+                max_p95_ratio=args.max_p95_ratio, p_star=args.p_star)
 
     doc = asyncio.run(run())
     for name, m in doc["models"].items():
