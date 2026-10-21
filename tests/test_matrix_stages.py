@@ -56,3 +56,39 @@ def test_cli_emits_each_stage(tmp_path, stage, capsys):
     mx.main(["--stage", stage, "--out", str(out)])
     assert mx.read_matrix(out) == mx.build_stage(stage)
     assert f"{stage}:" in capsys.readouterr().out
+
+
+def test_pilot_fixed_cost_is_its_eighteen_full_runs():
+    """Orchestrator ruling R1: the pilot is W0 and W4, 18 runs; 08b's 2.2 h line counted one workload."""
+    assert mx.FIXED_HOURS["pilot"] == pytest.approx(sum(r["minutes"] for r in mx.build_stage("pilot")) / 60)
+
+
+def test_knee_rerun_at_the_derived_delta_has_its_own_run_ids():
+    """Ruling R2: the knee reruns once at Delta = 12 / lambda* when that differs from 2 s (fixed-point check)."""
+    first, again = mx.build_stage("knee"), mx.build_stage("knee", delta=2.5)
+    assert {r["delta"] for r in first} == {mx.TESTBED_DELTA} and {r["delta"] for r in again} == {2.5}
+    assert not {r["run_id"] for r in first} & {r["run_id"] for r in again}
+    assert all("_D2.5_" in r["run_id"] for r in again)
+
+
+def test_tuned_values_fill_every_non_tuning_row_without_changing_run_ids(tmp_path):
+    """Ruling R4: the pilot and campaign rows carry the tuned posted cap, onset and CBBA parallelism."""
+    path = tmp_path / "tuned.yaml"
+    path.write_text("posted_cap: 20.0\nposted_onset: 0.5\ncbba_parallelism: 4.0\n")
+    tuned = mx.load_tuned(path)
+    rows = mx.apply_tuned(mx.build_stage("pilot") + mx.build_tuning(), tuned)
+    pilot = [r for r in rows if r["experiment"] == "PILOT"]
+    assert {(r["cap"], r["onset"], r["parallelism"]) for r in pilot} == {(20.0, 0.5, 4.0)}
+    assert [r["run_id"] for r in pilot] == [r["run_id"] for r in mx.build_stage("pilot")]
+    assert [r for r in rows if r["seed_role"] == "tuning"] == mx.build_tuning()  # the grid keeps its own values
+    (tmp_path / "bad.yaml").write_text("posted_cap: 1\n")
+    with pytest.raises(ValueError, match="cbba_parallelism"):
+        mx.load_tuned(tmp_path / "bad.yaml")
+
+
+def test_cli_applies_tuned_values_and_the_knee_delta(tmp_path):
+    (tmp_path / "t.yaml").write_text("posted_cap: 5.0\nposted_onset: 0.0\ncbba_parallelism: 2.0\n")
+    mx.main(["--stage", "pilot", "--tuned", str(tmp_path / "t.yaml"), "--out", str(tmp_path / "p.csv")])
+    assert {r["cap"] for r in mx.read_matrix(tmp_path / "p.csv")} == {5.0}
+    mx.main(["--stage", "knee", "--knee-delta", "1.5", "--out", str(tmp_path / "k.csv")])
+    assert {r["delta"] for r in mx.read_matrix(tmp_path / "k.csv")} == {1.5}
