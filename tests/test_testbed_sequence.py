@@ -256,7 +256,7 @@ def test_stage_wrapper_writes_the_stage_csv_runs_the_driver_and_logs_the_exit(tm
                           "--epoch-s", "2", "--tokens-per-demand", "3000", "--dry-run"],
                          cwd=tmp_path, env=env, capture_output=True, text=True)
     assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
-    assert mx.read_matrix(tmp_path / "tuning.csv") == mx.build_tuning()
+    assert mx.read_matrix(tmp_path / "tuning.csv") == mx.apply_kappa(mx.build_tuning(), 1.0)  # the explicit --kappa
     log = (tmp_path / "tuning.log").read_text()
     assert "1/1 start" in log and log.rstrip().endswith("EXIT 0")
 
@@ -347,14 +347,72 @@ def test_stage_wrapper_runs_the_knee_rerun_and_a_tuned_pilot(tmp_path):
     import sys
 
     (tmp_path / "tuned.yaml").write_text("posted_cap: 5.0\nposted_onset: 0.0\ncbba_parallelism: 2.0\n")
+    (tmp_path / "kappa.yaml").write_text("kappa: 6.0\ntarget_priced_out: 0.02\npriced_out: 0.01\nrun_ids: [a]\n")
     env = {**os.environ, "PYTHON": sys.executable, "NPS_LOG_DIR": str(tmp_path), "NPS_STAGE_DIR": str(tmp_path),
-           "NPS_TUNED": str(tmp_path / "tuned.yaml")}
-    common = ["--lam-star", "6", "--kappa", "1", "--tokens-per-demand", "3000", "--dry-run"]
-    for stage, sel, delta in (("knee@2.5", "run_id.startswith('KNEE_B1_rate2_')", "2.5"),
-                              ("pilot", "run_id.startswith('PILOT_DEP_W0') and seed == 1", "2")):
+           "NPS_TUNED": str(tmp_path / "tuned.yaml"), "NPS_KAPPA": str(tmp_path / "kappa.yaml")}
+    common = ["--lam-star", "6", "--tokens-per-demand", "3000", "--dry-run"]
+    for stage, sel, delta, kappa in (("knee@2.5", "run_id.startswith('KNEE_B1_rate2_')", "2.5", ["--kappa", "1"]),
+                                     ("pilot", "run_id.startswith('PILOT_DEP_W0') and seed == 1", "2", [])):
         out = subprocess.run(["bash", str(ts.ROOT / "scripts" / "testbed_stage.sh"), stage, "--select", sel,
-                              "--epoch-s", delta, *common], cwd=tmp_path, env=env, capture_output=True, text=True)
+                              "--epoch-s", delta, *kappa, *common], cwd=tmp_path, env=env, capture_output=True,
+                             text=True)
         assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
         assert (tmp_path / f"{stage}.log").read_text().rstrip().endswith("EXIT 0")
     assert {r["delta"] for r in mx.read_matrix(tmp_path / "knee@2.5.csv")} == {2.5}
-    assert {r["cap"] for r in mx.read_matrix(tmp_path / "pilot.csv")} == {5.0}
+    assert {(r["cap"], r["kappa"]) for r in mx.read_matrix(tmp_path / "pilot.csv")} == {(5.0, 6.0)}
+
+
+# ------------------------------------------------------------------ kappa calibration (G-4: priced_out < 2% at rho 0.8)
+
+
+def _kappa_gates(tmp_path, curve):
+    rows = mx.build_stage("kappa", delta=1.5, kappas=tuple(curve))
+    for r in rows:
+        _gates(tmp_path, r, priced_out_share=curve[r["kappa"]], completion=0.9, summary={"admitted": 500})
+    return rows
+
+
+def test_kappa_analysis_picks_the_smallest_kappa_under_two_percent_and_writes_kappa_yaml(tmp_path):
+    rows = _kappa_gates(tmp_path, {2.0: 0.30, 3.0: 0.12, 4.0: 0.015, 6.0: 0.004, 8.0: 0.0, 12.0: 0.0})
+    lines, out = [], tmp_path / "kappa.yaml"
+    dec = ts.analyze_kappa(rows, tmp_path, out=lines.append, kappa_path=out)
+    assert dec["kappa"] == 4.0 and mx.load_kappa(out) == 4.0
+    import yaml
+    doc = yaml.safe_load(out.read_text())
+    assert doc["target_priced_out"] == 0.02 and doc["priced_out"] == 0.015
+    assert doc["run_ids"] == [r["run_id"] for r in rows]
+    assert any("kappa 4" in x and "priced_out 0.015" in x and "admitted 500" in x for x in lines)
+
+
+def test_kappa_analysis_says_when_no_kappa_meets_the_target_and_suggests_the_next_grid(tmp_path):
+    rows = _kappa_gates(tmp_path, {2.0: 0.40, 4.0: 0.20, 8.0: 0.10})
+    lines, out = [], tmp_path / "kappa.yaml"
+    dec = ts.analyze_kappa(rows, tmp_path, out=lines.append, kappa_path=out)
+    assert dec["kappa"] is None and not out.exists()
+    # priced_out halves per doubling of kappa (inverse in kappa): 0.02 at kappa 8 x 0.1 / 0.02 = 40, bracketed
+    assert dec["next_grid"] == (30.0, 40.0, 60.0, 80.0)
+    assert any("no kappa" in x.lower() for x in lines) and any("30 40 60 80" in x for x in lines)
+
+
+def test_kappa_rows_run_at_their_own_delta_and_stop_on_g_b_and_g_d():
+    rows = mx.build_stage("kappa", delta=1.5)
+    ts.check_stage_rows("kappa", rows, epoch_s=1.5)
+    with pytest.raises(SystemExit, match="Delta"):
+        ts.check_stage_rows("kappa", rows, epoch_s=2.0)
+    assert ts.blocking_failures("kappa", ["G-b vm1 x", "G-d E1 y"]) == ["G-b vm1 x", "G-d E1 y"]
+
+
+def test_stage_wrapper_builds_the_kappa_rows_at_the_drivers_epoch_s(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    env = {**os.environ, "PYTHON": sys.executable, "NPS_LOG_DIR": str(tmp_path), "NPS_STAGE_DIR": str(tmp_path),
+           "NPS_KAPPA_GRID": "2 4"}
+    out = subprocess.run(["bash", str(ts.ROOT / "scripts" / "testbed_stage.sh"), "kappa", "--select",
+                          "run_id.startswith('KAPPA_DEP_k4_')", "--lam-star", "7.4", "--epoch-s", "1.5",
+                          "--tokens-per-demand", "3615", "--dry-run"], cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
+    rows = mx.read_matrix(tmp_path / "kappa.csv")
+    assert [(r["kappa"], r["delta"]) for r in rows] == [(2.0, 1.5), (4.0, 1.5)]
+    assert "kappa 4 (per row)" in out.stdout  # the operations log records the kappa the rows ran at

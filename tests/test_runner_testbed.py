@@ -141,6 +141,16 @@ def test_rows_carrying_tuned_values_reach_the_brokers(monkeypatch):
     assert (env["POSTED_CAP"], env["POSTED_ONSET"], env["CBBA_PARALLELISM"]) == ("20.0", "0.5", "4.0")
 
 
+def test_a_rows_own_kappa_overrides_the_cli_kappa(monkeypatch):
+    got = []
+    monkeypatch.setattr(m, "run_single", lambda **k: got.append(k) or {"status": "completed"})
+    m.run_row(mx.build_stage("kappa", delta=1.5)[2], lam_star="7", kappa="1")
+    m.run_row(mx.build_stage("pilot")[0], lam_star="7", kappa="1")
+    assert [k["workload_env"]["KAPPA"] for k in got] == ["4.0", "1"]
+    with pytest.raises(ValueError, match="kappa"):
+        m.run_row(mx.build_stage("pilot")[0], lam_star="7", kappa=None)
+
+
 def test_matrix_cli_takes_tuned_values(tmp_path, monkeypatch):
     path = tmp_path / "p.csv"
     mx.write_csv(mx.build_stage("pilot")[:2], path)

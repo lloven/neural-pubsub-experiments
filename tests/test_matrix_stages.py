@@ -53,8 +53,9 @@ def test_remote_smoke_is_short_and_covers_the_stage_arms():
 @pytest.mark.parametrize("stage", STAGES)
 def test_cli_emits_each_stage(tmp_path, stage, capsys):
     out = tmp_path / f"{stage}.csv"
-    mx.main(["--stage", stage, "--out", str(out)])
-    assert mx.read_matrix(out) == mx.build_stage(stage)
+    mx.main(["--stage", stage, "--out", str(out)] + ["--kappa", "3"] * (stage == "pilot"))
+    want = mx.build_stage(stage)
+    assert mx.read_matrix(out) == (mx.apply_kappa(want, 3.0) if stage == "pilot" else want)
     assert f"{stage}:" in capsys.readouterr().out
 
 
@@ -88,7 +89,45 @@ def test_tuned_values_fill_every_non_tuning_row_without_changing_run_ids(tmp_pat
 
 def test_cli_applies_tuned_values_and_the_knee_delta(tmp_path):
     (tmp_path / "t.yaml").write_text("posted_cap: 5.0\nposted_onset: 0.0\ncbba_parallelism: 2.0\n")
-    mx.main(["--stage", "pilot", "--tuned", str(tmp_path / "t.yaml"), "--out", str(tmp_path / "p.csv")])
+    mx.main(["--stage", "pilot", "--tuned", str(tmp_path / "t.yaml"), "--kappa", "1", "--out", str(tmp_path / "p.csv")])
     assert {r["cap"] for r in mx.read_matrix(tmp_path / "p.csv")} == {5.0}
     mx.main(["--stage", "knee", "--knee-delta", "1.5", "--out", str(tmp_path / "k.csv")])
     assert {r["delta"] for r in mx.read_matrix(tmp_path / "k.csv")} == {1.5}
+
+
+# ------------------------------------------------------------------ kappa calibration (G-4: priced_out < 2% at rho 0.8)
+
+
+def test_kappa_stage_is_dep_w0_rho_0_8_tight_short_one_row_per_kappa():
+    rows = mx.build_stage("kappa", delta=1.5)
+    assert [r["kappa"] for r in rows] == list(mx.KAPPA_GRID) == [2.0, 3.0, 4.0, 6.0, 8.0, 12.0]
+    assert {(r["arm"], r["workload"], r["rho"], r["deadline"], r["seed"], r["seed_role"], r["delta"])
+            for r in rows} == {("DEP", "W0", 0.8, "tight", 1, "development", 1.5)}
+    assert {(r["warmup_s"], r["measurement_s"]) for r in rows} == {(120, 300)}
+    assert rows[2]["run_id"] == "KAPPA_DEP_k4_D1.5_seed-1"
+    assert all(m.matrix_refusal(r) is None for r in rows)
+    assert [r["kappa"] for r in mx.build_stage("kappa", delta=2.0, kappas=(5, 7.5))] == [5.0, 7.5]
+
+
+def test_cli_emits_the_kappa_stage_at_its_delta_and_grid(tmp_path):
+    out = tmp_path / "kappa.csv"
+    mx.main(["--stage", "kappa", "--epoch-s", "1.5", "--kappa-grid", "2", "5", "--out", str(out)])
+    rows = mx.read_matrix(out)
+    assert [(r["run_id"], r["kappa"], r["delta"]) for r in rows] == [
+        ("KAPPA_DEP_k2_D1.5_seed-1", 2.0, 1.5), ("KAPPA_DEP_k5_D1.5_seed-1", 5.0, 1.5)]
+    with pytest.raises(SystemExit):
+        mx.main(["--stage", "kappa", "--out", str(out)])  # Delta is the operator's, never defaulted
+
+
+def test_tuning_and_pilot_rows_refuse_to_build_without_kappa_yaml_or_an_explicit_kappa(tmp_path):
+    missing = tmp_path / "kappa.yaml"
+    for args in (["--tuning"], ["--stage", "pilot"]):
+        with pytest.raises(SystemExit):
+            mx.main(args + ["--kappa-file", str(missing), "--out", str(tmp_path / "x.csv")])
+        mx.main(args + ["--kappa-file", str(missing), "--kappa", "3", "--out", str(tmp_path / "x.csv")])
+        assert {r["kappa"] for r in mx.read_matrix(tmp_path / "x.csv")} == {3.0}
+    missing.write_text("kappa: 6.0\ntarget_priced_out: 0.02\npriced_out: 0.01\nrun_ids: [a]\n")
+    assert mx.load_kappa(missing) == 6.0
+    mx.main(["--stage", "pilot", "--kappa-file", str(missing), "--out", str(tmp_path / "p.csv")])
+    rows = mx.read_matrix(tmp_path / "p.csv")
+    assert {r["kappa"] for r in rows} == {6.0} and [r["run_id"] for r in rows] == [r["run_id"] for r in mx.build_stage("pilot")]

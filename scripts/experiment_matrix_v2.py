@@ -11,6 +11,7 @@ SL2 on W0 only and outside the proved region; HBA also in the scale-out; E-S ove
     python -m scripts.experiment_matrix_v2 --variant right-sized --out matrix.csv
     python -m scripts.experiment_matrix_v2 --tuning --out tuning.csv
     python -m scripts.experiment_matrix_v2 --stage knee --out knee.csv    # also: smoke, pilot
+    python -m scripts.experiment_matrix_v2 --stage kappa --epoch-s 1.5 --out kappa.csv   # --kappa-grid 2 3 4 6 8 12
 """
 
 from __future__ import annotations
@@ -86,11 +87,11 @@ MISREPORT_FRACTION = 0.2
 HBA_NOTE = "consensus warm-up before the measurement window, excluded from measured epochs (V4c ruling 2)"
 
 FIELDS = ("run_id", "experiment", "arm", "workload", "rho", "deadline", "dynamic_f", "mix", "fault", "refresh",
-          "brokers", "clouds", "edges_per_cloud", "delta", "misreport", "misreport_fraction", "knob", "cap", "onset", "parallelism", "seed", "seed_role", "venue", "warmup_s",
+          "brokers", "clouds", "edges_per_cloud", "delta", "kappa", "misreport", "misreport_fraction", "knob", "cap", "onset", "parallelism", "seed", "seed_role", "venue", "warmup_s",
           "measurement_s", "fault_at_s", "fault_s", "minutes", "outside_proved_region", "ledger_rows", "hypothesis",
           "notes")
 _INT = {"brokers", "clouds", "edges_per_cloud", "seed", "warmup_s", "measurement_s"}
-_FLOAT = {"rho", "delta", "misreport_fraction", "dynamic_f", "cap", "onset", "parallelism", "minutes", "fault_at_s",
+_FLOAT = {"rho", "delta", "kappa", "misreport_fraction", "dynamic_f", "cap", "onset", "parallelism", "minutes", "fault_at_s",
           "fault_s"}
 #: A fault fires FAULT_AT of the way into the measurement window and lasts FAULT_FOR of it (a kill: the recovery
 #: observed), so the heal and the recovery both fall inside; at least FAULT_TAIL_S of the window follows.
@@ -112,7 +113,7 @@ def _faulted(row: dict) -> dict:
 
 
 def _row(experiment, arm, seed, *, workload="W0", rho=1.0, deadline="tight", dynamic_f=0.0, mix="uniform",
-         fault="none", refresh="default", clouds=1, edges_per_cloud=2, delta=TESTBED_DELTA, misreport="none", knob="", cap=None, onset=None, parallelism=None,
+         fault="none", refresh="default", clouds=1, edges_per_cloud=2, delta=TESTBED_DELTA, kappa=None, misreport="none", knob="", cap=None, onset=None, parallelism=None,
          seed_role="evaluation", venue="testbed", short=False, hypothesis=None, ledger=None) -> dict:
     outside = arm == "SL2"
     parts = [experiment, arm, f"{workload}-rho{rho:g}", deadline]
@@ -133,7 +134,7 @@ def _row(experiment, arm, seed, *, workload="W0", rho=1.0, deadline="tight", dyn
     return _faulted({"run_id": "_".join(parts), "experiment": experiment, "arm": arm, "workload": workload, "rho": rho,
             "deadline": deadline, "dynamic_f": dynamic_f, "mix": mix, "fault": fault, "refresh": refresh,
             "brokers": clouds * (edges_per_cloud + 1), "clouds": clouds, "edges_per_cloud": edges_per_cloud,
-            "delta": delta, "misreport": misreport, "misreport_fraction": MISREPORT_FRACTION, "knob": knob, "cap": cap, "onset": onset, "parallelism": parallelism,
+            "delta": delta, "kappa": kappa, "misreport": misreport, "misreport_fraction": MISREPORT_FRACTION, "knob": knob, "cap": cap, "onset": onset, "parallelism": parallelism,
             "seed": seed, "seed_role": seed_role, "venue": venue, "warmup_s": 120 if short else 240,
             "measurement_s": 300 if short else 600, "minutes": SHORT_MIN if short else RUN_MIN,
             "outside_proved_region": outside, "ledger_rows": ledger, "hypothesis": hyp,
@@ -242,6 +243,14 @@ SMOKE_QUICK = ("DEP", "EXA", "B1", "RR", "CBBA", "HBA", "SL2")
 SMOKE_EXTENDED = ("DEP", "EXA", "B1")
 
 
+#: kappa calibration (15-reconciled-design K-1, 07b:223, G-4): DEP at W0 rho 0.8 (tight) over a kappa grid, short
+#: runs at the derived Delta; the smallest kappa with priced_out < KAPPA_TARGET goes to deploy/kappa.yaml, which
+#: the tuning and pilot rows carry. Values are kappa x a_tau x U[1,2] demand units against prices in service-seconds.
+KAPPA_GRID = (2.0, 3.0, 4.0, 6.0, 8.0, 12.0)
+KAPPA_TARGET = 0.02
+KAPPA_RHO = 0.8
+
+
 def _timed(row: dict, warmup_s: int, measurement_s: int, tag: str) -> dict:
     """A smoke row at its own length; the tag keeps quick and extended run ids apart."""
     parts = row["run_id"].split("_")
@@ -249,10 +258,16 @@ def _timed(row: dict, warmup_s: int, measurement_s: int, tag: str) -> dict:
                      "measurement_s": measurement_s, "minutes": round((warmup_s + measurement_s) / 60 + 0.4, 4)})
 
 
-def build_stage(stage: str, delta: float = TESTBED_DELTA) -> list[dict]:
-    """The rows of one pre-campaign stage (smoke, knee or pilot), development seeds only. ``delta`` (knee only):
-    the fixed-point rerun at the derived Delta (ruling R2), with its own run ids."""
+def build_stage(stage: str, delta: float = TESTBED_DELTA, kappas=KAPPA_GRID) -> list[dict]:
+    """The rows of one pre-campaign stage (smoke, knee, kappa or pilot), development seeds only. ``delta`` (knee and
+    kappa): the stage's Delta, with its own run ids; ``kappas`` (kappa only): the grid, one row per value."""
     dev = {"seed_role": "development", "ledger": ""}
+    if stage == "kappa":
+        seed = DEVELOPMENT_SEEDS[0]
+        return [{**_row("KAPPA", "DEP", seed, rho=KAPPA_RHO, short=True, delta=delta, kappa=float(k),
+                        hypothesis=f"kappa calibration: DEP priced_out < {KAPPA_TARGET:g} at rho {KAPPA_RHO:g} (G-4)",
+                        **dev),
+                 "run_id": f"KAPPA_DEP_k{k:g}_D{delta:g}_seed-{seed}"} for k in kappas]
     if stage == "knee":
         tag = "" if delta == TESTBED_DELTA else f"_D{delta:g}"
         return [{**_row("KNEE", arm, DEVELOPMENT_SEEDS[0], rho=rate / KNEE_LAM_REF, short=True, delta=delta,
@@ -291,6 +306,21 @@ def apply_tuned(rows: list[dict], tuned: dict) -> list[dict]:
     return [r if r["seed_role"] == "tuning" else
             {**r, "cap": tuned["posted_cap"], "onset": tuned["posted_onset"], "parallelism": tuned["cbba_parallelism"]}
             for r in rows]
+
+
+def load_kappa(path) -> float:
+    """``deploy/kappa.yaml`` (written by ``scripts.testbed_sequence analyze --stage kappa``): the calibrated kappa."""
+    import yaml
+
+    doc = yaml.safe_load(Path(path).read_text()) or {}
+    if "kappa" not in doc:
+        raise ValueError(f"{path}: missing kappa")
+    return float(doc["kappa"])
+
+
+def apply_kappa(rows: list[dict], kappa: float) -> list[dict]:
+    """Every row carries *kappa* (run ids unchanged); the runner uses a row's own kappa over its --kappa."""
+    return [{**r, "kappa": float(kappa)} for r in rows]
 
 
 def summary(rows: list[dict]) -> dict:
@@ -338,15 +368,35 @@ def main(argv=None) -> None:
     ap.add_argument("--variant", default="right-sized", choices=["right-sized", "full", "minimal-smoke"])
     ap.add_argument("--tuning", action="store_true", help="emit only the tuning cells (refuses evaluation seeds)")
     ap.add_argument("--seeds", type=int, nargs="+", default=None, help="tuning seeds (default TUNING_SEEDS)")
-    ap.add_argument("--stage", choices=["smoke", "knee", "pilot"], help="emit one pre-campaign stage's rows")
+    ap.add_argument("--stage", choices=["smoke", "knee", "kappa", "pilot"], help="emit one pre-campaign stage's rows")
     ap.add_argument("--knee-delta", type=float, default=TESTBED_DELTA, help="knee rows at this Delta (fixed-point rerun)")
+    ap.add_argument("--epoch-s", type=float, default=None, help="kappa stage: the Delta its rows run at (required)")
+    ap.add_argument("--kappa-grid", type=float, nargs="+", default=list(KAPPA_GRID), help="kappa stage: the grid")
+    ap.add_argument("--kappa", type=float, default=None, help="tuning and pilot rows: this kappa, not --kappa-file's")
+    ap.add_argument("--kappa-file", type=Path, default=Path(__file__).resolve().parents[1] / "deploy" / "kappa.yaml",
+                    help="tuning and pilot rows: deploy/kappa.yaml from analyze --stage kappa")
     ap.add_argument("--tuned", type=Path, default=None, help="deploy/tuned.yaml: fill the tuned values into the rows")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args(argv)
     if a.seeds and not a.tuning:
         ap.error("--seeds applies to --tuning only; evaluation seeds are fixed")
+    if a.kappa is not None and not (a.tuning or a.stage == "pilot"):
+        ap.error("--kappa applies to the tuning and pilot rows only")
+    kappa = None
+    if a.tuning or a.stage == "pilot":  # refuse to build without a calibrated or an explicit kappa
+        if a.kappa is not None:
+            kappa = a.kappa
+        elif a.kappa_file.exists():
+            kappa = load_kappa(a.kappa_file)
+        else:
+            ap.error(f"{a.kappa_file} missing: run and analyze the kappa stage, or pass --kappa explicitly")
     if a.stage:
-        rows = build_stage(a.stage, **({"delta": a.knee_delta} if a.stage == "knee" else {}))
+        if a.stage == "kappa" and a.epoch_s is None:
+            ap.error("--stage kappa needs --epoch-s (the Delta the stage runs at)")
+        kw = {"knee": {"delta": a.knee_delta}, "kappa": {"delta": a.epoch_s, "kappas": tuple(a.kappa_grid)}}
+        rows = build_stage(a.stage, **kw.get(a.stage, {}))
+        if kappa is not None:
+            rows = apply_kappa(rows, kappa)
         if a.tuned:
             rows = apply_tuned(rows, load_tuned(a.tuned))
         write_csv(rows, a.out)
@@ -356,6 +406,8 @@ def main(argv=None) -> None:
         rows = build_tuning(tuple(a.seeds or TUNING_SEEDS)) if a.tuning else build(a.variant)
     except ValueError as e:
         ap.error(str(e))
+    if kappa is not None:
+        rows = apply_kappa(rows, kappa)
     if a.tuned:
         rows = apply_tuned(rows, load_tuned(a.tuned))
     write_csv(rows, a.out)

@@ -1686,8 +1686,8 @@ def run_matrix(args) -> None:
     if bad:
         reasons = sorted(set(bad.values()))
         raise SystemExit(f"matrix: cannot run {len(bad)} selected rows (e.g. {next(iter(bad))}): " + "; ".join(reasons))
-    if rows and (args.lam_star is None or args.kappa is None):
-        raise SystemExit("matrix: --lam-star and --kappa are required for v2 rows")
+    if rows and (args.lam_star is None or (args.kappa is None and any(r.get("kappa") is None for r in rows))):
+        raise SystemExit("matrix: --lam-star, and --kappa for rows without their own kappa, are required for v2 rows")
     done = completed_run_ids(RESULTS_BASE / MATRIX_SUBDIR) if args.resume else set()
     todo = [r for r in rows if r["run_id"] not in done]
     logger.info("matrix: %d selected, %d completed, %d to run", len(rows), len(rows) - len(todo), len(todo))
@@ -1700,6 +1700,9 @@ def run_row(r: dict, *, lam_star, kappa, epoch_s: float = EPOCH_S, tokens_per_de
             wan: bool = True, session: str | None = None, hold_lock: bool = False, dry_run: bool = False):
     """One matrix row as one run: real inference (the endpoint backend) at the stage's Delta and tokens per demand."""
     cfg = CONFIG_MAP[MATRIX_CONFIG[r["arm"]]]
+    kappa = r["kappa"] if r.get("kappa") is not None else kappa  # a kappa-stage cell, or deploy/kappa.yaml's value
+    if kappa is None:
+        raise ValueError(f"{r['run_id']}: no kappa (the row carries none and none was given)")
     workload_env = {"LAM_STAR": str(lam_star), "KAPPA": str(kappa), "WORKLOAD": r["workload"],
                     "RHO": str(r["rho"]), "DYNAMIC_F": str(r["dynamic_f"]), "DEADLINE": r["deadline"],
                     "MISREPORT": r["misreport"], "MISREPORT_FRACTION": str(r["misreport_fraction"])}

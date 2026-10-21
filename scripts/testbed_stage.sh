@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # One pre-campaign stage on VM1, the command a tmux session runs:
 #     scripts/testbed_stage.sh STAGE [scripts.testbed_sequence run arguments...]
-# STAGE, in order: smoke, knee (and knee@DELTA, the one fixed-point rerun at the derived Delta), tuning, pilot.
-# Writes the stage's rows to $NPS_STAGE_DIR/STAGE.csv unless that file exists (default results/stages); the
-# pilot's rows carry the tuned values of $NPS_TUNED (default deploy/tuned.yaml). Runs the driver from the code
+# STAGE, in order: smoke, knee (and knee@DELTA, the one fixed-point rerun at the derived Delta), kappa, tuning, pilot.
+# Writes the stage's rows to $NPS_STAGE_DIR/STAGE.csv unless that file exists (default results/stages); the kappa
+# rows run at the driver's --epoch-s over $NPS_KAPPA_GRID (default 2 3 4 6 8 12); the tuning and pilot rows carry
+# the driver's explicit --kappa, else that of $NPS_KAPPA (default deploy/kappa.yaml, refused if missing), and the pilot's the tuned values of
+# $NPS_TUNED (default deploy/tuned.yaml). Every argument after STAGE goes to the driver: a wrapper script around
+# this one must forward its own "$@" (an unforwarded --dry-run starts a real stage). Runs the driver from the code
 # directory with NPS_REMOTE_DIR set to it (the same path on every VM), tees everything to $NPS_LOG_DIR/STAGE.log
 # (default ~/nps-v2) and ends the log with the driver's exit code (0 done, 2 stopped).
 set -uo pipefail
@@ -19,10 +22,21 @@ csv=$stages/$stage.csv
 log=$logs/$stage.log
 cd "$root" || exit 1
 base=${stage%%@*}
+argval() {  # the value of driver option $1 in the remaining arguments ("--opt v" or "--opt=v")
+    local want=$1
+    shift
+    while [ $# -gt 0 ]; do
+        case $1 in "$want") echo "${2:-}"; return ;; "$want"=*) echo "${1#*=}"; return ;; esac
+        shift
+    done
+}
+kappa=$(argval --kappa "$@")  # an explicit driver --kappa builds the tuning and pilot rows at it, else kappa.yaml
+if [ -n "$kappa" ]; then kappa_file=(--kappa "$kappa"); else kappa_file=(--kappa-file "${NPS_KAPPA:-$root/deploy/kappa.yaml}"); fi
 case $stage in
-    tuning) matrix=(--tuning) ;;
+    tuning) matrix=(--tuning "${kappa_file[@]}") ;;
     knee@*) matrix=(--stage knee --knee-delta "${stage#*@}") ;;
-    pilot) matrix=(--stage pilot --tuned "${NPS_TUNED:-$root/deploy/tuned.yaml}") ;;
+    kappa) matrix=(--stage kappa --epoch-s "$(argval --epoch-s "$@")" ${NPS_KAPPA_GRID:+--kappa-grid $NPS_KAPPA_GRID}) ;;
+    pilot) matrix=(--stage pilot --tuned "${NPS_TUNED:-$root/deploy/tuned.yaml}" "${kappa_file[@]}") ;;
     *) matrix=(--stage "$stage") ;;
 esac
 if [ ! -f "$csv" ]; then
