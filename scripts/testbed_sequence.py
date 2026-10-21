@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pre-campaign testbed sequence, one stage at a time from VM1 under tmux (08b sections 1.1 and 5, 15 section 3.5).
 
-Stages, in order: remote smoke, knee, pilot, baseline tuning (rows from ``scripts.experiment_matrix_v2 --stage`` and
+Stages, in order: remote smoke, knee (rerun once at the derived Delta if it is not 2 s), baseline tuning, pilot (rows from ``scripts.experiment_matrix_v2 --stage`` and
 ``--tuning``). ``run`` takes ``~/5GTN-LOCK`` on all four VMs for the whole stage (refusing a lock that is not its
 own), runs the rows serially through the runner with real inference, gates every run in the platform image on the
 control core, prints a progress line per run, appends to the host operations log, and stops at the first run that
@@ -48,6 +48,35 @@ RUN_MIN = 14.4
 
 class StageStopped(RuntimeError):
     """A run failed or failed a gate: the stage stops there (the lock is released)."""
+
+
+#: Ruling R6: overload is the point of the knee, so its G-b and G-d failures are reported, not stopping; G-d is
+#: still printed loudly (idling while calls are queued is an instrument defect, not a load effect).
+REPORT_ONLY = {"knee": ("G-b ", "G-d ")}
+CORE0_WARN = 0.80  # ruling R5: core-0 mean busy share above this is an instrument warning
+
+
+def blocking_failures(stage: str, failures) -> list[str]:
+    return [f for f in failures if not f.startswith(REPORT_ONLY.get(stage, ()))]
+
+
+def core0_warnings(doc) -> list[str]:
+    out = []
+    for vm, x in sorted(doc.items()):
+        if x is None:
+            out.append(f"no core-0 reading from {vm}")
+        elif x > CORE0_WARN:
+            out.append(f"core 0 on {vm} busy {100 * x:.0f}% (> {100 * CORE0_WARN:.0f}%)")
+    return out
+
+
+def check_stage_rows(stage: str, rows, epoch_s: float) -> None:
+    """Knee rows run at their own Delta (the fixed-point rerun has its own rows); the pilot runs at the tuned
+    posted cap, onset and CBBA parallelism (ruling R4)."""
+    if stage == "knee" and any(abs(r["delta"] - epoch_s) > 1e-9 for r in rows):
+        raise SystemExit(f"knee rows are at Delta {sorted({r['delta'] for r in rows})} s, --epoch-s is {epoch_s}")
+    if stage == "pilot" and any(r[k] is None for r in rows for k in ("cap", "onset", "parallelism")):
+        raise SystemExit("pilot rows lack the tuned values: build them with --tuned deploy/tuned.yaml")
 
 
 # ---------------------------------------------------------------------------- knee, Delta, tokens per demand
@@ -240,6 +269,9 @@ def gate_run(run_dir) -> dict:
     if arm not in CENTRAL.values():
         from scripts.v15_compose_smoke import manipulation
         out["prices"] = manipulation(run_dir)
+    cpath = run_dir / "core0.json"
+    out["core0"] = json.loads(cpath.read_text()) if cpath.exists() else {}
+    out["warnings"] = core0_warnings(out["core0"]) if out["core0"] else ["no core0.json"]
     out.update(failures=fail, ok=not fail)
     (run_dir / "gates.json").write_text(json.dumps(out, indent=1, default=str))
     return out
@@ -286,8 +318,9 @@ def run_stage(stage: str, rows, *, lam_star, kappa, epoch_s: float, tokens_per_d
     def done(r) -> bool:
         d = results / r["run_id"]
         try:
+            g = json.loads((d / "gates.json").read_text())
             return (json.loads((d / "manifest.json").read_text()).get("status") == "completed"
-                    and json.loads((d / "gates.json").read_text()).get("ok") is True)
+                    and not blocking_failures(stage, g.get("failures", [])))
         except (OSError, ValueError):
             return False
 
@@ -311,11 +344,21 @@ def run_stage(stage: str, rows, *, lam_star, kappa, epoch_s: float, tokens_per_d
                 continue
             g = gate(results / r["run_id"])
             fails = g.get("failures", [])
+            stop = blocking_failures(stage, fails)
+            verdict = "PASS" if not fails else "FAIL" if stop else "REPORTED"
             line = (f"{i}/{len(todo)} {r['run_id']} {res.get('status')} in {(time.time() - t) / 60:.1f} min, gates "
-                    f"{'PASS' if g.get('ok') else 'FAIL'}" + (f": {'; '.join(fails[:3])}" if fails else ""))
+                    f"{verdict}" + (f": {'; '.join((stop or fails)[:3])}" if fails else ""))
             progress(f"{_stamp()} [{stage}] {line}")
             log(line)
-            if res.get("status") != "completed" or not g.get("ok"):
+            gd = [f for f in fails if f.startswith("G-d ")]
+            if gd:
+                loud = f"!!! G-d IDLE WHILE CALLS QUEUED, an INSTRUMENT defect, not load: {len(gd)} epochs, e.g. {gd[0]}"
+                progress(loud)
+                log(loud)
+            for w in g.get("warnings", []):
+                progress(f"instrument warning: {w}")
+                log(f"{r['run_id']} instrument warning: {w}")
+            if res.get("status") != "completed" or stop:
                 raise StageStopped(line)
         log(f"{stage} done: {len(todo)} runs, every gate passed")
     except BaseException as e:
@@ -367,6 +410,19 @@ def analyze_knee(rows, results, out=print) -> dict:
     dec = {"fits": fits, "lam_star": lam, "delta_s": delta_for(lam), "in_band": in_band(lam), "tokens_per_demand": tpd}
     out(f"lambda* = {lam:.2f} pipelines/s (B1); Delta = 12 / lambda* -> {dec['delta_s']} s; "
         f"{600 / dec['delta_s']:.0f} epochs per 600 s, {lam * dec['delta_s']:.1f} arrivals per epoch")
+    run_delta = next((g.get("epoch_s") for g in gs), None)
+    dec["fixed_point"] = run_delta is not None and abs(dec["delta_s"] - run_delta) < 1e-9
+    dec["rerun_delta"] = None if dec["fixed_point"] else dec["delta_s"]
+    if dec["fixed_point"]:
+        out(f"fixed point: the knee ran at Delta {run_delta} s and gives Delta {dec['delta_s']} s")
+    elif run_delta == mx_delta():
+        out(f"fixed-point check: the knee ran at Delta {run_delta} s but gives {dec['delta_s']} s; rerun the knee once "
+            f"at Delta {dec['delta_s']} s (stage knee@{dec['delta_s']:g}) before anything else (ruling R2)")
+    else:
+        out(f"NOT a fixed point after the rerun: ran at Delta {run_delta} s, gives {dec['delta_s']} s; orchestrator ruling")
+    gd = [g["run_id"] for g in gs if any(f.startswith("G-d ") for f in g["failures"])]
+    if gd:
+        out(f"!!! G-d (idle while calls queued, an instrument defect, not load) failed in {len(gd)} runs: {gd}")
     if dec["in_band"]:
         out(f"in the band {KNEE_BAND}: keep tokens per demand {tpd}")
     else:
@@ -380,6 +436,11 @@ def analyze_knee(rows, results, out=print) -> dict:
         out(f"G-4 (kappa): DEP priced_out at rate {near['row']['rho'] * KNEE_LAM_REF:g} (nearest 0.8 lambda*) = "
             f"{near['priced_out_share']:.3f} (target < 0.02)")
     return dec
+
+
+def mx_delta() -> float:
+    from scripts.experiment_matrix_v2 import TESTBED_DELTA
+    return TESTBED_DELTA
 
 
 def _sd(xs):
@@ -445,6 +506,20 @@ def analyze_pilot(rows, results, out=print) -> dict:
         prices = [g["prices"] for g in cg if g["arm"] == "DEP" and g.get("prices")]
         if prices:
             out(f"{cell}: DEP prices move with load in {sum(p['prices_move'] for p in prices)} of {len(prices)} runs")
+    reset = []
+    for cell, c in dec["cells"].items():
+        if c.get("r5") and not c["r5"]["valid"]:
+            reset.append(f"R-5 {c['r5']['share']:.3f} < 0.10 in {cell}")
+    po = [g["priced_out_share"] for g in gs if g["arm"] == "DEP" and _cell(g) == "W0@1.3"
+          and g["priced_out_share"] is not None]
+    if po:
+        dec["dep_priced_out_w0_1.3"] = statistics.fmean(po)
+        out(f"DEP priced_out share at W0 rho 1.3: {dec['dep_priced_out_w0_1.3']:.3f} (kappa re-set above 0.50)")
+        if dec["dep_priced_out_w0_1.3"] > 0.5:
+            reset.append(f"DEP priced_out {dec['dep_priced_out_w0_1.3']:.3f} > 0.50 at W0 rho 1.3")
+    dec["kappa_reset"] = bool(reset)
+    if reset:
+        out("KAPPA RE-SET on development seeds, then repeat the pilot (ruling R3): " + "; ".join(reset))
     lags = [{"arm": g["arm"], "load": g["row"]["rho"], "seed": g["seed"],
              "mean_lag_s": g["summary"]["G-e"]["mean_lag_ms"] / 1000} for g in gs
             if isinstance(g["summary"].get("G-e"), dict)]
@@ -453,6 +528,31 @@ def analyze_pilot(rows, results, out=print) -> dict:
     dec["gate_failures"] = {g["run_id"]: g["failures"] for g in gs if not g["ok"]}
     out(f"runs failing a gate: {len(dec['gate_failures'])}")
     return dec
+
+
+def analyze_tuning(rows, results, out=print, tuned_path=DEPLOY / "tuned.yaml") -> dict:
+    """Tuning: the posted cap and onset (DEP) and CBBA's parallelism with the best mean realised welfare over the
+    tuning seeds, written to ``deploy/tuned.yaml`` (commit it), which the pilot and campaign rows read (ruling R4)."""
+    analyze_simple(rows, results, out=out)
+    means = {}
+    for g in _gated(rows, results):
+        r = g["row"]
+        if g["welfare"]["w_dep"] is not None and not blocking_failures("tuning", g["failures"]):
+            means.setdefault((r["arm"], r["cap"], r["onset"], r["parallelism"]), []).append(g["welfare"]["w_dep"])
+    mean = {k: statistics.fmean(v) for k, v in means.items()}
+    dep = [k for k in mean if k[0] == "DEP"]
+    cbba = [k for k in mean if k[0] == "CBBA"]
+    if not dep or not cbba:
+        out("tuning incomplete (no passing DEP or CBBA cell): no tuned file written")
+        return {}
+    best_dep, best_cbba = max(dep, key=mean.get), max(cbba, key=mean.get)
+    tuned = {"posted_cap": best_dep[1], "posted_onset": best_dep[2], "cbba_parallelism": best_cbba[3]}
+    Path(tuned_path).write_text(
+        "# Tuned on tuning seeds only (scripts.testbed_sequence analyze --stage tuning): best mean realised welfare.\n"
+        "# Read by experiment_matrix_v2 --tuned and multi_vm_runner --tuned for the pilot and campaign rows.\n"
+        + "".join(f"{k}: {v}\n" for k, v in tuned.items()))
+    out(f"tuned: {tuned} -> {tuned_path} (commit it)")
+    return tuned
 
 
 def analyze_simple(rows, results, out=print) -> dict:
@@ -494,6 +594,7 @@ def main(argv=None) -> int:
     r.add_argument("--local-vm", default="vm1", help="the VM this driver runs on (its commands run locally)")
     r.add_argument("--gate-local", action="store_true", help="gate in this python (needs numpy and scipy)")
     r.add_argument("--resume", action="store_true", help="skip runs that completed with every gate passed")
+    r.add_argument("--tuned", type=Path, default=None, help="deploy/tuned.yaml for rows without tuned values")
     r.add_argument("--dry-run", action="store_true")
     g = sub.add_parser("gate", help="gate one run directory (in the platform image)")
     g.add_argument("run_dir", type=Path)
@@ -501,6 +602,7 @@ def main(argv=None) -> int:
     a.add_argument("--stage", required=True, choices=["smoke", "knee", "pilot", "tuning"])
     a.add_argument("--matrix", type=Path, required=True)
     a.add_argument("--results", type=Path, default=m.RESULTS_BASE / m.MATRIX_SUBDIR)
+    a.add_argument("--tuned-out", type=Path, default=DEPLOY / "tuned.yaml", help="tuning: where the tuned file goes")
     p = sub.add_parser("predict", help="tokens per demand predicted for a knee, from the deploy files")
     p.add_argument("--lam", type=float, default=KNEE_TARGET)
     args = ap.parse_args(argv)
@@ -522,9 +624,15 @@ def main(argv=None) -> int:
         code = compile(args.select, "--select", "eval")
         rows = [x for x in rows if eval(code, {"__builtins__": {}}, dict(x))]  # noqa: S307 (the operator's own CLI)
     if args.cmd == "analyze":
-        fn = {"knee": analyze_knee, "pilot": analyze_pilot}.get(args.stage, analyze_simple)
-        fn(rows, args.results)
+        if args.stage == "tuning":
+            analyze_tuning(rows, args.results, tuned_path=args.tuned_out)
+        else:
+            {"knee": analyze_knee, "pilot": analyze_pilot}.get(args.stage, analyze_simple)(rows, args.results)
         return 0
+    if args.tuned:
+        from scripts.experiment_matrix_v2 import apply_tuned, load_tuned
+        rows = [x if x["cap"] is not None else y for x, y in zip(rows, apply_tuned(rows, load_tuned(args.tuned)))]
+    check_stage_rows(args.stage, rows, args.epoch_s)
     bad = {x["run_id"]: why for x in rows if (why := m.matrix_refusal(x))}
     if bad:
         raise SystemExit(f"cannot run {len(bad)} rows: " + "; ".join(sorted(set(bad.values()))))

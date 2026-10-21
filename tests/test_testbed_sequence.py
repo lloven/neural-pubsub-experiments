@@ -131,7 +131,8 @@ def test_stage_holds_one_lock_runs_every_row_and_releases(cluster, tmp_path):
 def test_stage_stops_on_the_first_failed_gate_and_releases_the_lock(cluster, tmp_path):
     rows = mx.build_stage("knee")[:3]
     def gate(d):
-        return {"ok": d.name != rows[1]["run_id"], "failures": ["G-c vm1 epoch 4"]}
+        bad = d.name == rows[1]["run_id"]
+        return {"ok": not bad, "failures": ["G-c vm1 epoch 4"] if bad else []}
 
     with pytest.raises(ts.StageStopped, match="G-c"):
         _stage(tmp_path, rows, gate=gate)
@@ -258,3 +259,102 @@ def test_stage_wrapper_writes_the_stage_csv_runs_the_driver_and_logs_the_exit(tm
     assert mx.read_matrix(tmp_path / "tuning.csv") == mx.build_tuning()
     log = (tmp_path / "tuning.log").read_text()
     assert "1/1 start" in log and log.rstrip().endswith("EXIT 0")
+
+
+# ------------------------------------------------------------------ orchestrator rulings R2-R6
+
+
+def test_knee_reports_g_b_and_g_d_without_stopping_other_stages_stop():
+    """R6: overload is the point of the knee, so G-b and G-d are reported there; every other stage stops on them."""
+    fails = ["G-b vm1/detect realised mean 0.3 s > 1.1 x recipe", "G-d vm2 epoch 4 idle while queued 0.2 s"]
+    assert ts.blocking_failures("knee", fails) == []
+    assert ts.blocking_failures("knee", fails + ["G-c E1 epoch 3"]) == ["G-c E1 epoch 3"]
+    for stage in ("smoke", "tuning", "pilot"):
+        assert ts.blocking_failures(stage, fails) == fails
+
+
+def test_knee_stage_continues_past_g_b_and_prints_g_d_loudly(cluster, tmp_path):
+    rows = mx.build_stage("knee")[:2]
+    opslog, lines = _stage(tmp_path, rows, gate=lambda d: {"ok": False, "failures": ["G-d vm1 epoch 9 idle"]})
+    assert len(cluster.runs) == 2
+    assert any("G-d" in x and "INSTRUMENT" in x for x in lines)
+
+
+def test_core0_above_80_percent_is_an_instrument_warning():
+    assert ts.core0_warnings({"vm1": 0.85, "vm2": 0.3, "vm3": None}) == ["core 0 on vm1 busy 85% (> 80%)",
+                                                                        "no core-0 reading from vm3"]
+    assert ts.core0_warnings({"vm1": 0.5}) == []
+
+
+def test_knee_stage_refuses_rows_at_another_delta(cluster, tmp_path):
+    with pytest.raises(SystemExit, match="Delta"):
+        ts.check_stage_rows("knee", mx.build_stage("knee", delta=2.5), epoch_s=2.0)
+    ts.check_stage_rows("knee", mx.build_stage("knee", delta=2.5), epoch_s=2.5)
+
+
+def test_pilot_refuses_rows_without_tuned_values():
+    """R4: the pilot runs at the tuned posted cap, onset and CBBA parallelism."""
+    with pytest.raises(SystemExit, match="tuned"):
+        ts.check_stage_rows("pilot", mx.build_stage("pilot"), epoch_s=2.0)
+    tuned = {"posted_cap": 10.0, "posted_onset": 0.0, "cbba_parallelism": 1.0}
+    ts.check_stage_rows("pilot", mx.apply_tuned(mx.build_stage("pilot"), tuned), epoch_s=2.0)
+
+
+def test_knee_analysis_asks_for_the_fixed_point_rerun_when_delta_moves(tmp_path):
+    """R2: knee at Delta 2 s; a derived Delta other than 2 s reruns the knee once at it before anything else."""
+    rows = mx.build_stage("knee")
+    for r in rows:
+        rate = r["rho"] * mx.KNEE_LAM_REF
+        _gates(tmp_path, r, epoch_s=2.0, completion=1.0 if rate <= 5 else 1.0 - 0.07 * (rate - 5))
+    lines = []
+    dec = ts.analyze_knee(rows, tmp_path, out=lines.append)
+    assert dec["rerun_delta"] == 2.5 and any("fixed-point" in x and "2.5" in x for x in lines)
+    again = mx.build_stage("knee", delta=2.5)
+    for r in again:
+        rate = r["rho"] * mx.KNEE_LAM_REF
+        _gates(tmp_path, r, epoch_s=2.5, completion=1.0 if rate <= 5 else 1.0 - 0.07 * (rate - 5))
+    dec = ts.analyze_knee(again, tmp_path, out=lines.append)
+    assert dec["rerun_delta"] is None and dec["fixed_point"]
+
+
+def test_pilot_flags_a_kappa_reset_on_low_r5_or_high_priced_out(tmp_path):
+    """R3: R-5 below 10% or DEP priced_out above 50% at rho 1.3: kappa is re-set and the pilot repeats."""
+    rows = mx.build_stage("pilot")
+    for r in rows:
+        _gates(tmp_path, r, priced_out_share=0.6 if r["arm"] == "DEP" else 0.0)
+    lines = []
+    dec = ts.analyze_pilot(rows, tmp_path, out=lines.append)
+    assert dec["kappa_reset"] and any("kappa" in x for x in lines)
+    for r in rows:
+        _gates(tmp_path, r, priced_out_share=0.1)
+    assert not ts.analyze_pilot(rows, tmp_path, out=lines.append)["kappa_reset"]
+
+
+def test_tuning_analysis_writes_the_tuned_file_the_pilot_rows_read(tmp_path):
+    rows = mx.build_tuning()
+    for r in rows:
+        best = (r["arm"] == "DEP" and r["cap"] == 20.0 and r["onset"] == 0.5) or (r["arm"] == "CBBA" and r["parallelism"] == 4.0)
+        _gates(tmp_path, r, welfare={"w_f": 100.0, "w_dep": 95.0 if best else 80.0, "exposure": None, "rule": None,
+                                    "staleness": None})
+    out = tmp_path / "tuned.yaml"
+    ts.analyze_tuning(rows, tmp_path, out=lambda s: None, tuned_path=out)
+    assert mx.load_tuned(out) == {"posted_cap": 20.0, "posted_onset": 0.5, "cbba_parallelism": 4.0}
+
+
+def test_stage_wrapper_runs_the_knee_rerun_and_a_tuned_pilot(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    (tmp_path / "tuned.yaml").write_text("posted_cap: 5.0\nposted_onset: 0.0\ncbba_parallelism: 2.0\n")
+    env = {**os.environ, "PYTHON": sys.executable, "NPS_LOG_DIR": str(tmp_path), "NPS_STAGE_DIR": str(tmp_path),
+           "NPS_TUNED": str(tmp_path / "tuned.yaml")}
+    common = ["--lam-star", "6", "--kappa", "1", "--tokens-per-demand", "3000", "--dry-run"]
+    for stage, sel, delta in (("knee@2.5", "run_id.startswith('KNEE_B1_rate2_')", "2.5"),
+                              ("pilot", "run_id.startswith('PILOT_DEP_W0') and seed == 1", "2")):
+        out = subprocess.run(["bash", str(ts.ROOT / "scripts" / "testbed_stage.sh"), stage, "--select", sel,
+                              "--epoch-s", delta, *common], cwd=tmp_path, env=env, capture_output=True, text=True)
+        assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
+        assert (tmp_path / f"{stage}.log").read_text().rstrip().endswith("EXIT 0")
+    assert {r["delta"] for r in mx.read_matrix(tmp_path / "knee@2.5.csv")} == {2.5}
+    assert {r["cap"] for r in mx.read_matrix(tmp_path / "pilot.csv")} == {5.0}
