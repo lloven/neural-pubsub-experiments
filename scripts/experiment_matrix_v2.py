@@ -87,9 +87,28 @@ HBA_NOTE = "consensus warm-up before the measurement window, excluded from measu
 
 FIELDS = ("run_id", "experiment", "arm", "workload", "rho", "deadline", "dynamic_f", "mix", "fault", "refresh",
           "brokers", "clouds", "edges_per_cloud", "delta", "misreport", "misreport_fraction", "knob", "cap", "onset", "parallelism", "seed", "seed_role", "venue", "warmup_s",
-          "measurement_s", "minutes", "outside_proved_region", "ledger_rows", "hypothesis", "notes")
+          "measurement_s", "fault_at_s", "fault_s", "minutes", "outside_proved_region", "ledger_rows", "hypothesis",
+          "notes")
 _INT = {"brokers", "clouds", "edges_per_cloud", "seed", "warmup_s", "measurement_s"}
-_FLOAT = {"rho", "delta", "misreport_fraction", "dynamic_f", "cap", "onset", "parallelism", "minutes"}
+_FLOAT = {"rho", "delta", "misreport_fraction", "dynamic_f", "cap", "onset", "parallelism", "minutes", "fault_at_s",
+          "fault_s"}
+#: A fault fires FAULT_AT of the way into the measurement window and lasts FAULT_FOR of it (a kill: the recovery
+#: observed), so the heal and the recovery both fall inside; at least FAULT_TAIL_S of the window follows.
+FAULT_AT, FAULT_FOR, FAULT_TAIL_S = 1 / 3, 1 / 3, 60
+
+
+def fault_times(measurement_s: float) -> tuple[float, float]:
+    """(seconds into the measurement window the fault fires, its duration); refused unless both fit."""
+    at, dur = measurement_s * FAULT_AT, measurement_s * FAULT_FOR
+    if at + dur > measurement_s - FAULT_TAIL_S + 1e-9:
+        raise ValueError(f"fault at {at:g} s for {dur:g} s does not fit measurement_s - {FAULT_TAIL_S} = "
+                         f"{measurement_s - FAULT_TAIL_S:g} s")
+    return at, dur
+
+
+def _faulted(row: dict) -> dict:
+    at, dur = fault_times(row["measurement_s"]) if row["fault"] != "none" else (None, None)
+    return {**row, "fault_at_s": at, "fault_s": dur}
 
 
 def _row(experiment, arm, seed, *, workload="W0", rho=1.0, deadline="tight", dynamic_f=0.0, mix="uniform",
@@ -111,14 +130,14 @@ def _row(experiment, arm, seed, *, workload="W0", rho=1.0, deadline="tight", dyn
     hyp = hypothesis if hypothesis is not None else ARM_HYPOTHESIS.get(arm, HYPOTHESIS.get(experiment, ""))
     if deadline == "relaxed":
         hyp += "; time cost of batched exact clearing under tight deadlines (NPS-only, 12-PLAN ruling 2)"
-    return {"run_id": "_".join(parts), "experiment": experiment, "arm": arm, "workload": workload, "rho": rho,
+    return _faulted({"run_id": "_".join(parts), "experiment": experiment, "arm": arm, "workload": workload, "rho": rho,
             "deadline": deadline, "dynamic_f": dynamic_f, "mix": mix, "fault": fault, "refresh": refresh,
             "brokers": clouds * (edges_per_cloud + 1), "clouds": clouds, "edges_per_cloud": edges_per_cloud,
             "delta": delta, "misreport": misreport, "misreport_fraction": MISREPORT_FRACTION, "knob": knob, "cap": cap, "onset": onset, "parallelism": parallelism,
             "seed": seed, "seed_role": seed_role, "venue": venue, "warmup_s": 120 if short else 240,
             "measurement_s": 300 if short else 600, "minutes": SHORT_MIN if short else RUN_MIN,
             "outside_proved_region": outside, "ledger_rows": ledger, "hypothesis": hyp,
-            "notes": HBA_NOTE if arm == "HBA" else ""}
+            "notes": HBA_NOTE if arm == "HBA" else ""})
 
 
 def _seeds(n: int) -> tuple[int, ...]:
@@ -226,8 +245,8 @@ SMOKE_EXTENDED = ("DEP", "EXA", "B1")
 def _timed(row: dict, warmup_s: int, measurement_s: int, tag: str) -> dict:
     """A smoke row at its own length; the tag keeps quick and extended run ids apart."""
     parts = row["run_id"].split("_")
-    return {**row, "run_id": "_".join(parts[:2] + [tag] + parts[2:]), "warmup_s": warmup_s,
-            "measurement_s": measurement_s, "minutes": round((warmup_s + measurement_s) / 60 + 0.4, 4)}
+    return _faulted({**row, "run_id": "_".join(parts[:2] + [tag] + parts[2:]), "warmup_s": warmup_s,
+                     "measurement_s": measurement_s, "minutes": round((warmup_s + measurement_s) / 60 + 0.4, 4)})
 
 
 def build_stage(stage: str, delta: float = TESTBED_DELTA) -> list[dict]:
