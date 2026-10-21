@@ -560,7 +560,7 @@ def analyze_kappa(rows, results, out=print, kappa_path=DEPLOY / "kappa.yaml") ->
            "run_ids": [g["run_id"] for g in gs]}
     Path(kappa_path).write_text(
         "# kappa calibration (scripts.testbed_sequence analyze --stage kappa): the smallest kappa with DEP priced_out\n"
-        "# under the target at W0 rho 0.8. Read by experiment_matrix_v2 --kappa-file for the tuning and pilot rows.\n"
+        "# under the target at W0 rho 0.8. Read by experiment_matrix_v2 --kappa-file for the tuning, pilot and campaign rows.\n"
         + yaml.safe_dump(doc, sort_keys=False))
     out(f"kappa {doc['kappa']:g}: priced_out {doc['priced_out']:.3f} < {KAPPA_TARGET:g} -> {kappa_path} (commit it)")
     return doc

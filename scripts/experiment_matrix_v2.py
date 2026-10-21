@@ -11,7 +11,7 @@ SL2 on W0 only and outside the proved region; HBA also in the scale-out; E-S ove
     python -m scripts.experiment_matrix_v2 --variant right-sized --out matrix.csv
     python -m scripts.experiment_matrix_v2 --tuning --out tuning.csv
     python -m scripts.experiment_matrix_v2 --stage knee --out knee.csv    # also: smoke, pilot
-    python -m scripts.experiment_matrix_v2 --stage kappa --epoch-s 1.5 --out kappa.csv   # --kappa-grid 2 3 4 6 8 12
+    python -m scripts.experiment_matrix_v2 --stage kappa --epoch-s 1.5 --out kappa.csv   # --kappa-grid 4 6 8 12 16 24
 """
 
 from __future__ import annotations
@@ -245,8 +245,9 @@ SMOKE_EXTENDED = ("DEP", "EXA", "B1")
 
 #: kappa calibration (15-reconciled-design K-1, 07b:223, G-4): DEP at W0 rho 0.8 (tight) over a kappa grid, short
 #: runs at the derived Delta; the smallest kappa with priced_out < KAPPA_TARGET goes to deploy/kappa.yaml, which
-#: the tuning and pilot rows carry. Values are kappa x a_tau x U[1,2] demand units against prices in service-seconds.
-KAPPA_GRID = (2.0, 3.0, 4.0, 6.0, 8.0, 12.0)
+#: the tuning, pilot and campaign rows carry. Values are kappa x a_tau x U[1,2] demand units against prices in
+#: service-seconds; the testbed knee's p98 price/value of about 10 at kappa 1 is what the grid brackets.
+KAPPA_GRID = (4.0, 6.0, 8.0, 12.0, 16.0, 24.0)
 KAPPA_TARGET = 0.02
 KAPPA_RHO = 0.8
 
@@ -372,18 +373,20 @@ def main(argv=None) -> None:
     ap.add_argument("--knee-delta", type=float, default=TESTBED_DELTA, help="knee rows at this Delta (fixed-point rerun)")
     ap.add_argument("--epoch-s", type=float, default=None, help="kappa stage: the Delta its rows run at (required)")
     ap.add_argument("--kappa-grid", type=float, nargs="+", default=list(KAPPA_GRID), help="kappa stage: the grid")
-    ap.add_argument("--kappa", type=float, default=None, help="tuning and pilot rows: this kappa, not --kappa-file's")
+    ap.add_argument("--kappa", type=float, default=None,
+                    help="tuning, pilot and campaign rows: this kappa, not --kappa-file's")
     ap.add_argument("--kappa-file", type=Path, default=Path(__file__).resolve().parents[1] / "deploy" / "kappa.yaml",
-                    help="tuning and pilot rows: deploy/kappa.yaml from analyze --stage kappa")
+                    help="tuning, pilot and campaign rows: deploy/kappa.yaml from analyze --stage kappa")
     ap.add_argument("--tuned", type=Path, default=None, help="deploy/tuned.yaml: fill the tuned values into the rows")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args(argv)
     if a.seeds and not a.tuning:
         ap.error("--seeds applies to --tuning only; evaluation seeds are fixed")
-    if a.kappa is not None and not (a.tuning or a.stage == "pilot"):
-        ap.error("--kappa applies to the tuning and pilot rows only")
+    calibrated = a.tuning or a.stage == "pilot" or (not a.stage and a.variant != "minimal-smoke")  # campaign rows too
+    if a.kappa is not None and not calibrated:
+        ap.error("--kappa applies to the tuning, pilot and campaign rows only")
     kappa = None
-    if a.tuning or a.stage == "pilot":  # refuse to build without a calibrated or an explicit kappa
+    if calibrated:  # refuse to build without a calibrated or an explicit kappa
         if a.kappa is not None:
             kappa = a.kappa
         elif a.kappa_file.exists():

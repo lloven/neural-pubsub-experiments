@@ -101,11 +101,11 @@ def test_cli_applies_tuned_values_and_the_knee_delta(tmp_path):
 
 def test_kappa_stage_is_dep_w0_rho_0_8_tight_short_one_row_per_kappa():
     rows = mx.build_stage("kappa", delta=1.5)
-    assert [r["kappa"] for r in rows] == list(mx.KAPPA_GRID) == [2.0, 3.0, 4.0, 6.0, 8.0, 12.0]
+    assert [r["kappa"] for r in rows] == list(mx.KAPPA_GRID) == [4.0, 6.0, 8.0, 12.0, 16.0, 24.0]
     assert {(r["arm"], r["workload"], r["rho"], r["deadline"], r["seed"], r["seed_role"], r["delta"])
             for r in rows} == {("DEP", "W0", 0.8, "tight", 1, "development", 1.5)}
     assert {(r["warmup_s"], r["measurement_s"]) for r in rows} == {(120, 300)}
-    assert rows[2]["run_id"] == "KAPPA_DEP_k4_D1.5_seed-1"
+    assert rows[0]["run_id"] == "KAPPA_DEP_k4_D1.5_seed-1"
     assert all(m.matrix_refusal(r) is None for r in rows)
     assert [r["kappa"] for r in mx.build_stage("kappa", delta=2.0, kappas=(5, 7.5))] == [5.0, 7.5]
 
@@ -120,9 +120,9 @@ def test_cli_emits_the_kappa_stage_at_its_delta_and_grid(tmp_path):
         mx.main(["--stage", "kappa", "--out", str(out)])  # Delta is the operator's, never defaulted
 
 
-def test_tuning_and_pilot_rows_refuse_to_build_without_kappa_yaml_or_an_explicit_kappa(tmp_path):
+def test_tuning_pilot_and_campaign_rows_refuse_to_build_without_kappa_yaml_or_an_explicit_kappa(tmp_path):
     missing = tmp_path / "kappa.yaml"
-    for args in (["--tuning"], ["--stage", "pilot"]):
+    for args in (["--tuning"], ["--stage", "pilot"], ["--variant", "right-sized"], []):
         with pytest.raises(SystemExit):
             mx.main(args + ["--kappa-file", str(missing), "--out", str(tmp_path / "x.csv")])
         mx.main(args + ["--kappa-file", str(missing), "--kappa", "3", "--out", str(tmp_path / "x.csv")])
