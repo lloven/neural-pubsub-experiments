@@ -291,3 +291,23 @@ def test_reports_carry_the_plan_only_where_the_host_lacks_it(tmp_path):
     assert max(int(x["bytes"]) for x in planless if int(x["bytes"]) < plan_bytes)  # plan-free reports exist
     small = sum(int(x["bytes"]) < plan_bytes for x in planless)
     assert small == len(planless) - sum(carried.values())
+
+
+def test_a_delivered_report_is_not_resent_for_a_non_json_reply():
+    """The worker reads the broker's reply (``need_plan``) only after delivery: a reply that is not JSON must not
+    make it send the stage report a second time."""
+    from src.worker.worker import StageResult, Worker, WorkerConfig
+
+    calls = []
+
+    def app(request):
+        calls.append(request.headers.get("x-nps-forwarded"))
+        return httpx.Response(200, content=b"ok")
+
+    w = Worker(WorkerConfig(node_id="w", domain_id="d1", slice_id="s", capacity=1.0, broker_url="http://b"))
+
+    async def go():
+        w._http_client = httpx.AsyncClient(transport=httpx.MockTransport(app))
+        return await w._report_result(StageResult("p", "s1", "w", 0.0, 1.0, 1.0), headers={"x-nps-forwarded": "[]"})
+
+    assert asyncio.run(go()) is None and calls == ["[]"]

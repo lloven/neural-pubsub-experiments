@@ -808,14 +808,21 @@ class Worker:
                     f"{target_url}/result",
                     json=payload,
                     timeout=5.0,
-                    headers=headers,
+                    **({"headers": headers} if headers else {}),
                 )
                 response.raise_for_status()
-                return response.json()  # success
+                break  # success
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
                 if attempt == 0:
                     await asyncio.sleep(1.0)
+        else:
+            response = None
+        if response is not None:  # delivered: a reply that is not JSON is no reason to resend
+            try:
+                return response.json()
+            except Exception:  # noqa: BLE001
+                return None
 
         # Both attempts failed
         logger.warning(
