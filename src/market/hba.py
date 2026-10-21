@@ -49,6 +49,11 @@ DEVIATIONS (the paper is silent or NPS has no counterpart; the simplest reading 
 7. chi_ij = 1 / RTT minimum of the edge pair from the snapshot; an unprobed pair has no link.
 8. Pods of one epoch are scheduled in arrival order against the hormone of the last update
    (one exchange per epoch, as every arm's snapshot rule).
+9. ``epoch_cbra_steps`` caps one epoch's CBRA steps; the pools carry over, so Algorithm 2 lines 3-4 complete over
+   several epochs (then take 0 steps). A distributed step is one synchronous round between the edge agents (about
+   55 ms on 5GTN), and the testbed pools need about 277 steps: uncapped, the rounds overran the epoch, timed out,
+   lost their progress and admitted nothing (first testbed smoke). The pools enter only (70) (DEVIATION 2), so pods
+   are scheduled in every epoch either way. None (the default) is the paper's loop.
 """
 
 from __future__ import annotations
@@ -82,6 +87,7 @@ class HbaParams:
     alpha_c: float = 2.0  # (76); unstated, precursor (15) lambda = 2 (DEVIATION 6)
     alpha_h: float = 7.0  # (76); unstated, precursor (15) gamma = 7 (DEVIATION 6)
     max_cbra_steps: int = 10_000  # DEVIATION 4
+    epoch_cbra_steps: int | None = None  # DEVIATION 9
 
 
 # ------------------------------------------------------------ consensus layer
@@ -121,7 +127,8 @@ def cbra(r: np.ndarray, adj: np.ndarray, p: HbaParams, rng: np.random.Generator,
     steps = 0
     bound = p.d_star / math.sqrt(r.shape[1])
     r = sync(0, r)
-    while steps < p.max_cbra_steps and avg_consensus_error(r, adj) > p.eps_bar:
+    cap = min(p.max_cbra_steps, p.epoch_cbra_steps or p.max_cbra_steps)
+    while steps < cap and avg_consensus_error(r, adj) > p.eps_bar:
         r = cbra_step(r, adj, p, rng.uniform(-bound, bound, r.shape))
         steps += 1
         r = sync(steps, r)

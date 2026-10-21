@@ -228,6 +228,7 @@ class DomainConfig:
     cbba_max_rounds: int = DEFAULT_MAX_ROUNDS
     cbba_parallelism: float = 1.0
     hba_seed: int = 0  # HBA: the shared consensus-disturbance seed; edge i draws its pods from hba_seed + 1 + i
+    hba_epoch_steps: int = 16  # HBA: CBRA rounds per epoch (src.market.hba DEVIATION 9); ~55 ms a round on 5GTN
     http_timeout_s: float = 10.0
     dispatch_timeout_s: float = 120.0
     # V-5 (12-PLAN V15 ruling 1): the templates the run offers; their recipes (plus pending fragments) are the
@@ -265,7 +266,7 @@ class DomainConfig:
                 "max_factor": self.max_factor, "ttl_s": self.ttl_s, "count_budget_s": self.count_budget_s,
                 "device_s_per_demand": self.device_s_per_demand, "light_s_per_demand": self.light_s_per_demand,
                 "cbba_max_rounds": self.cbba_max_rounds, "cbba_parallelism": self.cbba_parallelism,
-                "hba_seed": self.hba_seed, "templates": list(self.templates)}
+                "hba_seed": self.hba_seed, "hba_epoch_steps": self.hba_epoch_steps, "templates": list(self.templates)}
 
 
 # ------------------------------------------------------------------ hosts as the market code sees them
@@ -437,6 +438,8 @@ class DomainBroker:
             ttl_s=c.ttl_s, now=now, run_id=c.run_id, epoch_s=c.clock.delta_s, flags=c.flags)
         self.host = LockedHost(self.domain_host)
         self._host_pool = concurrent.futures.ThreadPoolExecutor(4, thread_name_prefix=f"host-{self.domain}")
+        # the tick never waits on a peer, so admissions blocked on a cut peer cannot delay it (smoke 2026-10-21)
+        self._tick_pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix=f"tick-{self.domain}")
         self.peers = {d: PeerHost(d, u, c.topology, c.flags, self._call_sync) for d, u in c.peers.items()}
         self.workers: dict[str, WorkerRef] = {}
         self._rr = itertools.count()
@@ -575,7 +578,9 @@ class DomainBroker:
         self._closing, self._rec = self._rec, None
         due = [SimpleNamespace(route=r, stages=s) for t, r, s in self._fragments if t <= k]  # t < k: tick t skipped
         self._fragments = [x for x in self._fragments if x[0] > k]
-        rec = await self._thread(self.host.tick, k, self.split_weights(k), due)
+        self._bind()
+        rec = await asyncio.get_running_loop().run_in_executor(
+            self._tick_pool, self.host.tick, k, self.split_weights(k), due)
         rtt_min, rtt_ewma = self.rtt.snapshot()
         skipped = [] if self._last_tick is None else list(range(self._last_tick + 1, k))
         self._last_tick = k
@@ -610,7 +615,9 @@ class DomainBroker:
 
     async def _push_export(self, url: str, msg: dict) -> None:
         try:
-            await self._post(url, "/v2/export", msg)
+            # bounded like the export wait: a push to a cut peer must not hold the tick past its epoch
+            await self._post(url, "/v2/export", msg, timeout=min(self.config.http_timeout_s,
+                                                                 self.config.clock.delta_s / 4))
         except httpx.HTTPError as exc:
             log.warning("%s: Export push to %s failed: %s", self.domain, url, exc)
 
@@ -1533,11 +1540,12 @@ class DomainBroker:
 
     def _hba_allocator(self):
         if self._hba is None:
-            from src.market.hba import HbaAllocator
+            from src.market.hba import HbaAllocator, HbaParams
 
             c = self.config
             i = list(self.topology.edges).index(self.domain)
-            self._hba = HbaAllocator(self.topology, c.capacity_s, seed=c.hba_seed + 1 + i, gov0=self.flags.gov0,
+            self._hba = HbaAllocator(self.topology, c.capacity_s, params=HbaParams(epoch_cbra_steps=c.hba_epoch_steps),
+                                     seed=c.hba_seed + 1 + i, gov0=self.flags.gov0,
                                      fed0=self.flags.fed0, consensus_seed=c.hba_seed)
         return self._hba
 
