@@ -28,7 +28,7 @@ class _Resp:
 
 
 class _FlatServer:
-    """Every call takes 5 ms whatever the concurrency, so P* is the top level."""
+    """Every call takes 5 ms whatever the concurrency, so the knee check holds and P* is the cpuset size."""
 
     async def post(self, path, json):
         return _Resp({"service_ms": 5.0, "model_sha256": "a" * 64})
@@ -41,10 +41,10 @@ def _bench(concurrency):
 
 
 def test_schema_has_p_star_curves_and_n_w():
-    doc = _bench([1, 2, 4])
+    doc = _bench([1, 2, 3, 4])
     cal.validate_curve(doc)
-    assert doc["p_star"] == 4
-    assert doc["n_w"] == 4, "one call per worker: N_w = P* keeps P* calls in flight"
+    assert doc["p_star"] == 3                  # cpuset 1-3
+    assert doc["n_w"] == 3, "one call per worker: N_w = P* keeps P* calls in flight"
     assert doc["cpuset"] == "1-3"
     assert [r["n_tokens"] for r in doc["curve"]] == [32, 64]
     assert not any(k.startswith("c_") for k in doc), "no C_server / C_w"
@@ -59,6 +59,6 @@ def test_n_w_is_capped_by_the_port_band():
 @pytest.mark.parametrize("bad", [{"n_w": 0}, {"n_w": N_W_MAX + 1}, {"n_w": None},
                                  {"cpuset": ""}])
 def test_validation_rejects_a_bad_n_w_or_cpuset(bad):
-    doc = {**_bench([1, 2]), **bad}
+    doc = {**_bench([1, 2, 3]), **bad}
     with pytest.raises(ValueError, match=next(iter(bad))):
         cal.validate_curve(doc)
