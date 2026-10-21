@@ -3,8 +3,10 @@
 # refuses a file whose sha256 differs) and by the workers (stage type -> model,
 # and the sha256 every decide response must carry).
 #
-# Filled from the attended bench (scripts/calibrate_inference.py); empty until
-# then, so a server started on this file exits instead of serving nothing.
+# The candidates are each model's own published int8 ONNX file, pinned by
+# sha256 and fetched into deploy/models/ (gitignored; see REPRODUCING.md).
+# stage_types stays empty until the bench (scripts/calibrate_inference.py)
+# assigns them; the brokers, workers and generator need it filled.
 #
 # schema: nps.models/1
 # models:
@@ -13,9 +15,23 @@
 #     sha256: <64 hex>          # scripts/export_onnx_int8.py writes <file>.sha256
 #     max_length: 512           # longer inputs run as sequential passes
 #     vocab_size: 30522         # input ids are drawn in [0, vocab_size)
+#     options: 4                # option-head models only: option positions per pass
 #     source: <model card URL>  # licence checked per model card before release
 # stage_types:                  # every stage type except data_collect
 #   <stage_type>: <name>
 schema: nps.models/1
-models: {}
+models:
+  verdict-small:
+    path: models/verdict-small.int8.onnx
+    sha256: 2d1e4fc7da536425e6ec017a803ec6164b7f4331254be84d022fb94adc4b5179
+    max_length: 512
+    vocab_size: 250037
+    source: https://huggingface.co/Manav2op/verdict-small
+  watersheep:
+    path: models/watersheep.int8.onnx
+    sha256: 160ae91868f919ae0ddc6d1bd509b17d93194102aa33a466095469fbf04dc25b
+    max_length: 512
+    vocab_size: 50368
+    options: 4
+    source: https://huggingface.co/samratduttaofficial/WaterSheep
 stage_types: {}

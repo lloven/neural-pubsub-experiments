@@ -47,6 +47,22 @@ python -m scripts.run_<phase> --topology distributed --configs <config-set> --se
 
 `scripts/post_ablation_chain.sh` runs phases sequentially with progress checkpoints in `results/<phase>/.progress.json`, allowing resumption after interruption.
 
+## Encoder models
+
+The inference server (`src/inference/server.py`) runs each model's own published int8 ONNX file, pinned by sha256 in `deploy/models.yaml`; the server refuses a file whose sha256 differs. The files are not in the repository. Fetch them on every host that runs the server, from the repository root:
+
+```bash
+mkdir -p deploy/models
+curl -fL -o deploy/models/verdict-small.int8.onnx https://huggingface.co/Manav2op/verdict-small/resolve/main/onnx/model_quantized.onnx
+curl -fL -o deploy/models/watersheep.int8.onnx https://huggingface.co/samratduttaofficial/WaterSheep/resolve/main/onnx/model_quantized.onnx
+sha256sum -c - <<'SHA'
+2d1e4fc7da536425e6ec017a803ec6164b7f4331254be84d022fb94adc4b5179  deploy/models/verdict-small.int8.onnx
+160ae91868f919ae0ddc6d1bd509b17d93194102aa33a466095469fbf04dc25b  deploy/models/watersheep.int8.onnx
+SHA
+```
+
+(`shasum -a 256 -c -` on macOS.) Both models are Apache-2.0. Only the ONNX files are used, loaded with ONNX Runtime; no code from the model repositories runs.
+
 ## Reproducibility envelope
 
 - **Pinned dependencies:** `requirements.txt` (Python 3.11+) and the `Dockerfile` produce a reproducible runtime.
