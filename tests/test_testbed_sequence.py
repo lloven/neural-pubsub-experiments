@@ -241,3 +241,20 @@ def test_a_run_that_raises_tears_the_cluster_down_and_releases_the_lock(cluster,
     with pytest.raises(RuntimeError, match="federation"):
         _stage(tmp_path, mx.build_stage("knee")[:2], gate=lambda d: {"ok": True, "failures": []})
     assert len(stops) == 1 and sum(c[0] == "unlock" for c in cluster.calls) == len(m.VMS)
+
+
+def test_stage_wrapper_writes_the_stage_csv_runs_the_driver_and_logs_the_exit(tmp_path):
+    """scripts/testbed_stage.sh is what a tmux session on VM1 runs: one stage, its CSV, a log with the exit code."""
+    import os
+    import subprocess
+    import sys
+
+    env = {**os.environ, "PYTHON": sys.executable, "NPS_LOG_DIR": str(tmp_path), "NPS_STAGE_DIR": str(tmp_path)}
+    out = subprocess.run(["bash", str(ts.ROOT / "scripts" / "testbed_stage.sh"), "tuning", "--select", "seed == 11 and "
+                          "knob == 'parallelism' and parallelism == 1.0", "--lam-star", "6", "--kappa", "1",
+                          "--epoch-s", "2", "--tokens-per-demand", "3000", "--dry-run"],
+                         cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
+    assert mx.read_matrix(tmp_path / "tuning.csv") == mx.build_tuning()
+    log = (tmp_path / "tuning.log").read_text()
+    assert "1/1 start" in log and log.rstrip().endswith("EXIT 0")
