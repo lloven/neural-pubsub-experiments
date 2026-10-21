@@ -1,0 +1,176 @@
+"""Gates on the first 5GTN smoke's evidence. Fixtures in tests/fixtures/smoke are its run files trimmed: tick lines
+with arrivals, decisions, segments and ledgers emptied; traffic logs cut to their Export rows; the partition run's
+generator rows of epochs 210-232. The partition run predates faults.json: its faults.json is reconstructed from VM1's
+tc-agent.log (POST /isolate at 09:31:17Z, POST /heal at 09:33:18Z).
+
+Fault-aware: a partition's cut pairs are exempt from the Export-row check and the post-error check only inside the
+recorded fault window [cut epoch, heal epoch + 1]; everything else stays strict. Non-vacuity: a gate never passes
+on empty data (HBA admitted 0 of 275 and SL2 counted 0 measured epochs, and both passed).
+"""
+
+import csv
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+from scripts import testbed_sequence as ts
+from scripts.replay import gates
+from src.market.routes import load_topology
+from src.measurement.epoch_log import read_run
+
+FIX = Path(__file__).resolve().parent / "fixtures" / "smoke"
+TOPO = load_topology(Path(__file__).resolve().parents[1] / "deploy" / "topology.yaml")
+EDGES = set(TOPO.edges)
+# the testbed's own verdict on the partition run (gates.json, smoke.log line 553)
+TESTBED_TRAFFIC = ["C epoch 189: 1 Export rows, 2 peers", "E1 epoch 189: 1 Export rows, 2 peers",
+                   "C epoch 190: 1 Export rows, 2 peers", "E1 epoch 190: 1 Export rows, 2 peers",
+                   "E1 epoch 245: 1 Export rows, 2 peers"]
+
+
+@pytest.fixture
+def partition(tmp_path):
+    d = tmp_path / "partition"
+    shutil.copytree(FIX / "partition", d)
+    return d
+
+
+def _window(d):
+    m = json.loads((d / "manifest.json").read_text())
+    return gates.fault_window(d, TOPO, m["epoch_t0"], m["epoch_s"])
+
+
+def _drop_export(d, sender, receiver, tag):
+    p = d / f"traffic-{sender}.csv"
+    with p.open() as f:
+        rows = list(csv.DictReader(f))
+    keep = [x for x in rows if not (x["sender"] == sender and x["receiver"] == receiver and x["tag"] == str(tag)
+                                   and x["dir"] == "req")]
+    assert len(keep) == len(rows) - 1
+    with p.open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(keep)
+
+
+# ---------------------------------------------------------------- the fault window
+
+
+def test_fault_window_is_the_cut_pairs_from_cut_epoch_to_heal_epoch_plus_one(partition):
+    w = _window(partition)
+    assert w["pairs"] == {frozenset({"E1", "C"})}
+    assert w["epochs"] == (188, 250)  # cut 09:31:17Z = epoch 188.5, heal 09:33:18Z = epoch 249.0
+
+
+def test_no_fault_record_no_window(partition):
+    (partition / "faults.json").unlink()
+    assert _window(partition) is None
+    assert ts.fault_failures({"failure_injection": True}, None) == ["fault injected but no faults.json (window unknown)"]
+    assert ts.fault_failures({"failure_injection": False}, None) == []
+
+
+# ---------------------------------------------------------------- traffic gate
+
+
+def test_traffic_gate_without_the_window_is_the_testbeds_verdict(partition):
+    assert gates.g_traffic(partition)["failures"] == TESTBED_TRAFFIC
+
+
+def test_traffic_gate_exempts_the_cut_pair_inside_the_window(partition):
+    assert gates.g_traffic(partition, window=_window(partition))["failures"] == []
+
+
+def test_traffic_gate_stays_strict_for_the_other_pairs_inside_the_window(partition):
+    _drop_export(partition, "E1", "E2", 189)
+    assert gates.g_traffic(partition, window=_window(partition))["failures"] == [
+        "E1 epoch 189: 0 Export rows to E2 (cut pairs exempt)"]
+
+
+def test_traffic_gate_stays_strict_for_the_cut_pair_outside_the_window(partition):
+    _drop_export(partition, "E1", "C", 186)
+    assert gates.g_traffic(partition, window=_window(partition))["failures"] == [
+        "E1 epoch 186: 1 Export rows, 2 peers"]
+
+
+# ---------------------------------------------------------------- post errors
+
+
+def test_post_errors_at_a_cut_origin_inside_the_window_are_exempt(partition):
+    assert ts.post_errors(partition, None) == (22, 0)  # the testbed's 22 (ReadTimeout at E1, epochs 216-228)
+    assert ts.post_errors(partition, _window(partition)) == (0, 22)
+
+
+def test_post_errors_outside_the_window_still_count(partition):
+    p = partition / "gen-E1.jsonl"
+    rows = [json.loads(x) for x in p.read_text().splitlines()]
+    err = next(r for r in rows if "error" in r)
+    err["t_offered"] = 1792574700.0 + 2 * 150  # epoch 150, before the cut
+    p.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    assert ts.post_errors(partition, _window(partition)) == (1, 21)
+
+
+# ---------------------------------------------------------------- non-vacuity
+
+
+def _vac(name, **over):
+    d = FIX / name
+    g = json.loads((d / "gates.json").read_text())
+    man = json.loads((d / "manifest.json").read_text())
+    row = {**g["summary"], **over.pop("row", {})}
+    kw = dict(arm=g["arm"], rho=1.3, expected_epochs=man["measurement_s"] / man["epoch_s"], edges=EDGES)
+    return ts.non_vacuity(row, g["report"], read_run(d), **{**kw, **over})
+
+
+def test_hba_smoke_run_fails_non_vacuity():
+    fails = _vac("hba")
+    assert fails == ["vacuous: admitted 0 of 275 offered at rho 1.3",
+                     "vacuous: G-a checked 0 epochs", "vacuous: G-d checked 0 epochs",
+                     "vacuous: G-b checked 0 stage rows",
+                     "vacuous: HBA counter cbra_steps on 0 of 41 measured edge tick lines"]
+
+
+def test_cbba_smoke_run_is_not_vacuous():
+    assert _vac("cbba") == []
+
+
+def test_sl2_measured_epochs_come_from_its_tick_lines_not_the_replay():
+    """SL2 is not replayed (stage items outside P1's proved region), so the replay's 0 epochs is not its count."""
+    d = FIX / "sl2"
+    g = json.loads((d / "gates.json").read_text())
+    assert g["summary"]["epochs"] == 0
+    assert _vac("sl2") == ["vacuous: 0 measured epochs, under 50% of the 15 expected"]
+    n = ts.measured_epochs(read_run(d), g["summary"]["k0"])
+    assert n >= 15 and _vac("sl2", row={"epochs": n}) == []
+
+
+def test_no_admission_is_fine_below_half_load():
+    assert not any("admitted" in f for f in _vac("hba", rho=0.3))
+
+
+def test_exa_without_r5_epochs_is_vacuous():
+    assert "vacuous: EXA R-5 counted 0 EXA epochs" in _vac("cbba", arm="EXA", r5={"exa_epochs": 0})
+    assert "vacuous: EXA R-5 counted 0 EXA epochs" not in _vac("cbba", arm="EXA", r5={"exa_epochs": 40})
+
+
+def _hba_lines(steps_by_epoch):
+    from types import SimpleNamespace
+    return [SimpleNamespace(domain=d, epoch=k, control={} if s is None else {"arm": "hormone", "cbra_steps": s})
+            for k, s in steps_by_epoch.items() for d in ("E1", "E2")]
+
+
+def test_hba_consensus_epoch_is_the_first_with_zero_rounds():
+    lines = _hba_lines({**{k: 16 for k in range(18)}, **{k: 0 for k in range(18, 40)}})
+    assert ts.hba_consensus_epoch(lines, EDGES) == 18
+    assert ts.hba_consensus_epoch(_hba_lines({k: 16 for k in range(40)}), EDGES) is None
+
+
+def test_hba_counter_check_holds_from_consensus_when_the_data_show_it():
+    """The counter is required from the consensus epoch (when the data show one), else from the warm-up end."""
+    row = {"admitted": 5, "offered": 9, "epochs": 30, "k0": 5}
+    kw = dict(arm="HBA", rho=1.3, expected_epochs=30, edges=EDGES)
+    late = _hba_lines({**{k: None for k in range(30)}, **{k: 16 for k in range(30, 32)}, **{k: 0 for k in range(32, 40)}})
+    assert ts.non_vacuity(row, {}, late, **kw) == []  # missing on 50 of 70 lines from k0, none from consensus (32)
+    never = _hba_lines({**{k: None for k in range(25)}, **{k: 16 for k in range(25, 40)}})
+    assert ts.non_vacuity(row, {}, never, **kw) == [
+        "vacuous: HBA counter cbra_steps on 30 of 70 measured edge tick lines"]  # no consensus: from k0 = 5

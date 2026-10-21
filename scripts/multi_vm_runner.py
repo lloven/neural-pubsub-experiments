@@ -382,15 +382,15 @@ def inject_partition(
     """
     if delay_s > 0 and not dry_run:
         time.sleep(delay_s)
-    cuts = [(vm, [p.ip for p in side_b]) for vm in side_a] \
-        + [(vm, [p.ip for p in side_a]) for vm in side_b]
+    cuts = [(vm, side_b) for vm in side_a] + [(vm, side_a) for vm in side_b]
     events = []
     try:
-        for vm, peers in cuts:
+        for vm, other in cuts:
+            peers = [p.ip for p in other]
             if dry_run:
                 logger.info("[DRY RUN] tc agent %s /isolate %s", vm.name, peers)
                 continue
-            events.append({"t": time.time(), "vm": vm.name, "isolate": peers,
+            events.append({"t": time.time(), "vm": vm.name, "isolate": peers, "peer_vms": [p.name for p in other],
                            "readback": _agent_post(vm, "/isolate", {"peer_ips": peers})})
         if not dry_run:
             time.sleep(duration_s)
@@ -1305,6 +1305,8 @@ def run_single(
     workload_env: dict[str, str] | None = None,
     results_subdir: str = "market",
     failure_fn: object | None = None,
+    fault_at_s: float | None = None,
+    fault_s: float | None = None,
     wan_emulation: bool = True,
     oracle_mode: bool = False,
     oracle_sharded_mode: bool = False,
@@ -1324,7 +1326,8 @@ def run_single(
     ``wan_emulation`` starts the per-VM tc agents, installs deploy/wan.yaml's
     delay table (recorded in ``<run dir>/wan.json``) and heartbeats the agents
     for the run; ``failure_fn`` may cut the network through them
-    (``inject_partition``). ``session`` names our ``~/5GTN-LOCK``.
+    (``inject_partition``), fired ``fault_at_s`` into the measurement window (generator t0 plus the warm-up; None:
+    at once), lasting ``fault_s`` (both recorded in faults.json). ``session`` names our ``~/5GTN-LOCK``.
     """
     run_id = run_id or f"{config}_seed-{seed}"
     logger.info(
@@ -1361,6 +1364,10 @@ def run_single(
     flags = Flags.from_env(extra_env)
     # v2 knobs (V4c ruling 5): the HBA consensus seed defaults to the run's seed, CBBA's to the broker's defaults.
     knobs = {}
+    centralised = placement_mode in ("b1_v2", "rr_global", "b1_continuous")
+    if v2 or centralised:  # the stale-peer rule, the same for every arm
+        from src.market.defaults import DEFAULT_STALE_PEER_EPOCHS
+        knobs["STALE_PEER_EPOCHS"] = extra_env.setdefault("STALE_PEER_EPOCHS", str(DEFAULT_STALE_PEER_EPOCHS))
     if v2:
         from src.market.defaults import DEFAULT_MAX_FACTOR, DEFAULT_MAX_ROUNDS
         for k, v in (("HBA_SEED", str(seed)), ("CBBA_PARALLELISM", "1.0"), ("CBBA_MAX_ROUNDS", str(DEFAULT_MAX_ROUNDS)),
@@ -1368,7 +1375,6 @@ def run_single(
             knobs[k] = extra_env.setdefault(k, v)
     # Centralised arms (B1-v2, rr-global): the v2 edge generators post to vm1's broker, which writes its decisions
     # in the v2 epoch-log schema into the run directory (12-PLAN BINDING ruling 1, gate V-9).
-    centralised = placement_mode in ("b1_v2", "rr_global", "b1_continuous")
     # SL is outside P1's proved region: labelled in the run id (hence the CSV name) and both records.
     outside = flags.arm in ("SL", "SL2")
     if outside and "outside-region" not in run_id:
@@ -1468,10 +1474,26 @@ def run_single(
                 import threading
 
                 def _inject():
+                    import json
+                    rec = {"fault_at_s": fault_at_s, "fault_s": fault_s}
                     try:
-                        failure_fn()
+                        if fault_at_s is not None:  # anchored to the measurement window, not to this thread's start
+                            end = time.time() + warmup_s + measurement_s + 600
+                            while "generator_t0" not in manifest:
+                                if time.time() > end:
+                                    raise RuntimeError("no generator t0: the fault has no window to anchor to")
+                                time.sleep(0.05)
+                            rec["t_window"] = manifest["generator_t0"] + warmup_s
+                            time.sleep(max(0.0, rec["t_window"] + fault_at_s - time.time()))
+                        rec["t_start"] = time.time()
+                        out = failure_fn()
+                        rec["events"] = out if isinstance(out, list) else []
                     except BaseException as e:          # noqa: BLE001
                         failure_errors.append(e)
+                    finally:  # the gates' fault window (cut and heal times), whatever the injector did
+                        rec["t_end"] = time.time()
+                        run_dir.mkdir(parents=True, exist_ok=True)
+                        (run_dir / "faults.json").write_text(json.dumps(rec, indent=1, default=str))
                 injector = threading.Thread(target=_inject, daemon=True)
                 injector.start()
 
@@ -1494,7 +1516,7 @@ def run_single(
                 _exec(VMS[0], workload_cmd, dry_run=dry_run,
                       timeout=warmup_s + measurement_s + 120)
             if injector is not None:
-                injector.join(timeout=300)   # a partition heals before it returns
+                injector.join(timeout=300 + (fault_s or 0))   # a partition heals before it returns
 
             # 6. Fix result file ownership (Docker writes as root)
             if not dry_run:
@@ -1581,7 +1603,6 @@ MATRIX_CONFIG = {**{a: a for a in ("DEP", "EXA", "CBBA", "HBA", "SL2", "MKT0", "
 CENTRALISED = ("B1", "RR", "B1C")
 MATRIX_FAULTS = ("none", "broker_kill", "partition_e1_c", "kill_quarter", "kill_half")
 #: Measurement second at which E-E's broker kill and E1-C cut start (08b E-E: the cut at second 240, 120 s long).
-FAULT_AT_S, PARTITION_S = 240, 120
 
 
 def matrix_refusal(row: dict, wan: bool = True) -> str | None:
@@ -1596,6 +1617,12 @@ def matrix_refusal(row: dict, wan: bool = True) -> str | None:
         return "no peer-price refresh-interval knob on the DomainBroker"
     if row["fault"] not in MATRIX_FAULTS:
         return f"fault {row['fault']} is not wired"
+    if row["fault"] != "none":
+        if row.get("fault_at_s") is None or row.get("fault_s") is None:
+            return "fault row without fault_at_s / fault_s: rebuild the matrix (scripts.experiment_matrix_v2)"
+        from scripts.experiment_matrix_v2 import FAULT_TAIL_S
+        if row["fault_at_s"] + row["fault_s"] > row["measurement_s"] - FAULT_TAIL_S + 1e-9:
+            return f"fault at {row['fault_at_s']:g} s for {row['fault_s']:g} s exceeds measurement_s - {FAULT_TAIL_S}"
     return None
 
 
@@ -1614,17 +1641,17 @@ def completed_run_ids(results: Path) -> set[str]:
 
 def _matrix_failure_fn(row: dict, run_id: str):
     from functools import partial
-    delay = row["warmup_s"] + FAULT_AT_S
+    delay = 0  # run_single anchors the fault: the row's fault_at_s into the measurement window
     if row["fault"] == "broker_kill" and row["arm"] in CENTRALISED:   # vm1's central broker (BINDING ruling 4)
         return partial(inject_remote_kill, VMS[0], BROKER_CONTAINER, delay_s=delay)
     if row["fault"] == "broker_kill":   # E2's broker (vm2), restart policy "no" (docker run without --restart)
         return partial(inject_remote_kill, VMS[1], V2_BROKER_CONTAINER, delay_s=delay)
     if row["fault"] == "partition_e1_c":
         return partial(inject_partition, side_a=[VMS[0]], side_b=[VMS[2], VMS[3]], delay_s=delay,
-                       duration_s=PARTITION_S)
+                       duration_s=row["fault_s"])
     if row["fault"] in ("kill_quarter", "kill_half"):
         from scripts import run_ablation as ra
-        scen = {**ra.SCENARIOS[row["fault"].replace("_", "-")], "failure_delay_s": row["warmup_s"] + 300}
+        scen = {**ra.SCENARIOS[row["fault"].replace("_", "-")], "failure_delay_s": 0}
         for i, names in ra.kill_targets(scen):  # the treatment must be applicable before the run starts
             assert_containers_exist(VMS[i], names)
         return partial(ra.kill_and_verify, scen, run_dir=RESULTS_BASE / MATRIX_SUBDIR / run_id)
@@ -1676,7 +1703,8 @@ def run_row(r: dict, *, lam_star, kappa, epoch_s: float = EPOCH_S, tokens_per_de
                       oracle_mode=cfg.get("oracle_mode", False), arm=cfg.get("arm"), v2=cfg.get("v2", False),
                       workload_env=workload_env, extra_env=extra_env, results_subdir=MATRIX_SUBDIR,
                       warmup_s=r["warmup_s"], measurement_s=r["measurement_s"],
-                      failure_fn=_matrix_failure_fn(r, r["run_id"]), wan_emulation=wan, session=session,
+                      failure_fn=_matrix_failure_fn(r, r["run_id"]), fault_at_s=r.get("fault_at_s"),
+                      fault_s=r.get("fault_s"), wan_emulation=wan, session=session,
                       hold_lock=hold_lock, dry_run=dry_run)
 
 

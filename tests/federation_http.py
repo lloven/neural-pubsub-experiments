@@ -37,6 +37,7 @@ class Router(httpx.AsyncBaseTransport):
         self._t: dict[str, httpx.ASGITransport] = {}
         self.down: set[str] = set()  # hosts that refuse connections
         self.hang_health: set[str] = set()  # hosts whose GET /health never answers (an RTT probe that hangs)
+        self.cut: set[str] = set()  # hosts no request reaches and none answers (netem loss 100%: a real partition)
 
     def mount(self, host: str, app) -> None:
         self._t[host] = httpx.ASGITransport(app=app)
@@ -46,6 +47,9 @@ class Router(httpx.AsyncBaseTransport):
         self.log.append((request.url.host, request.method, request.url.path, body))
         if request.url.host in self.down:
             raise httpx.ConnectError(f"{request.url.host} down", request=request)
+        if request.url.host in self.cut:  # what a socket does: the request's read timeout fires
+            await asyncio.sleep((request.extensions.get("timeout") or {}).get("read") or 3600)
+            raise httpx.ReadTimeout(f"{request.url.host} cut", request=request)
         if request.url.host in self.hang_health and request.url.path == "/health":
             await asyncio.Event().wait()
         return await self._t[request.url.host].handle_async_request(request)

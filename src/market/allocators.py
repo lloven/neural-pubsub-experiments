@@ -40,6 +40,7 @@ class EpochView:
     export_age_ms: dict[str, float] = field(default_factory=dict)
     price_t: dict[str, float] = field(default_factory=dict)  # domain -> tick time of its snapshot prices
     bids: tuple = ()  # batched arms (EXA, CBBA): the epoch's requests
+    excluded: frozenset = frozenset()  # stale peers (no Export for stale_peer_epochs x Delta): on no route
 
     @classmethod
     def snapshot(cls, epoch: int, counts: Mapping[Block, int], prices: Mapping[Block, float], topology: Topology,
@@ -78,8 +79,9 @@ class EpochView:
         return 1000 * (now - min(ts)) if ts else None
 
     def menu(self, request, routes: list[Route]) -> list[Route]:
-        """The snapshot menu R_i: routes that meet the deadline at the tick-k estimates."""
-        return [r for r in routes if self.latency_ms(r, request) <= request.deadline_ms]
+        """The snapshot menu R_i: routes that meet the deadline at the tick-k estimates and cross no stale peer."""
+        return [r for r in routes if not self.excluded.intersection(r.domains)
+                and self.latency_ms(r, request) <= request.deadline_ms]
 
 
 class Allocator(Protocol):

@@ -433,10 +433,10 @@ def test_e_e_central_kill_targets_vm1_broker(monkeypatch):
     for r in central:
         fn = m._matrix_failure_fn(r, r["run_id"])
         assert fn.func is m.inject_remote_kill and fn.args == (m.VMS[0], m.BROKER_CONTAINER)
-        assert fn.keywords["delay_s"] == r["warmup_s"] + m.FAULT_AT_S
+        assert fn.keywords["delay_s"] == 0  # the injector waits for the row's fault_at_s into the window
     for r in market:
         fn = m._matrix_failure_fn(r, r["run_id"])
-        assert fn.args == (m.VMS[1], m.V2_BROKER_CONTAINER) and fn.keywords["delay_s"] == r["warmup_s"] + m.FAULT_AT_S
+        assert fn.args == (m.VMS[1], m.V2_BROKER_CONTAINER) and fn.keywords["delay_s"] == 0
 
 
 def _run_of(tmp_path, monkeypatch, *, workload_env=W, extra_env=None, arm="DEP"):
@@ -483,3 +483,45 @@ def test_run_fetches_inference_metrics_before_teardown(tmp_path, monkeypatch, n_
     monkeypatch.setattr(m, "fetch_inference_metrics", lambda run_dir, **k: order.append(("fetch", run_dir.name)))
     _run_of(tmp_path, monkeypatch)
     assert order == [("fetch", "DEP_seed-4")]
+
+
+def test_stale_peer_epochs_reaches_the_brokers_and_flags_json(tmp_path, monkeypatch, n_w):
+    flags, env = _flags_of_run(tmp_path, monkeypatch, None)
+    assert flags["STALE_PEER_EPOCHS"] == env["STALE_PEER_EPOCHS"] == "2"
+    flags, env = _flags_of_run(tmp_path / "b", monkeypatch, {"STALE_PEER_EPOCHS": "3"})
+    assert flags["STALE_PEER_EPOCHS"] == env["STALE_PEER_EPOCHS"] == "3"
+
+
+def test_partition_lasts_the_rows_fault_s_and_old_rows_without_times_are_refused():
+    from scripts import experiment_matrix_v2 as mx
+    [r] = [r for r in mx.build_stage("smoke") if r["fault"] == "partition_e1_c"]
+    fn = m._matrix_failure_fn(r, r["run_id"])
+    assert fn.func is m.inject_partition and fn.keywords["delay_s"] == 0 and fn.keywords["duration_s"] == r["fault_s"]
+    assert m.matrix_refusal(r) is None
+    assert "fault_at_s" in m.matrix_refusal({**r, "fault_at_s": None})
+    assert "measurement_s - 60" in m.matrix_refusal({**r, "fault_at_s": 200.0})
+
+
+def test_the_fault_fires_fault_at_s_into_the_measurement_window_and_is_recorded(monkeypatch, tmp_path):
+    """Anchored to the window (generator t0 + warm-up), not to the injector's start; faults.json records it."""
+    import json
+    import time
+    for f in ("start_cluster", "stop_cluster", "collect_results", "verify_host_flags"):
+        monkeypatch.setattr(m, f, lambda *a, **k: None)
+    monkeypatch.setattr(m, "wait_for_federation", lambda **k: True)
+    monkeypatch.setattr(m, "_exec", lambda *a, **k: "")
+    monkeypatch.setattr(m, "RESULTS_BASE", tmp_path)
+    t0 = time.time() + 0.3
+
+    def gens(*a, **k):
+        a[7]["generator_t0"] = t0  # the manifest
+        time.sleep(1.0)
+    monkeypatch.setattr(m, "_run_edge_generators", gens)
+    fired = []
+    m.run_single(config="DEP", seed=1, placement_mode="v2", governance_config="all", warmup_s=0.2,
+                 measurement_s=3, workload_env=W, results_subdir="v2", wan_emulation=False, session="NPS-test",
+                 arm="DEP", v2=True, failure_fn=lambda: fired.append(time.time()) or [], fault_at_s=0.25,
+                 fault_s=0.5, run_id="r")
+    assert fired and fired[0] >= t0 + 0.2 + 0.25 - 0.01
+    rec = json.loads((tmp_path / "v2" / "r" / "faults.json").read_text())
+    assert rec["t_window"] == t0 + 0.2 and rec["fault_at_s"] == 0.25 and rec["fault_s"] == 0.5

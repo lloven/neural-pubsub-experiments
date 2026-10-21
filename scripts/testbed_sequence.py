@@ -212,15 +212,83 @@ def _run_outcomes(run_dir, t_measure: float) -> dict:
     return outcomes(reqs, deadlines, done, t_measure)
 
 
+def post_errors(run_dir, window) -> tuple[int, int]:
+    """(counted, exempt) generator POST errors: exempt is an origin on a cut pair inside the fault window."""
+    from scripts.replay.gates import in_window
+
+    n = ex = 0
+    for p in sorted(Path(run_dir).glob("gen-*.json")):
+        origin = json.loads(p.read_text())["origin"]
+        rows = p.with_suffix(".jsonl")
+        for r in map(json.loads, rows.read_text().splitlines() if rows.exists() else []):
+            if r.get("kind") == "request" and "error" in r:
+                if in_window(window, origin, t=r["t_offered"]):
+                    ex += 1
+                else:
+                    n += 1
+    return n, ex
+
+
+def fault_failures(flags, window) -> list[str]:
+    """A run that injected a fault must have recorded its window, or the fault-aware gates cannot apply."""
+    return ["fault injected but no faults.json (window unknown)"] if flags.get("failure_injection") and window is None \
+        else []
+
+
+#: A gate never passes on empty data: a run at rho >= 0.5 admits something, the measured epochs are at least half
+#: of measurement_s / Delta, every gate counted something, and the arm's own counters are on half its edge lines.
+VACUITY_SHARE, VACUITY_RHO = 0.5, 0.5
+ARM_COUNTER = {"HBA": "cbra_steps", "CBBA": "messages"}  # on the edge tick lines' ``control`` (G-traffic reads CBBA's)
+
+
+def measured_epochs(recs, k0: int) -> int:
+    return len({r.epoch for r in recs if r.epoch >= k0})
+
+
+def hba_consensus_epoch(recs, edges):
+    """The first epoch whose edge lines took 0 CBRA rounds: the pools agreed (they move only by CBRA steps, so they
+    stay agreed); None if the run never got there."""
+    return min((r.epoch for r in recs if r.domain in edges and r.control.get("cbra_steps") == 0), default=None)
+
+
+def non_vacuity(row, rep, recs, *, arm, rho, expected_epochs, edges, r5=None) -> list[str]:
+    fail = []
+    if rho >= VACUITY_RHO and not row["admitted"]:
+        fail.append(f"vacuous: admitted 0 of {row['offered']} offered at rho {rho:g}")
+    if row["epochs"] < VACUITY_SHARE * expected_epochs:
+        fail.append(f"vacuous: {row['epochs']} measured epochs, under {VACUITY_SHARE:.0%} of the "
+                    f"{expected_epochs:g} expected")
+    for g, key in (("G-a", "epochs"), ("G-d", "epochs"), ("G-c", "checks"), ("traffic", "checks")):
+        if isinstance(rep.get(g), dict) and not rep[g].get(key):
+            fail.append(f"vacuous: {g} checked 0 {key}")
+    if isinstance(rep.get("G-b"), dict) and not sum(rep["G-b"].get("rows", {}).values()):
+        fail.append("vacuous: G-b checked 0 stage rows")
+    if (key := ARM_COUNTER.get(arm)) is not None:
+        # HBA: from consensus when the data show it (the warm-up may end before it), else from the warm-up end
+        k = hba_consensus_epoch(recs, edges) if arm == "HBA" else None
+        lines = [r for r in recs if r.domain in edges and r.epoch >= (row["k0"] if k is None else k)]
+        have = sum(key in r.control for r in lines)
+        if not lines or have < VACUITY_SHARE * len(lines):
+            fail.append(f"vacuous: {arm} counter {key} on {have} of {len(lines)} measured edge tick lines")
+    if arm == "EXA" and not (r5 or {}).get("exa_epochs"):
+        fail.append("vacuous: EXA R-5 counted 0 EXA epochs")
+    return fail
+
+
 def gate_run(run_dir) -> dict:
     """Every gate of one run and the quantities the stages decide on; written to ``<run_dir>/gates.json``.
     Needs numpy and scipy (the replay): run it in the platform image (``gate_cmd``)."""
     from scripts.local_smoke_v2 import REPLAY_LIMIT_S, gates_ok, replay_applies, summarize
     from scripts.replay import gates, replay
+    from src.market.routes import load_topology
     from src.measurement.epoch_log import read_manifest, read_run
 
     run_dir = Path(run_dir)
     man = read_manifest(run_dir)
+    topo = load_topology(DEPLOY / "topology.yaml")
+    recs = read_run(run_dir)
+    fpath = run_dir / "flags.json"
+    window = gates.fault_window(run_dir, topo, man["epoch_t0"], man["epoch_s"])
     arm = man.get("arm") or CENTRAL.get(man.get("placement_mode"), man.get("config"))
     fail = [] if man.get("status") == "completed" else [f"run status {man.get('status')!r}"]
     gens = [json.loads(p.read_text()) for p in sorted(run_dir.glob("gen-*.json"))]
@@ -240,14 +308,18 @@ def gate_run(run_dir) -> dict:
     row["arm"] = arm
     if arm in CENTRAL.values():
         row["V-2"] = "n/a"
-    if not replay_applies(arm):
-        row.update({"V-1": "n/a", "V-2": "n/a", "V-6": "n/a"})
+    if not replay_applies(arm):  # not replayed: its measured epochs are its tick lines' (as the local smoke)
+        row.update({"V-1": "n/a", "V-2": "n/a", "V-6": "n/a", "epochs": measured_epochs(recs, row["k0"])})
     if not gates_ok(row):
         fail.append("replay or inference gate: " + ", ".join(f"{g} {row[g]}" for g in ("V-1", "V-2", "V-6")
                                                              if row[g] not in (0, "n/a")) + f" {row['inference_gate']}")
+    fail += fault_failures(json.loads(fpath.read_text()) if fpath.exists() else {}, window)
+    row["post_errors"], row["post_errors_exempt"] = post_errors(run_dir, window)
+    if window is not None:
+        row["fault_window"] = {"pairs": sorted(sorted(p) for p in window["pairs"]), "epochs": list(window["epochs"])}
     if row["offered"] == 0 or row["post_errors"]:
         fail.append(f"offered {row['offered']}, post errors {row['post_errors']}")
-    rep = gates.report(run_dir, k0=row["k0"])
+    rep = gates.report(run_dir, k0=row["k0"], window=window)
     fail += [f for v in rep.values() if isinstance(v, dict) for f in v.get("failures", [])]
     k0 = row["k0"]
     measured = [r for r in results if r.epoch >= k0]
@@ -260,18 +332,25 @@ def gate_run(run_dir) -> dict:
            "tokens_per_demand": man.get("tokens_per_demand"), "epoch_s": man["epoch_s"], "replay_s": replay_s,
            "summary": row, "report": {k: v for k, v in rep.items() if k != "traffic" or isinstance(v, str)},
            "welfare": welfare, "w_f_brackets": totals.get("w_f_brackets"), **_run_outcomes(run_dir, t_measure)}
-    recs = read_run(run_dir)
     out["e1_saturated_share"] = e1_saturated_share(recs, k0)
     if arm == "EXA":
         r5 = gates.r5(run_dir)
         out["r5"] = {k: r5[k] for k in ("exa_epochs", "over_bid_epochs", "share", "valid")}
         fail += r5["failures"]
+    if arm == "HBA":
+        out["hba_consensus_epoch"] = k_c = hba_consensus_epoch(recs, set(topo.edges))
+        if k_c is None or k_c > k0:
+            out.setdefault("pre_warnings", []).append(
+                f"HBA pools reached consensus {'never' if k_c is None else f'at epoch {k_c}'}, after the warm-up "
+                f"(k0 {k0})")
+    fail += non_vacuity(row, rep, recs, arm=arm, rho=max((g["rho"] for g in gens), default=0.0),
+                        expected_epochs=man["measurement_s"] / man["epoch_s"], edges=set(topo.edges), r5=out.get("r5"))
     if arm not in CENTRAL.values():
         from scripts.v15_compose_smoke import manipulation
         out["prices"] = manipulation(run_dir)
     cpath = run_dir / "core0.json"
     out["core0"] = json.loads(cpath.read_text()) if cpath.exists() else {}
-    out["warnings"] = core0_warnings(out["core0"]) if out["core0"] else ["no core0.json"]
+    out["warnings"] = out.pop("pre_warnings", []) + (core0_warnings(out["core0"]) if out["core0"] else ["no core0.json"])
     out.update(failures=fail, ok=not fail)
     (run_dir / "gates.json").write_text(json.dumps(out, indent=1, default=str))
     return out

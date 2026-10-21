@@ -693,3 +693,70 @@ def test_direct_plane_fragment_gets_its_own_plan(tmp_path):
     assert reports[new]["t_ready"] >= reports[after]["end_time"] and reports[new]["success"]
     assert all(b.central.outstanding(vm) == 0 for vm in P_STAR)
     b._send_to_worker.assert_not_called()
+
+
+# ------------------------------------------------------------ the stale-peer rule on the centralised arms
+
+
+@pytest.mark.parametrize("mode", ["b1_v2", "rr_global", "sl", "b1_continuous"])
+def test_central_placer_gives_no_stage_to_a_vm_silent_for_two_epochs(mode):
+    """As the v2 brokers' rule: a VM whose last health answer or report is older than 2 Delta gets no stage; a VM
+    never heard from is not excluded."""
+    dag, cloud = TEMPLATES["cqi_chain"](), tier_segments(TEMPLATES["cqi_chain"]())["cloud"]
+    p = placer(mode)
+    for vm in P_STAR:
+        p.seen(vm, 0.0)
+    p.seen("vm4", 10.0)
+    p.seen("vm1", 10.0)
+    assert p.refresh_stale(10.0) == {"vm2", "vm3"}  # 10 s > 2 x 2 s
+    plan, why = p.place("a", dag, request())
+    assert why is None and {plan[s] for s in cloud} == {"vm4"}
+    p.seen("vm4", 0.0)
+    p.last_seen["vm4"] = 0.0
+    p.refresh_stale(10.0)
+    assert p.place("b", dag, request()) == (None, "capacity")  # both cloud VMs silent: no route, no wait
+    q = placer(mode)
+    q.refresh_stale(1e6)
+    assert q.stale == frozenset() and q.place("c", dag, request())[1] is None
+
+
+def test_central_epoch_log_lists_the_stale_vms(tmp_path):
+    from src.broker.b1_v2 import CentralEpochLog
+    from src.market.ablation import Flags
+    from src.measurement.epoch_clock import EpochClock
+    from src.measurement.epoch_log import read_run
+
+    p = placer()
+    t = [0.0]
+    log = CentralEpochLog(p, tmp_path, "r", EpochClock(0.0, EPOCH_S), Flags().record(), now=lambda: t[0])
+    p.seen("vm3", 0.0)
+    log.tick(0)
+    t[0] = 6.0
+    log.tick(3)
+    log.flush()
+    lines = {(r.domain, r.epoch): r for r in read_run(tmp_path)}
+    assert lines[("C", 0)].stale_peers == [] and lines[("C", 3)].stale_peers == ["vm3"]
+
+
+def test_central_broker_hears_every_vm_by_health_answers_and_reports():
+    """The liveness the rule reads: each epoch the broker asks every worker's /health (bounded by Delta / 2);
+    an answer or a stage report marks its VM seen. Publishing re-evaluates the rule first."""
+    import asyncio
+    from unittest.mock import MagicMock
+
+    import httpx
+
+    b, c = _broker(placer())
+
+    async def get(url, timeout=None):
+        if "vm3" in url:
+            raise httpx.ConnectTimeout("cut")
+        return MagicMock(status_code=200, raise_for_status=lambda: None)
+
+    b._http_client = MagicMock(get=get)
+    asyncio.run(b._probe_vms(now=100.0))
+    assert b.central.last_seen == {"vm1": 100.0, "vm2": 100.0, "vm4": 100.0}
+    b.central.seen("vm3", 0.0)
+    b.central.last_seen["vm4"] = 0.0  # both cloud VMs silent
+    r = c.post("/publish", json={"pipeline_type": "cqi_chain", "config": {}})
+    assert r.status_code == 409 and "capacity" in r.text

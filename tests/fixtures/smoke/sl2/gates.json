@@ -1,0 +1,103 @@
+{
+ "arm": "SL2",
+ "summary": {
+  "k0": 24,
+  "offered": 275,
+  "admitted": 75,
+  "post_errors": 0,
+  "epochs": 0,
+  "V-1": "n/a",
+  "V-2": "n/a",
+  "V-6": "n/a",
+  "other_gate_failures": 0,
+  "warmup_gate_failures": 0,
+  "skipped_epochs": 0,
+  "epoch_skipped": 0,
+  "inference_gate": "pass",
+  "max_busy_share": 0.8232136964797974,
+  "G-e": {
+   "mean_lag_ms": 0.7584853407669765,
+   "max_share": 0.0017243623733520508,
+   "stages": 547,
+   "mean_share": {
+    "vm3": 3.7481804855731354e-05,
+    "vm4": 3.801924841744559e-05,
+    "vm1": 0.0006864766279856365,
+    "vm2": 0.0004425964185169764
+   }
+  },
+  "arm": "SL2"
+ },
+ "report": {
+  "G-b": {
+   "ratio": {
+    "vm3/aggregate": 0.6521713974467888,
+    "vm4/report": 0.7329242102884251,
+    "vm4/aggregate": 0.6445826289566983,
+    "vm3/report": 0.7400846831416722,
+    "vm1/fuse": 0.9295001039563157,
+    "vm1/detect": 0.9144098250542382,
+    "vm1/preprocess": 0.8761134075858726,
+    "vm1/feature_extract": 0.9368791558279941,
+    "vm1/predict": 0.918837476139619,
+    "vm2/preprocess": 0.8073164242980566,
+    "vm2/feature_extract": 0.8539785375045249,
+    "vm2/predict": 0.8410658850782904,
+    "vm2/fuse": 0.8334027829879437,
+    "vm2/detect": 0.8244857258853949
+   },
+   "rows": {
+    "vm3/aggregate": 30,
+    "vm4/report": 30,
+    "vm4/aggregate": 39,
+    "vm3/report": 39,
+    "vm1/fuse": 19,
+    "vm1/detect": 36,
+    "vm1/preprocess": 39,
+    "vm1/feature_extract": 36,
+    "vm1/predict": 81,
+    "vm2/preprocess": 36,
+    "vm2/feature_extract": 39,
+    "vm2/predict": 72,
+    "vm2/fuse": 15,
+    "vm2/detect": 36
+   },
+   "failures": []
+  },
+  "G-c": {
+   "checks": 151,
+   "failures": []
+  },
+  "G-a": {
+   "epochs": 64,
+   "failures": [],
+   "max_busy_share": 0.8232136964797974
+  },
+  "G-d": {
+   "epochs": 64,
+   "failures": [],
+   "max_idle_queued_share": 0.00202700069972447
+  },
+  "recipe_fit": {
+   "failures": []
+  },
+  "wait_vs_service_ms": {
+   "C": {
+    "queue_ms_mean": 10.077120538630549,
+    "service_ms_mean": 162.83384965166644,
+    "rows": 138
+   },
+   "E1": {
+    "queue_ms_mean": 65.31697841318682,
+    "service_ms_mean": 379.3844163504162,
+    "rows": 211
+   },
+   "E2": {
+    "queue_ms_mean": 19.96652072314949,
+    "service_ms_mean": 398.32583433261135,
+    "rows": 198
+   }
+  },
+  "failures": 0
+ }
+}

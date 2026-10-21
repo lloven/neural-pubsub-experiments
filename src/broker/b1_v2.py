@@ -53,6 +53,7 @@ from typing import Mapping
 
 import yaml
 
+from src.market.defaults import DEFAULT_STALE_PEER_EPOCHS
 from src.market.export import CommittedWork, ServiceTable, capacities, residuals, stage_key
 from src.market.routes import (TEMPLATES, Route, Topology, admissible_routes, is_cloud_bound, load_topology,
                                stage_class, tier_segments)
@@ -81,7 +82,8 @@ class CentralisedPlacer:
     def __init__(self, topology: Topology, p_star: Mapping[str, int], epoch_s: float, table: ServiceTable,
                  rtt_min_s: Mapping[frozenset, float], tokens_per_demand: float, *, mode: str = "b1_v2",
                  gov0: bool = False, light_s_per_demand: float = DEFAULT_LIGHT_S_PER_DEMAND,
-                 device_s_per_demand: float = DEFAULT_LIGHT_S_PER_DEMAND) -> None:
+                 device_s_per_demand: float = DEFAULT_LIGHT_S_PER_DEMAND,
+                 stale_peer_epochs: int = DEFAULT_STALE_PEER_EPOCHS) -> None:
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
         self.topology, self.mode, self.gov0 = topology, mode, gov0
@@ -100,6 +102,19 @@ class CentralisedPlacer:
         self._rr: dict[str, int] = defaultdict(int)
         self.active: dict[str, object] = {}                 # pipeline_id -> dag (SL's demand)
         self.posted: dict[str, dict[str, float]] = {}       # SL: the last arrival's posted table
+        # the stale-peer rule (as the v2 brokers'): a VM whose last health answer or report is older than
+        # stale_peer_epochs x Delta gets no stage; a VM never heard from is not excluded
+        self.epoch_s, self.stale_peer_epochs = epoch_s, stale_peer_epochs
+        self.last_seen: dict[str, float] = {}
+        self.stale: frozenset = frozenset()
+
+    def seen(self, vm: str, t: float) -> None:
+        self.last_seen[vm] = max(t, self.last_seen.get(vm, t))
+
+    def refresh_stale(self, t: float) -> frozenset:
+        lim = self.stale_peer_epochs * self.epoch_s
+        self.stale = frozenset(v for v, s in self.last_seen.items() if t - s > lim)
+        return self.stale
 
     # -- measured inputs ------------------------------------------------
 
@@ -231,6 +246,8 @@ class CentralisedPlacer:
             preds = dag.predecessors(s)
 
             def room(vm):
+                if vm in self.stale:
+                    return False
                 return not model or self.free(vm) - added[vm] - self.stage_s(vm, stage) >= -1e-9
 
             def finish(vm, f, wait):
@@ -358,6 +375,7 @@ class CentralEpochLog:
         self.flush()
         p, t = self.placer, self.now()
         p.tick()
+        p.refresh_stale(t)
         ledger = self._split(p.events)
         p.events = []
         rtt = {d: {next(iter(pair - {d})): 1000 * s for pair, s in p.rtt.items() if d in pair} for d in self.vms}
@@ -366,7 +384,8 @@ class CentralEpochLog:
             capacity_s={v: p.capacity[v] for v in vms}, outstanding_s={v: p.outstanding(v) for v in vms},
             residuals_s={v: p.snapshot[v] for v in vms},
             service_s={v: dict(p.table[v]) for v in vms}, rtt_min_ms=rtt[d], flags=self.flags,
-            control={"arm": p.mode}, ledger=ledger.get(d, [])) for d, vms in self.vms.items()}
+            control={"arm": p.mode}, ledger=ledger.get(d, []), stale_peers=sorted(p.stale))
+            for d, vms in self.vms.items()}
         self.view = EpochView.snapshot(k, {}, {}, p.topology, p.table, p.rtt, p.tpd, light_s_per_demand=p.light_s,
                                        device_s_per_demand=p.device_s)
         self.k = k
@@ -389,6 +408,12 @@ class CentralEpochLog:
         line.arrivals.append(a)
         line.decisions.append(d)
         return d
+
+    def note_stale(self) -> None:
+        """The placer's stale VMs as of now, on every open line (the detection delay is read from these)."""
+        for line in self.lines.values():
+            if not self.placer.stale <= set(line.stale_peers):
+                line.stale_peers[:] = sorted(set(line.stale_peers) | self.placer.stale)
 
     def _split(self, events) -> dict[str, list[dict]]:
         """domain -> its events: a commit's stages split by their VMs' domains, other ops on each named VM's."""
@@ -523,4 +548,5 @@ def placer_from_env(mode: str, env: Mapping[str, str] = os.environ) -> Centralis
         topo, p_star, float(env.get("EPOCH_S", "2.0")), service_table_from_curves(paths, models, tpd),
         rtt_min_from_wan(env.get("WAN_FILE", "deploy/wan.yaml")), tpd, mode=mode,
         gov0=Flags.from_env(env).gov0,
-        light_s_per_demand=float(env.get("WORKER_LIGHT_MS_PER_DEMAND", "100.0")) / 1000.0)
+        light_s_per_demand=float(env.get("WORKER_LIGHT_MS_PER_DEMAND", "100.0")) / 1000.0,
+        stale_peer_epochs=int(env.get("STALE_PEER_EPOCHS") or DEFAULT_STALE_PEER_EPOCHS))

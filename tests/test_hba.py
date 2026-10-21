@@ -230,3 +230,61 @@ def test_distributed_hormone_equals_central():
     p = hba.HbaParams()
     msgs = [hba.hormone_message(i, h0, ar[i], r[i], chi, p) for i in range(3)]
     assert hba.hormone_from_messages(msgs, p) == pytest.approx(hba.hormone_update(h0, ar, r, chi, p))
+
+
+# ------------------------------------------------------------ per-epoch round cap (first 5GTN smoke)
+
+
+def test_testbed_pools_need_more_rounds_than_one_epoch_holds():
+    """The 5GTN pools (C_v = P* x Delta: vm1 6, vm2 14 thread-s) need about 277 CBRA steps to reach consensus. A
+    distributed step is one synchronous E1-E2 round (24 rounds in 1.41 s in the smoke's traffic-E1.csv, tag 4), so the
+    uncapped loop overran its epoch and timed out every epoch: HBA admitted 0 of 275."""
+    adj = np.ones((2, 2)) - np.eye(2)
+    _, steps = hba.cbra(np.array([[6.0], [14.0]]), adj, hba.HbaParams(), np.random.default_rng(1))
+    assert steps > 200
+
+
+def test_epoch_round_cap_carries_the_pools_over_to_consensus():
+    """``epoch_cbra_steps`` bounds one epoch's CBRA rounds; the pools persist, so consensus arrives over epochs
+    (then 0 rounds per epoch) and every epoch schedules its pods."""
+    cap = {**CAP, "vm1": 6.0, "vm2": 14.0}
+    hosts, view, _ = federation(cap=cap)
+    alloc = hba.HbaAllocator(TOPO, cap, params=hba.HbaParams(epoch_cbra_steps=16))
+    steps = []
+    for _ in range(40):
+        alloc.allocate(batch(view, [offered("a", template="ran_entangled", origin="E1")]))
+        steps.append(alloc.last.cbra_steps)
+    assert max(steps) == 16 and steps[-1] == 0
+    assert alloc.r[:, 0] == pytest.approx([10.0, 10.0], abs=0.1)
+
+
+def test_distributed_capped_rounds_keep_the_agents_in_lockstep():
+    """With the cap both agents stop at the same step (the stop rule reads the shared rows), so no agent waits
+    for a round its peer never sends."""
+    p = hba.HbaParams(epoch_cbra_steps=7)
+    adj = np.ones((2, 2)) - np.eye(2)
+    r0 = np.array([[6.0], [14.0]])
+    sent = {0: [], 1: []}
+
+    def run(i, exchange):
+        def ex(step, row):
+            sent[i].append(step)
+            return exchange(f"r{step}", row)
+        return hba.cbra(r0, adj, p, np.random.default_rng(4), me=i, exchange=ex)
+
+    got = _threads([0, 1], run)
+    assert got[0][1] == got[1][1] == 7 and sent[0] == sent[1] == list(range(8))
+    assert got[0][0] == pytest.approx(got[1][0])
+
+
+def test_testbed_pools_reach_consensus_inside_the_full_runs_warm_up():
+    """Full runs warm up 120 s = 60 epochs at Delta 2 s; at 16 rounds per epoch the 5GTN pools (P* 3 and 7) reach
+    consensus in about 18 epochs (then 0 rounds per epoch)."""
+    cap = {**CAP, "vm1": 3 * 2.0, "vm2": 7 * 2.0}
+    _, view, _ = federation(cap=cap)
+    alloc = hba.HbaAllocator(TOPO, cap, params=hba.HbaParams(epoch_cbra_steps=16))
+    for k in range(60):
+        alloc.allocate(batch(view, []))
+        if alloc.last.cbra_steps == 0:
+            break
+    assert alloc.last.cbra_steps == 0 and k <= 25, k

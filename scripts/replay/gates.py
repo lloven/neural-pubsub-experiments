@@ -247,13 +247,43 @@ def g_c(run_dir, tpd: float) -> dict:
     return {"checks": checks, "failures": fail}
 
 
-def g_traffic(run_dir) -> dict:
+def fault_window(run_dir, topology, epoch_t0: float, epoch_s: float):
+    """The run's partition from ``faults.json`` (the runner's injector record): the cut domain pairs and the epochs
+    [cut epoch, heal epoch + 1] with their wall-clock span; None if the run recorded no cut."""
+    import math
+
+    p = Path(run_dir) / "faults.json"
+    if not p.exists():
+        return None
+    ev = json.loads(p.read_text()).get("events") or []
+    cuts = [e for e in ev if e.get("peer_vms")]
+    if not cuts:
+        return None
+    dom = {e.vm: d for d, e in topology.edges.items()} | {v: d for d, c in topology.clouds.items() for v in c.vms}
+    heals = [e["t"] for e in ev if e.get("heal")]
+    t_cut, t_heal = min(e["t"] for e in cuts), max(heals, default=math.inf)
+    k = (math.floor((t_cut - epoch_t0) / epoch_s), math.floor((t_heal - epoch_t0) / epoch_s) + 1
+         if heals else 10 ** 9)
+    return {"pairs": {frozenset({dom[e["vm"]], dom[v]}) for e in cuts for v in e["peer_vms"]}, "epochs": k,
+            "t": (epoch_t0 + k[0] * epoch_s, epoch_t0 + (k[1] + 1) * epoch_s)}
+
+
+def in_window(window, domain: str, epoch: int | None = None, t: float | None = None) -> bool:
+    """Is ``domain`` on a cut pair of ``window`` at ``epoch`` (or wall time ``t``)?"""
+    if window is None or not any(domain in p for p in window["pairs"]):
+        return False
+    return (window["epochs"][0] <= epoch <= window["epochs"][1] if epoch is not None
+            else window["t"][0] <= t < window["t"][1])
+
+
+def g_traffic(run_dir, window=None) -> dict:
     """The traffic log (``src.measurement.traffic``) against the epoch log, on the DomainBroker arms: every tick line
     of domain d at epoch k has one Export row per peer sent by d tagged k (a failed push has no row, and fails
     this), and every CBBA line's logged consensus ``messages`` equals the round messages (keys ``p<i>/r<j>``) of
     its clearing on the wire (epoch k - 1's bids, cleared at tick k). Only epochs every domain ticked are checked,
     the last of them excluded: brokers stop one after another, so the run's last common tick and any tick after it
-    can find a peer gone (teardown). Central arms push no Exports: n/a."""
+    can find a peer gone (teardown). Central arms push no Exports: n/a. ``window`` (``fault_window``): inside it a
+    push across a cut pair may fail; every other push of the window still needs its row."""
     import re
 
     from src.broker.b1_v2 import MODES
@@ -263,7 +293,7 @@ def g_traffic(run_dir) -> dict:
     recs = [r for r in read_run(run_dir) if r.domain != "exa"]
     if not paths or any(r.control.get("arm") in MODES for r in recs):
         return "n/a (no traffic log, or a centralised arm)"
-    exports, rounds = Counter(), Counter()
+    exports, rounds, to = Counter(), Counter(), defaultdict(Counter)
     for p in paths:
         with p.open(newline="") as f:
             for x in csv.DictReader(f):
@@ -271,6 +301,7 @@ def g_traffic(run_dir) -> dict:
                     continue
                 if x["kind"] == "/v2/export":
                     exports[(x["sender"], int(x["tag"]))] += 1
+                    to[(x["sender"], int(x["tag"]))][x["receiver"]] += 1
                 elif x["kind"] == "/cbba/round" and re.fullmatch(r"p\d+/r\d+", x["key"]):
                     rounds[int(x["tag"])] += 1
     ticked = defaultdict(set)
@@ -282,7 +313,13 @@ def g_traffic(run_dir) -> dict:
     checks, fail = 0, []
     for r in (r for r in recs if r.epoch in common):
         checks += 1
-        if exports[(r.domain, r.epoch)] != peers:
+        if in_window(window, r.domain, r.epoch):
+            cut = {d for p in window["pairs"] if r.domain in p for d in p} - {r.domain}
+            for d in sorted(set(ticked) - {r.domain} - cut):
+                if to[(r.domain, r.epoch)][d] != 1:
+                    fail.append(f"{r.domain} epoch {r.epoch}: {to[(r.domain, r.epoch)][d]} Export rows to {d} "
+                                f"(cut pairs exempt)")
+        elif exports[(r.domain, r.epoch)] != peers:
             fail.append(f"{r.domain} epoch {r.epoch}: {exports[(r.domain, r.epoch)]} Export rows, {peers} peers")
         if r.control.get("arm") == "cbba" and "messages" in r.control:
             checks += 1
@@ -310,7 +347,7 @@ def recipe_fit(topology, capacity_s, table, recipes, delta: float) -> list[str]:
     return sorted(set(fail))
 
 
-def report(run_dir, tpd: float | None = None, k0: int | None = None, topology=None) -> dict:
+def report(run_dir, tpd: float | None = None, k0: int | None = None, topology=None, window=None) -> dict:
     """The run's R-1 gates (G-a, G-d need ``inference-metrics.json``; n/a without it) and ``recipe_fit`` on its
     first tick line per domain."""
     from src.market.routes import load_topology
@@ -323,7 +360,7 @@ def report(run_dir, tpd: float | None = None, k0: int | None = None, topology=No
     cap = {v: c for r in recs for v, c in r.capacity_s.items()}
     mpath = run_dir / "inference-metrics.json"
     metrics = json.loads(mpath.read_text()) if mpath.exists() else None
-    out = {"G-b": g_b(run_dir, tpd), "G-c": g_c(run_dir, tpd), "traffic": g_traffic(run_dir)}
+    out = {"G-b": g_b(run_dir, tpd), "G-c": g_c(run_dir, tpd), "traffic": g_traffic(run_dir, window)}
     if metrics:
         out["G-a"] = g_a(metrics, capacity_s=cap if set(metrics) <= set(cap) else None, k0=k0)
         out["G-d"] = g_d(metrics, k0=k0)

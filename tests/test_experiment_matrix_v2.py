@@ -131,3 +131,29 @@ def test_matrix_csv_round_trips_new_columns(tmp_path):
     rows = [r for r in mx.build("right-sized") if r["experiment"] == "E-S"][:5]
     mx.write_csv(rows, tmp_path / "m.csv")
     assert mx.read_matrix(tmp_path / "m.csv") == rows
+
+
+# ------------------------------------------------------------ fault anchoring (the cut and recovery inside the window)
+
+
+def test_fault_times_are_a_third_of_the_measurement_window_each():
+    assert mx.fault_times(300) == (100.0, 100.0) and mx.fault_times(600) == (200.0, 200.0)
+    with pytest.raises(ValueError, match="measurement_s - 60"):
+        mx.fault_times(150)  # 50 + 50 > 150 - 60
+
+
+def test_every_fault_row_carries_its_anchored_times_and_no_other_row_does():
+    rows = mx.build("full") + mx.build("right-sized") + mx.build_stage("smoke")
+    faulted = [r for r in rows if r["fault"] != "none"]
+    assert {r["experiment"] for r in faulted} >= {"E-E", "E-F", "SMOKE"}
+    for r in faulted:
+        assert r["fault_at_s"] == r["fault_s"] == r["measurement_s"] / 3, r["run_id"]
+        assert r["fault_at_s"] + r["fault_s"] <= r["measurement_s"] - 60
+    assert all(r["fault_at_s"] is None and r["fault_s"] is None for r in rows if r["fault"] == "none")
+
+
+def test_fault_times_survive_the_csv(tmp_path):
+    rows = mx.build_stage("smoke")
+    mx.write_csv(rows, tmp_path / "m.csv")
+    back = {r["run_id"]: r for r in mx.read_matrix(tmp_path / "m.csv")}
+    assert all(back[r["run_id"]]["fault_at_s"] == r["fault_at_s"] for r in rows)

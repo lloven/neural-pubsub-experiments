@@ -604,7 +604,8 @@ async def await_tick(hosts: Mapping[str, DomainHost], epoch: int, wait_s: float,
 async def exact_clear(epoch: int, held: list[HeldArrival], hosts: Mapping[str, DomainHost], topology: Topology,
                       table: ServiceTable, rtt_min_s: Mapping[frozenset, float], *, tokens_per_demand: float,
                       delta_s: float, now: Callable[[], float] = time.time, wait_s: float | None = None,
-                      poll_s: float = 0.005, gov0: bool = False, fed0: bool = False) -> ExactClearing:
+                      poll_s: float = 0.005, gov0: bool = False, fed0: bool = False,
+                      excluded: frozenset = frozenset()) -> ExactClearing:
     """Clear epoch-k bids at tick k + 1 (N-3) on the clearing-time snapshot, then Reserve and Commit under tag k + 1.
 
     A domain whose export misses the wait cap contributes count 0 (its routes are not offered).
@@ -617,7 +618,7 @@ async def exact_clear(epoch: int, held: list[HeldArrival], hosts: Mapping[str, D
     ready = await await_tick(hosts, tag, exa_wait_s(delta_s) if wait_s is None else wait_s, poll_s)
     counts = {b: (h.counts[b] if d in ready else 0) for d, h in hosts.items() for b in h.blocks}
     view = EpochView.snapshot(tag, counts, {b: 0.0 for b in counts}, topology, table, rtt_min_s, tokens_per_demand,
-                              price_t={d: hosts[d].t_tick for d in ready})
+                              price_t={d: hosts[d].t_tick for d in ready}, excluded=frozenset(excluded))
     t_clear = now()
     arrivals, bids, why = [], [], {}
     room = lambda x: all(counts.get(b, 0) > 0 for b in x.blocks)

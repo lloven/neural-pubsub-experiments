@@ -81,6 +81,7 @@ from src.broker.route_dispatch import segments, stage_assignment
 from src.market.ablation import Flags
 from src.market.allocators import DEFAULT_LIGHT_S_PER_DEMAND, EpochView
 from src.market.cbba import DEFAULT_MAX_ROUNDS
+from src.market.defaults import DEFAULT_STALE_PEER_EPOCHS
 from src.market.export import ServiceTable, block_recipes
 from src.market.pricing import DEFAULT_MAX_FACTOR
 from src.market.routes import TEMPLATES, Route, Topology, is_cloud_bound
@@ -228,6 +229,8 @@ class DomainConfig:
     cbba_max_rounds: int = DEFAULT_MAX_ROUNDS
     cbba_parallelism: float = 1.0
     hba_seed: int = 0  # HBA: the shared consensus-disturbance seed; edge i draws its pods from hba_seed + 1 + i
+    stale_peer_epochs: int = DEFAULT_STALE_PEER_EPOCHS  # a peer whose last Export is older than this x Delta: no route
+    hba_epoch_steps: int = 16  # HBA: CBRA rounds per epoch (src.market.hba DEVIATION 9); ~55 ms a round on 5GTN
     http_timeout_s: float = 10.0
     dispatch_timeout_s: float = 120.0
     # V-5 (12-PLAN V15 ruling 1): the templates the run offers; their recipes (plus pending fragments) are the
@@ -265,7 +268,8 @@ class DomainConfig:
                 "max_factor": self.max_factor, "ttl_s": self.ttl_s, "count_budget_s": self.count_budget_s,
                 "device_s_per_demand": self.device_s_per_demand, "light_s_per_demand": self.light_s_per_demand,
                 "cbba_max_rounds": self.cbba_max_rounds, "cbba_parallelism": self.cbba_parallelism,
-                "hba_seed": self.hba_seed, "templates": list(self.templates)}
+                "hba_seed": self.hba_seed, "hba_epoch_steps": self.hba_epoch_steps,
+                "stale_peer_epochs": self.stale_peer_epochs, "templates": list(self.templates)}
 
 
 # ------------------------------------------------------------------ hosts as the market code sees them
@@ -437,6 +441,8 @@ class DomainBroker:
             ttl_s=c.ttl_s, now=now, run_id=c.run_id, epoch_s=c.clock.delta_s, flags=c.flags)
         self.host = LockedHost(self.domain_host)
         self._host_pool = concurrent.futures.ThreadPoolExecutor(4, thread_name_prefix=f"host-{self.domain}")
+        # the tick never waits on a peer, so admissions blocked on a cut peer cannot delay it (first testbed smoke)
+        self._tick_pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix=f"tick-{self.domain}")
         self.peers = {d: PeerHost(d, u, c.topology, c.flags, self._call_sync) for d, u in c.peers.items()}
         self.workers: dict[str, WorkerRef] = {}
         self._rr = itertools.count()
@@ -575,11 +581,14 @@ class DomainBroker:
         self._closing, self._rec = self._rec, None
         due = [SimpleNamespace(route=r, stages=s) for t, r, s in self._fragments if t <= k]  # t < k: tick t skipped
         self._fragments = [x for x in self._fragments if x[0] > k]
-        rec = await self._thread(self.host.tick, k, self.split_weights(k), due)
+        self._bind()
+        rec = await asyncio.get_running_loop().run_in_executor(
+            self._tick_pool, self.host.tick, k, self.split_weights(k), due)
         rtt_min, rtt_ewma = self.rtt.snapshot()
         skipped = [] if self._last_tick is None else list(range(self._last_tick + 1, k))
         self._last_tick = k
-        self._rec = rec = dataclasses.replace(rec, rtt_min_ms=rtt_min, rtt_ewma_ms=rtt_ewma, skipped_epochs=skipped)
+        self._rec = rec = dataclasses.replace(rec, rtt_min_ms=rtt_min, rtt_ewma_ms=rtt_ewma, skipped_epochs=skipped,
+                                              stale_peers=sorted(self.stale_peers()))
         for arrival, d in self._pending.pop(k, []):
             self._append(rec, arrival, d)
         for t in [t for t in self._pending if t < k]:  # their epoch's line never opened (skipped tick)
@@ -610,7 +619,9 @@ class DomainBroker:
 
     async def _push_export(self, url: str, msg: dict) -> None:
         try:
-            await self._post(url, "/v2/export", msg)
+            # bounded like the export wait: a push to a cut peer must not hold the tick past its epoch
+            await self._post(url, "/v2/export", msg, timeout=min(self.config.http_timeout_s,
+                                                                 self.config.clock.delta_s / 4))
         except httpx.HTTPError as exc:
             log.warning("%s: Export push to %s failed: %s", self.domain, url, exc)
 
@@ -743,9 +754,23 @@ class DomainBroker:
                     prices.update(h.reserve_prices)
         price_t = {d: h.t_tick for d, h in hosts.items() if h.t_tick is not None}
         c = self.config
+        stale = self.stale_peers()
+        self._note_stale(stale)
         return EpochView.snapshot(self.host.epoch if epoch is None else epoch, counts, prices, self.topology, c.table,
                                   self.rtt_pairs_s(), c.tokens_per_demand, price_t=price_t,
-                                  light_s_per_demand=c.light_s_per_demand, device_s_per_demand=c.device_s_per_demand)
+                                  light_s_per_demand=c.light_s_per_demand, device_s_per_demand=c.device_s_per_demand,
+                                  excluded=stale)
+
+    def stale_peers(self) -> frozenset:
+        """Peers whose last received Export is older than ``stale_peer_epochs`` x Delta: no admission offers a route
+        through them, so none blocks on a cut peer. A peer never heard from is not excluded (it has no blocks)."""
+        lim, t = self.config.stale_peer_epochs * self.config.clock.delta_s, self.now()
+        return frozenset(d for d, p in self.peers.items() if p.t_tick is not None and t - p.t_tick > lim)
+
+    def _note_stale(self, stale) -> None:
+        rec = self._rec
+        if rec is not None and not stale <= set(rec.stale_peers):
+            rec.stale_peers[:] = sorted(set(rec.stale_peers) | stale)  # the line is frozen, its list is not
 
     def peer_ages_ms(self) -> dict[str, float]:
         t = self.now()
@@ -1361,6 +1386,11 @@ class DomainBroker:
         items = {_req(h.request).req_id: h.request for h in held}
         body = {"epoch": k, "domain": self.domain,
                 "held": [{**enc_item(h.request), "t_arrival": h.t_arrival} for h in held]}
+        if self.config.clearer in self.stale_peers():  # the stale-peer rule: no bids to a silent clearer
+            self._note_stale(self.stale_peers())
+            for rid in items:
+                self._resolve({"req_id": rid, "route_id": None, "reject_reason": "capacity"})
+            return
         try:
             out = await self._post(self.url_of(self.config.clearer), "/v2/bids", body,
                                    timeout=self.config.http_timeout_s + self.config.clock.delta_s)
@@ -1411,7 +1441,7 @@ class DomainBroker:
         c = self.config
         return asyncio.run(adm.exact_clear(k, held, self._hosts(), self.topology, c.table, self.rtt_pairs_s(),
                                            tokens_per_demand=c.tokens_per_demand, delta_s=c.clock.delta_s,
-                                           now=self.now))
+                                           now=self.now, excluded=self.stale_peers()))
 
     # -------------------------------------------------------------- CBBA (V12 rulings 3-5: consensus over HTTP)
 
@@ -1533,11 +1563,12 @@ class DomainBroker:
 
     def _hba_allocator(self):
         if self._hba is None:
-            from src.market.hba import HbaAllocator
+            from src.market.hba import HbaAllocator, HbaParams
 
             c = self.config
             i = list(self.topology.edges).index(self.domain)
-            self._hba = HbaAllocator(self.topology, c.capacity_s, seed=c.hba_seed + 1 + i, gov0=self.flags.gov0,
+            self._hba = HbaAllocator(self.topology, c.capacity_s, params=HbaParams(epoch_cbra_steps=c.hba_epoch_steps),
+                                     seed=c.hba_seed + 1 + i, gov0=self.flags.gov0,
                                      fed0=self.flags.fed0, consensus_seed=c.hba_seed)
         return self._hba
 
@@ -1763,6 +1794,7 @@ def config_from_args(argv=None, env: Mapping[str, str] = os.environ) -> tuple[Do
                        cbba_max_rounds=int(env.get("CBBA_MAX_ROUNDS") or DEFAULT_MAX_ROUNDS),
                        cbba_parallelism=float(env.get("CBBA_PARALLELISM") or 1.0),
                        hba_seed=int(env.get("HBA_SEED") or 0), templates=templates,
+                       stale_peer_epochs=int(env.get("STALE_PEER_EPOCHS") or DEFAULT_STALE_PEER_EPOCHS),
                        onset=a.onset, max_factor=a.max_factor)
     return cfg, a.port, a.host
 
