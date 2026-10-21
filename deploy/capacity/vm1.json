@@ -1,0 +1,98 @@
+{
+  "concurrency": [
+    {
+      "concurrency": 1,
+      "cv": 0.1406583183198216,
+      "mean_ms": 55.683987510274164,
+      "median_ms": 50.303114505368285,
+      "model": "verdict-small",
+      "n": 200,
+      "n_tokens": 256,
+      "p95_ms": 66.65437256597215
+    },
+    {
+      "concurrency": 2,
+      "cv": 0.13021901632400046,
+      "mean_ms": 57.72700828965753,
+      "median_ms": 54.086191492388025,
+      "model": "verdict-small",
+      "n": 200,
+      "n_tokens": 256,
+      "p95_ms": 71.33167755382601
+    },
+    {
+      "concurrency": 3,
+      "cv": 0.1326172288140926,
+      "mean_ms": 63.08527547545964,
+      "median_ms": 60.07203950139228,
+      "model": "verdict-small",
+      "n": 200,
+      "n_tokens": 256,
+      "p95_ms": 77.39308825257466
+    },
+    {
+      "concurrency": 4,
+      "cv": 0.3087889234777295,
+      "mean_ms": 89.39286845459719,
+      "median_ms": 79.5549479953479,
+      "model": "verdict-small",
+      "n": 200,
+      "n_tokens": 256,
+      "p95_ms": 144.3845653426251
+    }
+  ],
+  "cpuset": "1-3",
+  "curve": [
+    {
+      "concurrency": 3,
+      "cv": 0.13979442783490623,
+      "mean_ms": 28.379859975684667,
+      "median_ms": 27.756443509133533,
+      "model": "verdict-small",
+      "n": 200,
+      "n_tokens": 128,
+      "p95_ms": 35.57767175225308
+    },
+    {
+      "concurrency": 3,
+      "cv": 0.11450102512468326,
+      "mean_ms": 65.07323890909902,
+      "median_ms": 62.922340497607365,
+      "model": "verdict-small",
+      "n": 200,
+      "n_tokens": 256,
+      "p95_ms": 77.88600195635807
+    },
+    {
+      "concurrency": 3,
+      "cv": 0.0933400498420763,
+      "mean_ms": 192.26494797476334,
+      "median_ms": 189.06925449846312,
+      "model": "verdict-small",
+      "n": 200,
+      "n_tokens": 512,
+      "p95_ms": 223.52320974459872
+    }
+  ],
+  "departure": 0.2,
+  "knee": {
+    "max_cv": 0.15,
+    "max_p95_ratio": 1.5
+  },
+  "models": {
+    "verdict-small": {
+      "file_bytes": 118070929,
+      "sha256": "2d1e4fc7da536425e6ec017a803ec6164b7f4331254be84d022fb94adc4b5179"
+    }
+  },
+  "n_w": 3,
+  "p_star": 3,
+  "p_star_departure": 3,
+  "p_star_rule": "cores_knee",
+  "ranking": [
+    "verdict-small"
+  ],
+  "reference_n_tokens": 256,
+  "schema": "nps.service-curve/1",
+  "vm": "vm1"
+}
