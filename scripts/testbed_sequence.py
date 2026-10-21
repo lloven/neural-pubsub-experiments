@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pre-campaign testbed sequence, one stage at a time from VM1 under tmux (08b sections 1.1 and 5, 15 section 3.5).
 
-Stages, in order: remote smoke, knee (rerun once at the derived Delta if it is not 2 s), baseline tuning, pilot (rows from ``scripts.experiment_matrix_v2 --stage`` and
+Stages, in order: remote smoke, knee (rerun once at the derived Delta if it is not 2 s), kappa, baseline tuning, pilot (rows from ``scripts.experiment_matrix_v2 --stage`` and
 ``--tuning``). ``run`` takes ``~/5GTN-LOCK`` on all four VMs for the whole stage (refusing a lock that is not its
 own), runs the rows serially through the runner with real inference, gates every run in the platform image on the
 control core, prints a progress line per run, appends to the host operations log, and stops at the first run that
@@ -11,6 +11,7 @@ fails or fails a gate. ``analyze`` prints a stage's decision quantities from the
         --epoch-s 2 --tokens-per-demand 3000 [--resume] [--dry-run]
     python3 -m scripts.testbed_sequence gate results/v2/<run id>      # in the platform image (numpy, scipy)
     python3 -m scripts.testbed_sequence analyze --stage knee --matrix knee.csv
+    python3 -m scripts.testbed_sequence analyze --stage kappa --matrix kappa.csv   # writes deploy/kappa.yaml
     python3 -m scripts.testbed_sequence predict --lam 6               # tokens per demand predicted for a knee
 
 The host side (``run``) imports no numpy or scipy: VM1's host python has httpx and yaml only.
@@ -29,7 +30,7 @@ import time
 from pathlib import Path
 
 from scripts import multi_vm_runner as m
-from scripts.experiment_matrix_v2 import KNEE_LAM_REF, read_matrix
+from scripts.experiment_matrix_v2 import KAPPA_RHO, KAPPA_TARGET, KNEE_LAM_REF, read_matrix
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / "deploy"
@@ -73,8 +74,8 @@ def core0_warnings(doc) -> list[str]:
 def check_stage_rows(stage: str, rows, epoch_s: float) -> None:
     """Knee rows run at their own Delta (the fixed-point rerun has its own rows); the pilot runs at the tuned
     posted cap, onset and CBBA parallelism (ruling R4)."""
-    if stage == "knee" and any(abs(r["delta"] - epoch_s) > 1e-9 for r in rows):
-        raise SystemExit(f"knee rows are at Delta {sorted({r['delta'] for r in rows})} s, --epoch-s is {epoch_s}")
+    if stage in ("knee", "kappa") and any(abs(r["delta"] - epoch_s) > 1e-9 for r in rows):
+        raise SystemExit(f"{stage} rows are at Delta {sorted({r['delta'] for r in rows})} s, --epoch-s is {epoch_s}")
     if stage == "pilot" and any(r[k] is None for r in rows for k in ("cap", "onset", "parallelism")):
         raise SystemExit("pilot rows lack the tuned values: build them with --tuned deploy/tuned.yaml")
 
@@ -409,8 +410,10 @@ def run_stage(stage: str, rows, *, lam_star, kappa, epoch_s: float, tokens_per_d
     left = sum(r["minutes"] for r in todo)
     for vm in m.VMS:
         m.write_lock(vm, session, time.time() + 60 * (1.5 * left + 15), dry_run=dry_run)
+    ks = sorted({r["kappa"] for r in rows if r.get("kappa") is not None})
+    kappas = ", ".join(f"{k:g}" for k in ks) + " (per row)" if ks else kappa
     log(f"{stage} start: {len(todo)} runs ({len(rows) - len(todo)} done before), session {session}, lam_star "
-        f"{lam_star}, kappa {kappa}, Delta {epoch_s} s, tokens/demand {tokens_per_demand}, commit {m._git_commit()[:12]}")
+        f"{lam_star}, kappa {kappas}, Delta {epoch_s} s, tokens/demand {tokens_per_demand}, commit {m._git_commit()[:12]}")
     try:
         for i, r in enumerate(todo, 1):
             progress(f"{_stamp()} [{stage}] {i}/{len(todo)} start {r['run_id']} ({left:.0f} min left)")
@@ -515,6 +518,52 @@ def analyze_knee(rows, results, out=print) -> dict:
         out(f"G-4 (kappa): DEP priced_out at rate {near['row']['rho'] * KNEE_LAM_REF:g} (nearest 0.8 lambda*) = "
             f"{near['priced_out_share']:.3f} (target < 0.02)")
     return dec
+
+
+def next_kappa_grid(curve, target: float = KAPPA_TARGET) -> tuple:
+    """A grid bracketing the kappa where priced_out(kappa) reaches *target*, from a curve that never reached it:
+    the last two points with priced_out above zero extrapolated as a power law (straight in log-log), the grid
+    0.75, 1, 1.5 and 2 times that estimate; a curve not falling at its end gives 1.5 to 4 times its largest kappa.
+    ponytail: two-point log-log extrapolation, fit the whole curve if it proves too noisy."""
+    pts = sorted((k, p) for k, p in curve if p and p > 0)
+    if len(pts) >= 2 and pts[-1][1] < pts[-2][1]:
+        (k1, p1), (k2, p2) = pts[-2:]
+        slope = math.log(p2 / p1) / math.log(k2 / k1)
+        k_hat, factors = k2 * (target / p2) ** (1 / slope), (0.75, 1.0, 1.5, 2.0)
+    else:
+        k_hat, factors = max(k for k, _ in curve), (1.5, 2.0, 3.0, 4.0)
+    return tuple(dict.fromkeys(float(f"{k_hat * f:.2g}") for f in factors))
+
+
+def analyze_kappa(rows, results, out=print, kappa_path=DEPLOY / "kappa.yaml") -> dict:
+    """kappa calibration (G-4): priced_out, completion and admitted per kappa at rho 0.8; the smallest kappa whose
+    run passed its gates with priced_out < 2% goes to ``deploy/kappa.yaml`` (commit it), which the tuning and pilot
+    rows read; if none meets it, no file and the next grid from the observed curve."""
+    gs = sorted(_gated(rows, results), key=lambda g: g["row"]["kappa"])
+    out(f"kappa runs with gates.json: {len(gs)} of {len(rows)} (DEP, W0 rho {KAPPA_RHO:g}, target priced_out < "
+        f"{KAPPA_TARGET:g})")
+    for g in gs:
+        out(f"  kappa {g['row']['kappa']:g}: priced_out {g['priced_out_share']:.3f} completion {g['completion']:.3f} "
+            f"admitted {g['summary'].get('admitted')} of {g['offered']} offered, gates "
+            f"{'PASS' if g['ok'] else 'FAIL ' + '; '.join(g['failures'][:3])}")
+    ok = [g for g in gs if g["ok"] and g["priced_out_share"] is not None]
+    meet = [g for g in ok if g["priced_out_share"] < KAPPA_TARGET]
+    if not meet:
+        grid = next_kappa_grid([(g["row"]["kappa"], g["priced_out_share"]) for g in ok]) if ok else None
+        out(f"NO kappa in the grid meets priced_out < {KAPPA_TARGET:g}: no kappa file written; next grid "
+            f"{' '.join(f'{k:g}' for k in grid) if grid else 'none (no passing run)'} (--kappa-grid, rebuild kappa.csv)")
+        return {"kappa": None, "next_grid": grid}
+    best = meet[0]
+    import yaml
+
+    doc = {"kappa": best["row"]["kappa"], "target_priced_out": KAPPA_TARGET, "priced_out": best["priced_out_share"],
+           "run_ids": [g["run_id"] for g in gs]}
+    Path(kappa_path).write_text(
+        "# kappa calibration (scripts.testbed_sequence analyze --stage kappa): the smallest kappa with DEP priced_out\n"
+        "# under the target at W0 rho 0.8. Read by experiment_matrix_v2 --kappa-file for the tuning, pilot and campaign rows.\n"
+        + yaml.safe_dump(doc, sort_keys=False))
+    out(f"kappa {doc['kappa']:g}: priced_out {doc['priced_out']:.3f} < {KAPPA_TARGET:g} -> {kappa_path} (commit it)")
+    return doc
 
 
 def mx_delta() -> float:
@@ -662,11 +711,11 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="run one stage's rows from VM1 (hold the lock, gate every run, stop on failure)")
-    r.add_argument("--stage", required=True, choices=["smoke", "knee", "pilot", "tuning"])
+    r.add_argument("--stage", required=True, choices=["smoke", "knee", "kappa", "pilot", "tuning"])
     r.add_argument("--matrix", type=Path, required=True)
     r.add_argument("--select", default=None, help="Python expression over a row's columns")
     r.add_argument("--lam-star", required=True)
-    r.add_argument("--kappa", required=True)
+    r.add_argument("--kappa", default=None, help="value scale for rows without their own (kappa.yaml, kappa stage)")
     r.add_argument("--epoch-s", type=float, required=True)
     r.add_argument("--tokens-per-demand", type=float, required=True)
     r.add_argument("--opslog", default=OPSLOG)
@@ -678,10 +727,11 @@ def main(argv=None) -> int:
     g = sub.add_parser("gate", help="gate one run directory (in the platform image)")
     g.add_argument("run_dir", type=Path)
     a = sub.add_parser("analyze", help="print a stage's decision quantities from its runs' gates.json")
-    a.add_argument("--stage", required=True, choices=["smoke", "knee", "pilot", "tuning"])
+    a.add_argument("--stage", required=True, choices=["smoke", "knee", "kappa", "pilot", "tuning"])
     a.add_argument("--matrix", type=Path, required=True)
     a.add_argument("--results", type=Path, default=m.RESULTS_BASE / m.MATRIX_SUBDIR)
     a.add_argument("--tuned-out", type=Path, default=DEPLOY / "tuned.yaml", help="tuning: where the tuned file goes")
+    a.add_argument("--kappa-out", type=Path, default=DEPLOY / "kappa.yaml", help="kappa: where the kappa file goes")
     p = sub.add_parser("predict", help="tokens per demand predicted for a knee, from the deploy files")
     p.add_argument("--lam", type=float, default=KNEE_TARGET)
     args = ap.parse_args(argv)
@@ -705,6 +755,8 @@ def main(argv=None) -> int:
     if args.cmd == "analyze":
         if args.stage == "tuning":
             analyze_tuning(rows, args.results, tuned_path=args.tuned_out)
+        elif args.stage == "kappa":
+            analyze_kappa(rows, args.results, kappa_path=args.kappa_out)
         else:
             {"knee": analyze_knee, "pilot": analyze_pilot}.get(args.stage, analyze_simple)(rows, args.results)
         return 0
@@ -712,6 +764,8 @@ def main(argv=None) -> int:
         from scripts.experiment_matrix_v2 import apply_tuned, load_tuned
         rows = [x if x["cap"] is not None else y for x, y in zip(rows, apply_tuned(rows, load_tuned(args.tuned)))]
     check_stage_rows(args.stage, rows, args.epoch_s)
+    if args.kappa is None and any(x.get("kappa") is None for x in rows):
+        raise SystemExit("rows without their own kappa need --kappa (tuning and pilot rows: build with deploy/kappa.yaml)")
     bad = {x["run_id"]: why for x in rows if (why := m.matrix_refusal(x))}
     if bad:
         raise SystemExit(f"cannot run {len(bad)} rows: " + "; ".join(sorted(set(bad.values()))))

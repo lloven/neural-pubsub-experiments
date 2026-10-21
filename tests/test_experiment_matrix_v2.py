@@ -54,10 +54,10 @@ def test_tuning_mode_refuses_evaluation_seeds(tmp_path):
     with pytest.raises(ValueError, match="evaluation"):
         mx.build_tuning(seeds=(11, 101))
     with pytest.raises(SystemExit):
-        mx.main(["--tuning", "--seeds", "101", "--out", str(tmp_path / "t.csv")])
-    mx.main(["--tuning", "--out", str(tmp_path / "t.csv")])
+        mx.main(["--tuning", "--seeds", "101", "--kappa", "1", "--out", str(tmp_path / "t.csv")])
+    mx.main(["--tuning", "--kappa", "1", "--out", str(tmp_path / "t.csv")])
     back = mx.read_matrix(tmp_path / "t.csv")
-    assert back == rows  # the CSV round-trips with types
+    assert back == mx.apply_kappa(rows, 1.0)  # the CSV round-trips with types
 
 
 @pytest.mark.parametrize("variant", VARIANTS)
