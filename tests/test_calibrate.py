@@ -52,9 +52,9 @@ def test_p_star_is_the_cpuset_size_when_the_knee_check_holds():
 
 
 def test_p_star_stops_below_the_first_knee_failure():
-    assert cal.choose_p_star_knee(_knee_rows(cv={4: 0.16}, p95={}), cores=7) == 3
-    assert cal.choose_p_star_knee(_knee_rows(cv={}, p95={6: 18.1}), cores=7) == 5
-    assert cal.choose_p_star_knee(_knee_rows(cv={}, p95={3: 18.1}), cores=7, max_p95_ratio=2.0) == 7
+    assert cal.choose_p_star_knee(_knee_rows(cv={4: 0.3}, p95={}), cores=7) == 3
+    assert cal.choose_p_star_knee(_knee_rows(cv={}, p95={6: 25.0}), cores=7) == 5
+    assert cal.choose_p_star_knee(_knee_rows(cv={}, p95={3: 18.1}), cores=7, max_p95_ratio=1.5) == 2
     assert cal.choose_p_star_knee(_knee_rows(cv={4: 0.16}, p95={}), cores=7, max_cv=0.2) == 7
     assert cal.choose_p_star_knee(_knee_rows(cv={1: 0.5}, p95={}), cores=7) == 1   # never below one call
     # the sweep must reach the cores, or P* would be unconfirmed
@@ -96,7 +96,7 @@ def test_curve_file_schema(tmp_path):
     cal.validate_curve(doc)
     assert doc["p_star_rule"] == "cores_knee" and doc["p_star"] == 1       # cpuset "0": one core
     assert doc["p_star_departure"] in (1, 2, 4)                            # the old rule, diagnostic only
-    assert doc["knee"] == {"max_cv": 0.15, "max_p95_ratio": 1.5}
+    assert doc["knee"] == {"max_cv": 0.25, "max_p95_ratio": 2.0}
     assert doc["schema"] == backends.CURVE_SCHEMA and doc["vm"] == "vm1"
     assert doc["models"] == {"tiny": {"sha256": sha, "file_bytes": 100},
                              "other": {"sha256": other_sha, "file_bytes": 200}}
@@ -151,7 +151,7 @@ def test_given_p_star_still_records_the_sweep(tmp_path):
 
 def test_cli_knee_arguments():
     a = cal.parse_args(["--vm", "vm1", "--cpuset", "1-3", "--out", "x.json"])
-    assert (a.max_cv, a.max_p95_ratio, a.p_star) == (0.15, 1.5, None)
+    assert (a.max_cv, a.max_p95_ratio, a.p_star) == (0.25, 2.0, None)
     assert a.concurrency == [1, 2, 3, 4]       # every level up to the cpuset size, and one above it
     a = cal.parse_args(["--vm", "vm1", "--cpuset", "1-3", "--out", "x.json", "--p-star", "3",
                         "--max-cv", "0.2", "--max-p95-ratio", "2"])

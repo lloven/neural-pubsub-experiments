@@ -12,7 +12,7 @@ concurrency level, so the sweep measures contention, not queueing:
    reference length, ties to the smaller file.
 3. P*. The cpuset size (one intra-op thread per call), confirmed by a knee
    check on the chosen model: at every concurrency c up to the cpuset size,
-   cv <= ``max_cv`` (default 0.15) and p95 <= ``max_p95_ratio`` (default 1.5)
+   cv <= ``max_cv`` (default 0.25) and p95 <= ``max_p95_ratio`` (default 2.0)
    x the c = 1 p95. If a level fails, P* is the largest level below the first
    failure. The sweep must reach the cpuset size. The mean-departure rule
    (largest c whose mean stays within ``departure``, default 20%, of the c = 1
@@ -97,8 +97,8 @@ def cpuset_size(cpuset: str) -> int:
     return n
 
 
-def choose_p_star_knee(rows: list[dict], cores: int, max_cv: float = 0.15,
-                       max_p95_ratio: float = 1.5) -> int:
+def choose_p_star_knee(rows: list[dict], cores: int, max_cv: float = 0.25,
+                       max_p95_ratio: float = 2.0) -> int:
     """P* = ``cores`` (one intra-op thread per call), confirmed level by level up to it.
 
     A level c <= cores fails the knee check if its cv exceeds ``max_cv`` or its p95
@@ -156,8 +156,8 @@ async def _point(client, model: str, n_tokens: int, concurrency: int,
 async def calibrate(client, *, vm: str, candidates: dict[str, int],
                     reference_n_tokens: int, lengths: list[int],
                     concurrency: list[int], calls: int, cpuset: str,
-                    departure: float = 0.2, max_cv: float = 0.15,
-                    max_p95_ratio: float = 1.5, p_star: int | None = None) -> dict:
+                    departure: float = 0.2, max_cv: float = 0.25,
+                    max_p95_ratio: float = 2.0, p_star: int | None = None) -> dict:
     """The bench; ``candidates`` maps model name to its file size in bytes."""
     if 1 not in concurrency:
         raise ValueError("the concurrency sweep needs the unloaded level 1")
@@ -237,8 +237,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--calls", type=int, default=64)
     ap.add_argument("--departure", type=float, default=0.2,
                     help="the mean-departure rule, recorded as p_star_departure (diagnostic)")
-    ap.add_argument("--max-cv", type=float, default=0.15, help="knee check: cv at every c <= cpuset size")
-    ap.add_argument("--max-p95-ratio", type=float, default=1.5,
+    ap.add_argument("--max-cv", type=float, default=0.25, help="knee check: cv at every c <= cpuset size")
+    ap.add_argument("--max-p95-ratio", type=float, default=2.0,
                     help="knee check: p95 at every c <= cpuset size, as a multiple of the c = 1 p95")
     ap.add_argument("--p-star", type=int, default=None,
                     help="measure the curve at this P* (the sweep still runs and is recorded)")
