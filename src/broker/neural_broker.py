@@ -78,6 +78,7 @@ from src.measurement.harness import (
     TimestampRecord,
 )
 from src.pipeline.dag import PipelineDAG
+from src.market.defaults import SERVER_KEEP_ALIVE_S
 
 logger = logging.getLogger(__name__)
 
@@ -2663,4 +2664,5 @@ if __name__ == "__main__":
         host=config.host,
         port=config.port,
         log_level=args.log_level.lower(),
+        timeout_keep_alive=SERVER_KEEP_ALIVE_S,
     )

@@ -24,6 +24,7 @@ from pathlib import Path
 import numpy as np
 
 from src.worker.backends import CURVE_SCHEMA, ServiceCurve
+from src.market.defaults import SERVER_KEEP_ALIVE_S
 
 Z95 = 1.6448536269514722
 
@@ -84,7 +85,8 @@ def main(argv=None) -> None:
     sampler = ServiceSampler.from_bench(a.bench)
     models = {n: SampledModel(n, sampler, m.sha256) for n, m in load_models_yaml(a.models).models.items()}
     server = InferenceServer(models, p=a.p, epoch_s=a.epoch_s, epoch_t0=a.epoch_t0)
-    uvicorn.run(server.app, host=a.host, port=a.port, log_level="warning")
+    uvicorn.run(server.app, host=a.host, port=a.port, log_level="warning",
+                timeout_keep_alive=SERVER_KEEP_ALIVE_S)
 
 
 if __name__ == "__main__":

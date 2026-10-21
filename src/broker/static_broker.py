@@ -39,6 +39,7 @@ from src.federation.summary import (
 )
 from src.measurement.harness import TimestampRecord
 from src.pipeline.dag import PipelineDAG
+from src.market.defaults import SERVER_KEEP_ALIVE_S
 
 logger = logging.getLogger(__name__)
 
@@ -781,7 +782,7 @@ def main() -> None:
     logger.info("Serving StaticBroker '%s' with transport=%s.",
                 broker_id, broker.transport)
     local_app = broker.build_app()
-    uvicorn.run(local_app, host="0.0.0.0", port=args.port)
+    uvicorn.run(local_app, host="0.0.0.0", port=args.port, timeout_keep_alive=SERVER_KEEP_ALIVE_S)
 
 
 if __name__ == "__main__":

@@ -43,6 +43,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 from src.worker.capacity import EpochWorkAccount
+from src.market.defaults import SERVER_KEEP_ALIVE_S
 
 MODELS_SCHEMA = "nps.models/1"
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -317,7 +318,8 @@ def main(argv: Optional[list[str]] = None) -> None:
     models = {name: OnnxModel(spec) for name, spec in cfg.models.items()}
     server = InferenceServer(models, p=args.p, epoch_s=args.epoch_s,
                              epoch_t0=args.epoch_t0)
-    uvicorn.run(server.app, host=args.host, port=args.port, log_level="warning")
+    uvicorn.run(server.app, host=args.host, port=args.port, log_level="warning",
+                timeout_keep_alive=SERVER_KEEP_ALIVE_S)
 
 
 if __name__ == "__main__":

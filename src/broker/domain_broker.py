@@ -91,6 +91,7 @@ from src.measurement.rtt import RttTable
 from src.measurement.traffic import Inbound, TrafficLog
 from src.pipeline.dag import Stage
 from src.workload.schedules import DynamicEvent, OfferedRequest
+from src.market.defaults import SERVER_KEEP_ALIVE_S
 
 log = logging.getLogger(__name__)
 
@@ -1802,7 +1803,8 @@ def config_from_args(argv=None, env: Mapping[str, str] = os.environ) -> tuple[Do
 def main(argv=None, env: Mapping[str, str] = os.environ) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg, port, host = config_from_args(argv, env)
-    uvicorn.run(DomainBroker(cfg).build_app(), host=host, port=port, log_level="info")
+    uvicorn.run(DomainBroker(cfg).build_app(), host=host, port=port, log_level="info",
+                timeout_keep_alive=SERVER_KEEP_ALIVE_S)
 
 
 __all__ = ["DomainBroker", "DomainConfig", "PeerHost", "LockedHost", "vm_of_label", "domain_of_vm", "route_of",

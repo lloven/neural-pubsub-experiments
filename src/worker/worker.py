@@ -29,6 +29,7 @@ from src.broker.route_dispatch import stage_assignment
 from src.inference.server import ModelsConfig, load_models_yaml
 from src.worker import backends
 from src.worker.capacity import ServiceEwma
+from src.market.defaults import SERVER_KEEP_ALIVE_S
 
 logger = logging.getLogger(__name__)
 
@@ -855,6 +856,7 @@ class Worker:
             host="0.0.0.0",
             port=self.config.port,
             log_level="info",
+            timeout_keep_alive=SERVER_KEEP_ALIVE_S,
         )
         server = uvicorn.Server(uv_config)
 

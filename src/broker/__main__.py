@@ -4,6 +4,7 @@ from src.broker.neural_broker import _parse_args, _make_config_from_args, Neural
 
 import logging
 import uvicorn
+from src.market.defaults import SERVER_KEEP_ALIVE_S
 
 if __name__ == "__main__":
     args = _parse_args()
@@ -21,4 +22,5 @@ if __name__ == "__main__":
         host=config.host,
         port=config.port,
         log_level=args.log_level.lower(),
+        timeout_keep_alive=SERVER_KEEP_ALIVE_S,
     )
