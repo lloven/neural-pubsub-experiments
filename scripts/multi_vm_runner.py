@@ -620,8 +620,8 @@ _RSYNC_EXCLUDES = [
 #: The S-2 bench writes deploy/capacity/<vm>.json ON the VM. Protected, not
 #: excluded (V13 ruling 1): --delete never removes the VM's files, and the
 #: committed laptop copies (the source of truth after fetch_capacity) are
-#: still delivered.
-_RSYNC_FILTERS = ["P deploy/capacity/***"]
+#: still delivered. The model files (deploy/models/, gitignored) likewise.
+_RSYNC_FILTERS = ["P deploy/capacity/***", "P deploy/models/***"]
 
 
 def _write_deploy_marker(dry_run: bool = False) -> str:

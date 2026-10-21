@@ -351,6 +351,8 @@ class TestCapacityFilesSurviveDeploys:
             assert "--delete" in argv
             i = argv.index("P deploy/capacity/***")
             assert argv[i - 1] == "--filter"
+            # the model files (gitignored, fetched per host by REPRODUCING.md) survive --delete too
+            assert argv[argv.index("P deploy/models/***") - 1] == "--filter"
             excluded = [argv[j + 1] for j, a in enumerate(argv) if a == "--exclude"]
             assert not any(e.strip("/*") in ("capacity", "deploy/capacity") for e in excluded), excluded
 
