@@ -61,6 +61,7 @@ class ModelSpec:
     sha256: str
     max_length: int = 512
     vocab_size: int = 30522
+    options: int = 4  # option-head models: candidate positions fed per pass
 
 
 @dataclass(frozen=True)
@@ -88,7 +89,8 @@ def load_models_yaml(path) -> ModelsConfig:
         models[name] = ModelSpec(
             name=name, path=str((path.parent / m["path"]).resolve()), sha256=sha,
             max_length=int(m.get("max_length", 512)),
-            vocab_size=int(m.get("vocab_size", 30522)))
+            vocab_size=int(m.get("vocab_size", 30522)),
+            options=int(m.get("options", 4)))
     stage_types = dict(doc.get("stage_types") or {})
     for st, name in stage_types.items():
         if name not in models:
@@ -135,7 +137,11 @@ class OnnxModel:
         self.sha256 = spec.sha256
         self.max_length = spec.max_length
         self.vocab_size = spec.vocab_size
+        self.options = spec.options
         self._inputs = [i.name for i in self.session.get_inputs()]
+        # The decision row: the first pooled (rank-2) output, e.g. sentence_embedding after token_embeddings.
+        outs = [len(o.shape) for o in self.session.get_outputs()]
+        self._out = outs.index(2) if 2 in outs else 0
 
     def run_pass(self, ids: np.ndarray) -> np.ndarray:
         """One forward pass over ``ids`` of shape (1, L); logits of the row."""
@@ -145,9 +151,12 @@ class OnnxModel:
                 feeds[name] = ids
             elif name == "attention_mask":
                 feeds[name] = np.ones_like(ids)
+            elif "option" in name:     # option head: evenly spaced token positions, all unmasked
+                pos = np.linspace(0, ids.shape[1] - 1, self.options).astype(np.int64)[None, :]
+                feeds[name] = pos if "position" in name else np.ones_like(pos)
             else:                      # token_type_ids and the like
                 feeds[name] = np.zeros_like(ids)
-        out = self.session.run(None, feeds)[0]
+        out = self.session.run(None, feeds)[self._out]
         return np.asarray(out, dtype=np.float64).reshape(-1, out.shape[-1])[0]
 
     def decide(self, n_tokens: int, seed: int) -> dict:

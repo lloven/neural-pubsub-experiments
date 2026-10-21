@@ -228,16 +228,86 @@ def test_unknown_model_is_a_404(tmp_path):
     assert asyncio.run(main()).status_code == 404
 
 
+def _save(graph, path: Path) -> str:
+    from onnx import helper
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+    model.ir_version = 9
+    onnx.save(model, str(path))
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def build_embedding_encoder(path: Path) -> str:
+    """verdict-small's signature: outputs token_embeddings (1, L, H) first, then sentence_embedding (1, H)."""
+    from onnx import TensorProto, helper, numpy_helper
+
+    emb = numpy_helper.from_array(
+        np.random.default_rng(1).standard_normal((VOCAB, HIDDEN)).astype(np.float32), "emb")
+    axes = numpy_helper.from_array(np.array([1], dtype=np.int64), "axes")
+    graph = helper.make_graph(
+        [helper.make_node("Gather", ["emb", "input_ids"], ["token_embeddings"]),
+         helper.make_node("ReduceMean", ["token_embeddings", "axes"], ["sentence_embedding"], keepdims=0)],
+        "embedding_encoder",
+        [helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, "seq"]),
+         helper.make_tensor_value_info("attention_mask", TensorProto.INT64, [1, "seq"])],
+        [helper.make_tensor_value_info("token_embeddings", TensorProto.FLOAT, [1, "seq", HIDDEN]),
+         helper.make_tensor_value_info("sentence_embedding", TensorProto.FLOAT, [1, HIDDEN])],
+        initializer=[emb, axes])
+    return _save(graph, path)
+
+
+def build_option_head(path: Path) -> str:
+    """WaterSheep's signature: option_positions and option_mask [1, options]; logits = positions x mask."""
+    from onnx import TensorProto, helper
+
+    graph = helper.make_graph(
+        [helper.make_node("Mul", ["option_positions", "option_mask"], ["pm"]),
+         helper.make_node("Cast", ["pm"], ["logits"], to=TensorProto.FLOAT)],
+        "option_head",
+        [helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, "seq"]),
+         helper.make_tensor_value_info("attention_mask", TensorProto.INT64, [1, "seq"]),
+         helper.make_tensor_value_info("option_positions", TensorProto.INT64, [1, "options"]),
+         helper.make_tensor_value_info("option_mask", TensorProto.INT64, [1, "options"])],
+        [helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, "options"])])
+    return _save(graph, path)
+
+
+def test_embedding_model_decides_on_the_pooled_output(tmp_path):
+    path = tmp_path / "emb.onnx"
+    sha = build_embedding_encoder(path)
+    model = srv.OnnxModel(srv.ModelSpec(name="emb", path=str(path), sha256=sha, max_length=64, vocab_size=VOCAB))
+    ids = srv.build_input_ids(3, 40, VOCAB)[None, :]
+    row = model.run_pass(ids)
+    emb = np.random.default_rng(1).standard_normal((VOCAB, HIDDEN)).astype(np.float32)
+    assert row == pytest.approx(emb[ids[0]].mean(axis=0), abs=1e-5)   # sentence_embedding, not token 0
+    out = model.decide(150, seed=3)
+    assert len(out["probs"]) == HIDDEN and np.isfinite(out["probs"]).all()
+
+
+@pytest.mark.parametrize("options", [None, 6])
+def test_option_inputs_get_spaced_positions_and_a_full_mask(tmp_path, options):
+    path = tmp_path / "opt.onnx"
+    sha = build_option_head(path)
+    kw = {} if options is None else {"options": options}
+    model = srv.OnnxModel(srv.ModelSpec(name="opt", path=str(path), sha256=sha, max_length=64,
+                                        vocab_size=VOCAB, **kw))
+    k = options or 4
+    row = model.run_pass(srv.build_input_ids(0, 50, VOCAB)[None, :])
+    assert list(row) == list(np.linspace(0, 49, k).astype(np.int64))  # evenly spaced, all unmasked
+    out = model.decide(150, seed=3)                                    # the last pass is 22 tokens
+    assert len(out["probs"]) == k and np.isfinite(out["probs"]).all()
+
+
 def test_models_yaml_round_trip(tmp_path):
     spec, real = tiny_spec(tmp_path)
     (tmp_path / "models.yaml").write_text(
         "schema: nps.models/1\n"
         "models:\n"
         f"  tiny: {{path: tiny.onnx, sha256: {real}, max_length: 64,"
-        f" vocab_size: {VOCAB}}}\n"
+        f" vocab_size: {VOCAB}, options: 7}}\n"
         "stage_types:\n  predict: tiny\n  detect: tiny\n")
     cfg = srv.load_models_yaml(tmp_path / "models.yaml")
     assert cfg.models["tiny"].sha256 == real
+    assert cfg.models["tiny"].options == 7
     assert Path(cfg.models["tiny"].path) == tmp_path / "tiny.onnx"  # relative to the file
     assert cfg.stage_types == {"predict": "tiny", "detect": "tiny"}
     assert cfg.sha256_for("detect") == real
@@ -257,7 +327,10 @@ def test_models_yaml_rejects_unknown_model_and_bad_sha(tmp_path):
 def test_committed_models_yaml_parses():
     root = Path(__file__).resolve().parents[1]
     cfg = srv.load_models_yaml(root / "deploy" / "models.yaml")
-    assert cfg.models == {} and cfg.stage_types == {}    # filled by the bench
+    assert set(cfg.models) == {"verdict-small", "watersheep"}
+    assert all(Path(m.path).parent == root / "deploy" / "models" for m in cfg.models.values())
+    assert cfg.models["watersheep"].options == 4 and cfg.models["verdict-small"].vocab_size == 250037
+    assert cfg.stage_types == {}                         # assigned by the bench
 
 
 def test_default_bind_is_loopback():
