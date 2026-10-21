@@ -82,6 +82,8 @@ def plan(request, view: EpochView, prices: Mapping[str, Mapping[str, float]], re
         need = (lambda v: table[v][stage_key(stage, tpd)]) if model else (lambda v: 0.0)
 
         def fits(d: str) -> bool:
+            if d in view.excluded:
+                return False
             return not model or any(residual_s.get(v, 0.0) - added[v] >= need(v) - 1e-12 for v in domain_vms(d, topology))
 
         def handoff(d: str) -> float:

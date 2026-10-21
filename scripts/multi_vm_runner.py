@@ -1361,6 +1361,10 @@ def run_single(
     flags = Flags.from_env(extra_env)
     # v2 knobs (V4c ruling 5): the HBA consensus seed defaults to the run's seed, CBBA's to the broker's defaults.
     knobs = {}
+    centralised = placement_mode in ("b1_v2", "rr_global", "b1_continuous")
+    if v2 or centralised:  # the stale-peer rule, the same for every arm
+        from src.market.defaults import DEFAULT_STALE_PEER_EPOCHS
+        knobs["STALE_PEER_EPOCHS"] = extra_env.setdefault("STALE_PEER_EPOCHS", str(DEFAULT_STALE_PEER_EPOCHS))
     if v2:
         from src.market.defaults import DEFAULT_MAX_FACTOR, DEFAULT_MAX_ROUNDS
         for k, v in (("HBA_SEED", str(seed)), ("CBBA_PARALLELISM", "1.0"), ("CBBA_MAX_ROUNDS", str(DEFAULT_MAX_ROUNDS)),
@@ -1368,7 +1372,6 @@ def run_single(
             knobs[k] = extra_env.setdefault(k, v)
     # Centralised arms (B1-v2, rr-global): the v2 edge generators post to vm1's broker, which writes its decisions
     # in the v2 epoch-log schema into the run directory (12-PLAN BINDING ruling 1, gate V-9).
-    centralised = placement_mode in ("b1_v2", "rr_global", "b1_continuous")
     # SL is outside P1's proved region: labelled in the run id (hence the CSV name) and both records.
     outside = flags.arm in ("SL", "SL2")
     if outside and "outside-region" not in run_id:

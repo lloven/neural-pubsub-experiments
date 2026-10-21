@@ -143,6 +143,7 @@ class EpochRecord:
     control: dict = field(default_factory=dict)
     # 12-PLAN ruling 1: the epochs skipped just before this tick (an overrun tick's missed epochs). Empty on older logs.
     skipped_epochs: list[int] = field(default_factory=list)
+    stale_peers: list[str] = field(default_factory=list)  # peers (central arms: VMs) excluded as stale this epoch
     # G-c (planning/16 section 2 item 5): every change to the host's ledger O_v since the previous tick, in order,
     # each with its host-clock time: commit (stage id -> [vm, mean seconds]), complete, revoke, uncommit, release.
     ledger: list[dict] = field(default_factory=list)

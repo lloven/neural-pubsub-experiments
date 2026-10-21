@@ -483,3 +483,10 @@ def test_run_fetches_inference_metrics_before_teardown(tmp_path, monkeypatch, n_
     monkeypatch.setattr(m, "fetch_inference_metrics", lambda run_dir, **k: order.append(("fetch", run_dir.name)))
     _run_of(tmp_path, monkeypatch)
     assert order == [("fetch", "DEP_seed-4")]
+
+
+def test_stale_peer_epochs_reaches_the_brokers_and_flags_json(tmp_path, monkeypatch, n_w):
+    flags, env = _flags_of_run(tmp_path, monkeypatch, None)
+    assert flags["STALE_PEER_EPOCHS"] == env["STALE_PEER_EPOCHS"] == "2"
+    flags, env = _flags_of_run(tmp_path / "b", monkeypatch, {"STALE_PEER_EPOCHS": "3"})
+    assert flags["STALE_PEER_EPOCHS"] == env["STALE_PEER_EPOCHS"] == "3"

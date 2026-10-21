@@ -686,6 +686,8 @@ class NeuralBroker:
             raise HTTPException(status_code=422, detail=f"unknown origin {request.origin!r}")
         async with self._workers_lock:
             self._central_log.tick(self._central_log.clock.now_index())
+            self.central.refresh_stale(time.time())  # the stale-peer rule, as of this admission
+            self._central_log.note_stale()
             pipeline_id = str(uuid.uuid4())
             vm_plan, why = self.central.place(pipeline_id, dag, request, name=name)
             placement = self._pick_workers(vm_plan) if vm_plan is not None else None
@@ -780,12 +782,30 @@ class NeuralBroker:
         self._http_client.event_hooks["response"].append(on_response)
 
     async def _central_tick_loop(self) -> None:
-        """Snapshot every epoch at its tick, arrivals or not (the replay needs each epoch's residuals)."""
+        """Snapshot every epoch at its tick, arrivals or not (the replay needs each epoch's residuals); ask every
+        VM's workers for /health each epoch (the stale-peer rule's liveness), never waiting on them."""
         log = self._central_log
+        probe = None
         while True:
             k = log.clock.now_index() + 1
             await asyncio.sleep(max(0.0, log.clock.start(k) - time.time()))
             log.tick(k)
+            if probe is None or probe.done():
+                probe = asyncio.get_running_loop().create_task(self._probe_vms())
+
+    async def _probe_vms(self, now: float | None = None) -> None:
+        """One /health per registered worker, bounded by Delta / 2; an answer marks its VM seen (``vmN`` = label dN)."""
+        cap = min(2.0, self._central_log.clock.delta_s / 2)
+
+        async def one(w):
+            try:
+                r = await self._http_client.get(f"{w.url.rstrip('/')}/health", timeout=cap)
+                r.raise_for_status()
+            except Exception:  # noqa: BLE001 - a silent VM is what the rule detects
+                return
+            self.central.seen(f"vm{w.domain_id[1:]}", time.time() if now is None else now)
+
+        await asyncio.gather(*(one(w) for w in list(self._workers.values())))
 
     async def submit_v2(self, body: dict) -> dict:
         """``POST /v2/submit`` on a centralised arm: a v2 edge generator's request (origin, value, deadline, tag)
@@ -2162,6 +2182,8 @@ class NeuralBroker:
                     return {"status": "unknown_pipeline", "pipeline_id": req.pipeline_id}
 
                 # a failed stage leaves O_v with its pipeline's release; a skipped one (direct) left it at its revoke
+                if self.central is not None and req.node_id in self._workers:  # a report: its VM is alive
+                    self.central.seen(f"vm{self._workers[req.node_id].domain_id[1:]}", t_received)
                 if self.central is not None and not req.skipped:
                     if req.success:
                         self.central.done(req.pipeline_id, req.stage_id)
