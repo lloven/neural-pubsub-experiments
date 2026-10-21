@@ -416,3 +416,23 @@ def test_stage_wrapper_builds_the_kappa_rows_at_the_drivers_epoch_s(tmp_path):
     rows = mx.read_matrix(tmp_path / "kappa.csv")
     assert [(r["kappa"], r["delta"]) for r in rows] == [(2.0, 1.5), (4.0, 1.5)]
     assert "kappa 4 (per row)" in out.stdout  # the operations log records the kappa the rows ran at
+
+
+def test_tuning_and_pilot_rows_must_match_the_drivers_epoch_s(tmp_path):
+    tuned = {"posted_cap": 10.0, "posted_onset": 0.0, "cbba_parallelism": 1.0}
+    for stage, rows in (("tuning", mx.build_tuning()), ("pilot", mx.apply_tuned(mx.build_stage("pilot"), tuned))):
+        ts.check_stage_rows(stage, rows, epoch_s=2.0)
+        with pytest.raises(SystemExit, match="Delta"):
+            ts.check_stage_rows(stage, rows, epoch_s=1.5)
+
+
+def test_stage_wrapper_builds_tuning_rows_at_the_drivers_epoch_s(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    env = {**os.environ, "PYTHON": sys.executable, "NPS_LOG_DIR": str(tmp_path), "NPS_STAGE_DIR": str(tmp_path)}
+    subprocess.run(["bash", str(ts.ROOT / "scripts" / "testbed_stage.sh"), "tuning", "--select", "seed == 11", "--kappa", "4",
+                    "--lam-star", "7.4", "--epoch-s", "1.5", "--tokens-per-demand", "3615", "--dry-run"],
+                   cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert {r["delta"] for r in mx.read_matrix(tmp_path / "tuning.csv")} == {1.5}

@@ -72,9 +72,9 @@ def core0_warnings(doc) -> list[str]:
 
 
 def check_stage_rows(stage: str, rows, epoch_s: float) -> None:
-    """Knee rows run at their own Delta (the fixed-point rerun has its own rows); the pilot runs at the tuned
+    """Knee rows run at their own Delta (the fixed-point rerun has its own rows), as every kappa, tuning and pilot row at --epoch-s; the pilot runs at the tuned
     posted cap, onset and CBBA parallelism (ruling R4)."""
-    if stage in ("knee", "kappa") and any(abs(r["delta"] - epoch_s) > 1e-9 for r in rows):
+    if stage in ("knee", "kappa", "tuning", "pilot") and any(abs(r["delta"] - epoch_s) > 1e-9 for r in rows):
         raise SystemExit(f"{stage} rows are at Delta {sorted({r['delta'] for r in rows})} s, --epoch-s is {epoch_s}")
     if stage == "pilot" and any(r[k] is None for r in rows for k in ("cap", "onset", "parallelism")):
         raise SystemExit("pilot rows lack the tuned values: build them with --tuned deploy/tuned.yaml")
