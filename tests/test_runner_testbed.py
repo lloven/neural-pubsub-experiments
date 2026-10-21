@@ -188,3 +188,16 @@ def test_run_records_core0_utilisation_per_vm(tmp_path, monkeypatch):
                  session="S", arm="DEP", v2=True, run_id="R")
     doc = json.loads((m.RESULTS_BASE / "v2" / "R" / "core0.json").read_text())
     assert set(doc) == {v.name for v in m.VMS} and all(0 < x <= 1 for x in doc.values())
+
+
+def test_stale_run_dirs_are_set_aside_on_every_vm_before_a_run(monkeypatch):
+    """A rerun of a run id must start empty on every VM: the first testbed smoke's
+    directories on vm2/vm3 made the next HBA run append to old epoch logs."""
+    import scripts.multi_vm_runner as r
+    calls = []
+    monkeypatch.setattr(r, "_exec", lambda vm, cmd, **kw: calls.append((vm.name, cmd)) or "")
+    r.set_aside_stale_run_dirs("v2", "RUN_X_seed-1")
+    assert [vm for vm, _ in calls] == [vm.name for vm in r.VMS]
+    for _, cmd in calls:
+        assert "results/v2/RUN_X_seed-1" in cmd and "results/v2/.stale/RUN_X_seed-1-" in cmd
+        assert cmd.startswith(f"cd {r.REMOTE_PROJECT_DIR} && if [ -e results/v2/RUN_X_seed-1 ]")

@@ -477,6 +477,18 @@ LOCK_OWNER = "NPS-v2"
 BAND = range(8080, 8093)
 
 
+def set_aside_stale_run_dirs(results_subdir: str, run_id: str, dry_run: bool = False) -> None:
+    """Move an earlier copy of *run_id*'s directory aside on every VM, so a rerun starts empty.
+
+    Brokers and generators append to their logs, so a leftover directory on any VM
+    silently merges two runs (the first testbed smoke's HBA rerun on vm2 and vm3).
+    """
+    d = f"results/{results_subdir}/{run_id}"
+    for vm in VMS:
+        _exec(vm, f"cd {REMOTE_PROJECT_DIR} && if [ -e {d} ]; then mkdir -p results/{results_subdir}/.stale && "
+                  f"mv {d} results/{results_subdir}/.stale/{run_id}-$(date +%s); fi", dry_run=dry_run)
+
+
 def assert_cluster_idle(vm: VMConfig, session: str, dry_run: bool = False) -> None:
     """Refuse to start while anyone else, or a run of ours, uses *vm* (G-6).
 
@@ -1388,6 +1400,8 @@ def run_single(
     extra_env.setdefault("EPOCH_T0", str(int(time.time())))
     if centralised:
         extra_env.update(EPOCH_LOG_DIR=f"/results/{results_subdir}/{run_id}", RUN_ID=run_id)
+    if not dry_run:
+        set_aside_stale_run_dirs(results_subdir, run_id)
     run_dir = RESULTS_BASE / results_subdir / run_id
     manifest = {"run_id": run_id, "config": config, "seed": seed, "arm": arm,
                 "placement_mode": placement_mode, "governance_config": governance_config,
