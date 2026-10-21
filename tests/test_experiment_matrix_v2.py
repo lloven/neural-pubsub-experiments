@@ -23,11 +23,12 @@ def test_right_sized_counts_and_hours_match_plan():
     s = mx.summary(rows)
     assert (s["testbed_runs"], s["with_reserve"]) == (638, 702)
     assert s["run_hours"] == pytest.approx(168.5, abs=0.05)
-    assert s["fixed_hours"] == pytest.approx(9.7)
-    assert s["total_hours"] == pytest.approx(178.2, abs=0.05)
-    assert (s["without_hba"]["with_reserve"], round(s["without_hba"]["total_hours"], 1)) == (669, 170.3)
+    # fixed costs 9.7 h + 2.12 h: the pilot is 18 full runs (orchestrator ruling R1), not 9
+    assert s["fixed_hours"] == pytest.approx(11.82)
+    assert s["total_hours"] == pytest.approx(180.3, abs=0.05)
+    assert (s["without_hba"]["with_reserve"], round(s["without_hba"]["total_hours"], 1)) == (669, 172.4)
     full = mx.summary(mx.build("full"))
-    assert (full["testbed_runs"], full["with_reserve"], round(full["total_hours"], 1)) == (1152, 1268, 314.0)
+    assert (full["testbed_runs"], full["with_reserve"], round(full["total_hours"], 1)) == (1152, 1268, 316.1)
     assert len({r["run_id"] for r in rows}) == len(rows)  # run ids are unique
 
 
@@ -103,7 +104,7 @@ def test_b1_continuous_only_in_e_c(variant):
         assert len(b1c) == 20 and {r["rho"] for r in b1c} == {0.8, 1.3}
     if variant == "right-sized":
         s = mx.summary(rows)
-        assert (s["testbed_runs"], s["with_reserve"], round(s["total_hours"], 1)) == (638, 702, 178.2)
+        assert (s["testbed_runs"], s["with_reserve"], round(s["total_hours"], 1)) == (638, 702, 180.3)  # pilot ruling R1
 
 
 @pytest.mark.parametrize("variant", ("right-sized", "full"))

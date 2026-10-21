@@ -12,6 +12,8 @@
 x-worker-common: &worker-common
   image: neural-pubsub:latest
   network_mode: host
+  # Control core (ruling R5): every non-inference container on core 0, the inference server on the bench's cpuset.
+  cpuset: "0"
   volumes:
     # deploy/capacity/<vm>.json (service curve) and deploy/models.yaml.
     - ./:/app/deploy:ro
@@ -63,6 +65,7 @@ services:
   broker:
     image: neural-pubsub:latest
     network_mode: host
+    cpuset: "0"
     ulimits:
       # /execute holds a connection for the whole downstream chain, so every
       # in-flight stage costs an fd. With 48 workers, a 200-connection outbound
@@ -105,6 +108,9 @@ services:
       # Centralised arms: the run directory their v2 epoch log goes to, and the run id (V-9).
       - EPOCH_LOG_DIR=${EPOCH_LOG_DIR:-}
       - RUN_ID=${RUN_ID:-}
+      # The centralised placer's service table (b1_v2.placer_from_env): the run's tokens per demand and light rate.
+      - WORKER_INFERENCE_TOKENS_PER_DEMAND=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}
+      - WORKER_LIGHT_MS_PER_DEMAND=${WORKER_LIGHT_MS_PER_DEMAND:-100.0}
       - ALLOCATOR=${ALLOCATOR:-}
       - FEDERATION=${FEDERATION:-}
       - RESERVATION_LEDGER=${RESERVATION_LEDGER:-}
