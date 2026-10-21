@@ -53,3 +53,4 @@ scripts/multi_vm_config_local.py
 
 # Model files (fetched per host, pinned in deploy/models.yaml)
 deploy/models/
+!tests/fixtures/**/*.csv
