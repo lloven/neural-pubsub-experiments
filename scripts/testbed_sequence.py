@@ -320,6 +320,11 @@ def run_stage(stage: str, rows, *, lam_star, kappa, epoch_s: float, tokens_per_d
         log(f"{stage} done: {len(todo)} runs, every gate passed")
     except BaseException as e:
         log(f"{stage} STOPPED: {e!r}")
+        if not isinstance(e, StageStopped):  # run_single leaves the containers up when it raises mid-run
+            try:
+                m.stop_cluster(dry_run=dry_run)
+            except Exception as down:  # noqa: BLE001 - the lock is still released below
+                log(f"{stage} teardown after the stop failed: {down!r}; run multi_vm_runner --stop by hand")
         raise
     finally:
         for vm in m.VMS:

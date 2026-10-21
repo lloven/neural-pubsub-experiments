@@ -227,3 +227,17 @@ raise SystemExit(ts.main(["run", "--stage", "knee", "--matrix", {str(tmp_path / 
     out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True)
     assert out.returncode == 0, out.stderr[-2000:]
     assert "[dry-run] gate:" in out.stdout and "2/2 start" in out.stdout
+
+
+def test_a_run_that_raises_tears_the_cluster_down_and_releases_the_lock(cluster, tmp_path, monkeypatch):
+    """run_single leaves the containers up when it raises mid-run; the stage leaves none (V-12)."""
+    stops = []
+    monkeypatch.setattr(m, "stop_cluster", lambda **k: stops.append(k))
+
+    def boom(r, **k):
+        raise RuntimeError("federation refused")
+
+    monkeypatch.setattr(m, "run_row", boom)
+    with pytest.raises(RuntimeError, match="federation"):
+        _stage(tmp_path, mx.build_stage("knee")[:2], gate=lambda d: {"ok": True, "failures": []})
+    assert len(stops) == 1 and sum(c[0] == "unlock" for c in cluster.calls) == len(m.VMS)
