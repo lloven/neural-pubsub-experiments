@@ -382,15 +382,15 @@ def inject_partition(
     """
     if delay_s > 0 and not dry_run:
         time.sleep(delay_s)
-    cuts = [(vm, [p.ip for p in side_b]) for vm in side_a] \
-        + [(vm, [p.ip for p in side_a]) for vm in side_b]
+    cuts = [(vm, side_b) for vm in side_a] + [(vm, side_a) for vm in side_b]
     events = []
     try:
-        for vm, peers in cuts:
+        for vm, other in cuts:
+            peers = [p.ip for p in other]
             if dry_run:
                 logger.info("[DRY RUN] tc agent %s /isolate %s", vm.name, peers)
                 continue
-            events.append({"t": time.time(), "vm": vm.name, "isolate": peers,
+            events.append({"t": time.time(), "vm": vm.name, "isolate": peers, "peer_vms": [p.name for p in other],
                            "readback": _agent_post(vm, "/isolate", {"peer_ips": peers})})
         if not dry_run:
             time.sleep(duration_s)
@@ -1468,10 +1468,17 @@ def run_single(
                 import threading
 
                 def _inject():
+                    import json
+                    rec = {"t_start": time.time()}
                     try:
-                        failure_fn()
+                        out = failure_fn()
+                        rec["events"] = out if isinstance(out, list) else []
                     except BaseException as e:          # noqa: BLE001
                         failure_errors.append(e)
+                    finally:  # the gates' fault window (cut and heal times), whatever the injector did
+                        rec["t_end"] = time.time()
+                        run_dir.mkdir(parents=True, exist_ok=True)
+                        (run_dir / "faults.json").write_text(json.dumps(rec, indent=1, default=str))
                 injector = threading.Thread(target=_inject, daemon=True)
                 injector.start()
 

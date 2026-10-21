@@ -65,3 +65,33 @@ def test_failure_thread_error_fails_the_run(monkeypatch, tmp_path):
         m.run_single(config="t", seed=1, placement_mode="market", governance_config="all",
                      warmup_s=0, measurement_s=0, workload_env={"ARRIVAL_RATE": "1"},
                      failure_fn=boom, wan_emulation=False, run_id="r", session="NPS-test")
+
+
+def test_partition_events_name_the_peer_vms(monkeypatch):
+    """The gate maps a cut to its domain pairs: each isolate event names the VMs it cut off, not only their IPs."""
+    from scripts import multi_vm_runner as m
+    monkeypatch.setattr(m, "_agent_post", lambda vm, path, body=None, **k: {"ok": path})
+    ev = m.inject_partition([m.VMS[0]], [m.VMS[2], m.VMS[3]], delay_s=0, duration_s=0)
+    iso = [e for e in ev if "isolate" in e]
+    assert {e["vm"]: e["peer_vms"] for e in iso} == {"vm1": ["vm3", "vm4"], "vm3": ["vm1"], "vm4": ["vm1"]}
+    assert sum("heal" in e for e in ev) == 3
+
+
+def test_run_records_the_fault_times_in_faults_json(monkeypatch, tmp_path):
+    """The gates exempt a cut pair only inside the recorded fault window, so the run writes it: the injector's
+    start and end and its events (a partition's cut and heal times per VM)."""
+    import json
+
+    from scripts import multi_vm_runner as m
+    for f in ("start_cluster", "stop_cluster", "collect_results"):
+        monkeypatch.setattr(m, f, lambda *a, **k: None)
+    monkeypatch.setattr(m, "wait_for_federation", lambda **k: True)
+    monkeypatch.setattr(m, "_exec", lambda *a, **k: "")
+    monkeypatch.setattr(m, "verify_host_flags", lambda *a, **k: None)
+    monkeypatch.setattr(m, "RESULTS_BASE", tmp_path)
+    events = [{"t": 10.0, "vm": "vm1", "isolate": ["ip3"], "peer_vms": ["vm3"]}, {"t": 70.0, "vm": "vm1", "heal": True}]
+    m.run_single(config="t", seed=1, placement_mode="market", governance_config="all", warmup_s=0, measurement_s=0,
+                 workload_env={"ARRIVAL_RATE": "1"}, failure_fn=lambda: events, wan_emulation=False, run_id="r",
+                 session="NPS-test", results_subdir="v2")
+    rec = json.loads((tmp_path / "v2" / "r" / "faults.json").read_text())
+    assert rec["events"] == events and rec["t_start"] <= rec["t_end"]
