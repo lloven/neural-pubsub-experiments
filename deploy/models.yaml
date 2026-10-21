@@ -3,10 +3,10 @@
 # refuses a file whose sha256 differs) and by the workers (stage type -> model,
 # and the sha256 every decide response must carry).
 #
-# The candidates are each model's own published int8 ONNX file, pinned by
-# sha256 and fetched into deploy/models/ (gitignored; see REPRODUCING.md).
-# stage_types stays empty until the bench (scripts/calibrate_inference.py)
-# assigns them; the brokers, workers and generator need it filled.
+# The model is its own published int8 ONNX file, pinned by sha256 and fetched
+# into deploy/models/ (gitignored; see REPRODUCING.md). The bench
+# (scripts/calibrate_inference.py) ranked the candidates on every VM and chose
+# this one; it serves every decision stage type.
 #
 # schema: nps.models/1
 # models:
@@ -27,11 +27,11 @@ models:
     max_length: 512
     vocab_size: 250037
     source: https://huggingface.co/Manav2op/verdict-small
-  watersheep:
-    path: models/watersheep.int8.onnx
-    sha256: 160ae91868f919ae0ddc6d1bd509b17d93194102aa33a466095469fbf04dc25b
-    max_length: 512
-    vocab_size: 50368
-    options: 4
-    source: https://huggingface.co/samratduttaofficial/WaterSheep
-stage_types: {}
+stage_types:
+  aggregate: verdict-small
+  detect: verdict-small
+  feature_extract: verdict-small
+  fuse: verdict-small
+  predict: verdict-small
+  preprocess: verdict-small
+  report: verdict-small

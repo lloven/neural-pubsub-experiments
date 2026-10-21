@@ -327,10 +327,11 @@ def test_models_yaml_rejects_unknown_model_and_bad_sha(tmp_path):
 def test_committed_models_yaml_parses():
     root = Path(__file__).resolve().parents[1]
     cfg = srv.load_models_yaml(root / "deploy" / "models.yaml")
-    assert set(cfg.models) == {"verdict-small", "watersheep"}
-    assert all(Path(m.path).parent == root / "deploy" / "models" for m in cfg.models.values())
-    assert cfg.models["watersheep"].options == 4 and cfg.models["verdict-small"].vocab_size == 250037
-    assert cfg.stage_types == {}                         # assigned by the bench
+    assert set(cfg.models) == {"verdict-small"}         # the bench's choice on every VM
+    assert Path(cfg.models["verdict-small"].path) == root / "deploy" / "models" / "verdict-small.int8.onnx"
+    assert cfg.models["verdict-small"].vocab_size == 250037
+    assert cfg.stage_types == {st: "verdict-small" for st in (
+        "aggregate", "detect", "feature_extract", "fuse", "predict", "preprocess", "report")}
 
 
 def test_default_bind_is_loopback():
