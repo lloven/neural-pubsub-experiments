@@ -191,7 +191,7 @@ def outcomes(requests, deadlines_ms, completes, t_measure: float) -> dict:
 
 def e1_saturated_share(records, k0: int, domain: str = "E1"):
     """Share of measured epochs whose *domain* tick line exports zero on every block (12-PLAN S-1 ruling)."""
-    lines = [r for r in records if r.domain == domain and r.epoch >= k0]
+    lines = [r for r in records if r.domain == domain and r.epoch >= k0 and r.export]  # central arms export nothing: n/a
     return sum(not any(r.export.values()) for r in lines) / len(lines) if lines else None
 
 

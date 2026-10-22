@@ -71,6 +71,13 @@ def test_e1_saturation_share_is_the_measured_epochs_with_nothing_exported():
     assert ts.e1_saturated_share([], k0=0) is None
 
 
+def test_e1_saturation_is_not_applicable_where_no_export_is_logged():
+    """The centralised arms' E1 lines carry no Export at all (empty, not zero), which read as 'saturated in
+    every epoch' in the pilot; saturation is defined on the blocks a domain exports."""
+    recs = [SimpleNamespace(domain="E1", epoch=k, export={}) for k in range(5)]
+    assert ts.e1_saturated_share(recs, k0=1) is None
+
+
 def test_seeds_needed_follows_the_08_formula():
     assert ts.n_required(71.4, 70.7) == 10   # (2.80 x 71.4 / 70.7)^2 + 2 = 9.996: 08b's n = 10 at 70.7 ms
     assert ts.n_required(71.4, 115.5) == 5
