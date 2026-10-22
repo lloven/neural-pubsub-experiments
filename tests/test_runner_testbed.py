@@ -211,3 +211,18 @@ def test_stale_run_dirs_are_set_aside_on_every_vm_before_a_run(monkeypatch):
     for _, cmd in calls:
         assert "results/v2/RUN_X_seed-1" in cmd and "results/v2/.stale/RUN_X_seed-1-" in cmd
         assert cmd.startswith(f"cd {r.REMOTE_PROJECT_DIR} && if [ -e results/v2/RUN_X_seed-1 ]")
+
+
+def test_worker_kill_rows_check_their_targets_when_the_kill_fires_not_before_the_cluster_exists(monkeypatch):
+    """The campaign dry run stopped on an E-F kill row: the target check ran while building the injector, before
+    compose created the run's workers, so every real kill row would have stopped too. The check belongs at fire
+    time; kill_and_verify then verifies each kill."""
+    import scripts.multi_vm_runner as r
+    from scripts import run_ablation as ra
+    checked, killed = [], []
+    monkeypatch.setattr(r, "assert_containers_exist", lambda vm, names, dry_run=False: checked.append((vm.name, names)))
+    monkeypatch.setattr(ra, "kill_and_verify", lambda scen, run_dir=None: killed.append(scen) or {})
+    fn = r._matrix_failure_fn({"fault": "kill_quarter", "arm": "DEP"}, "RUN_K")
+    assert checked == [] and killed == []
+    fn()
+    assert checked and len(killed) == 1

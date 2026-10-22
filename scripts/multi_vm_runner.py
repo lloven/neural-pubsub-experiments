@@ -1667,9 +1667,11 @@ def _matrix_failure_fn(row: dict, run_id: str):
     if row["fault"] in ("kill_quarter", "kill_half"):
         from scripts import run_ablation as ra
         scen = {**ra.SCENARIOS[row["fault"].replace("_", "-")], "failure_delay_s": 0}
-        for i, names in ra.kill_targets(scen):  # the treatment must be applicable before the run starts
-            assert_containers_exist(VMS[i], names)
-        return partial(ra.kill_and_verify, scen, run_dir=RESULTS_BASE / MATRIX_SUBDIR / run_id)
+        def fire():  # compose creates the run's workers, so the targets exist only once the cluster is up
+            for i, names in ra.kill_targets(scen):
+                assert_containers_exist(VMS[i], names)
+            return ra.kill_and_verify(scen, run_dir=RESULTS_BASE / MATRIX_SUBDIR / run_id)
+        return fire
     return None
 
 
