@@ -98,7 +98,8 @@ def cluster(monkeypatch, tmp_path):
             raise RuntimeError(f"{vm.name} is in use: lock {seen.lock_owner}")
 
     monkeypatch.setattr(m, "assert_cluster_idle", idle)
-    monkeypatch.setattr(m, "write_lock", lambda vm, s, end, dry_run=False: seen.calls.append(("lock", vm.name, s)))
+    monkeypatch.setattr(m, "write_lock", lambda vm, s, end, dry_run=False, start=None:
+                        seen.calls.append(("lock", vm.name, s, end, start)))
     monkeypatch.setattr(m, "remove_lock", lambda vm, s, dry_run=False: seen.calls.append(("unlock", vm.name, s)))
 
     def run_row(r, **k):
@@ -128,7 +129,8 @@ def test_stage_holds_one_lock_runs_every_row_and_releases(cluster, tmp_path):
     assert {k["tokens_per_demand"] for _, k in cluster.runs} == {3000.0} and {k["epoch_s"] for _, k in cluster.runs} == {2.0}
     locks = [c for c in cluster.calls if c[0] == "lock"]
     unlocks = [c for c in cluster.calls if c[0] == "unlock"]
-    assert len(locks) == len(unlocks) == len(m.VMS)
+    assert len(locks) == len(rows) * len(m.VMS) and len(unlocks) == len(m.VMS)  # taken, refreshed between runs
+    assert len({c[2] for c in locks}) == 1  # one session's lock throughout
     assert cluster.calls.index(locks[-1]) < cluster.calls.index(unlocks[0])
     log = opslog.read_text()
     assert log.count("\n") == 2 + len(rows) and "knee start" in log and "knee done" in log
@@ -276,7 +278,7 @@ def test_knee_reports_g_b_and_g_d_without_stopping_other_stages_stop():
     fails = ["G-b vm1/detect realised mean 0.3 s > 1.1 x recipe", "G-d vm2 epoch 4 idle while queued 0.2 s"]
     assert ts.blocking_failures("knee", fails) == []
     assert ts.blocking_failures("knee", fails + ["G-c E1 epoch 3"]) == ["G-c E1 epoch 3"]
-    for stage in ("smoke", "tuning", "pilot"):
+    for stage in ("smoke", "tuning", "pilot", "campaign"):
         assert ts.blocking_failures(stage, fails) == fails
 
 
@@ -443,3 +445,77 @@ def test_stage_wrapper_builds_tuning_rows_at_the_drivers_epoch_s(tmp_path):
                     "--lam-star", "7.4", "--epoch-s", "1.5", "--tokens-per-demand", "3615", "--dry-run"],
                    cwd=tmp_path, env=env, capture_output=True, text=True)
     assert {r["delta"] for r in mx.read_matrix(tmp_path / "tuning.csv")} == {1.5}
+
+
+# ------------------------------------------------------------------ the campaign stage (about 150 h on one lock)
+
+
+def test_long_stage_refreshes_the_lock_end_from_the_measured_pace_and_logs_hours_left(cluster, tmp_path, monkeypatch):
+    rows = mx.build_campaign(delta=2.0)[:4]
+    clock = iter(range(0, 10 ** 6, 30))  # every time.time() call advances 30 s
+    monkeypatch.setattr(ts.time, "time", lambda: float(next(clock)))
+    opslog, _ = _stage(tmp_path, rows, gate=lambda d: {"ok": True, "failures": []})
+    locks = [c for c in cluster.calls if c[0] == "lock"]
+    by_write = [locks[i] for i in range(0, len(locks), len(m.VMS))]
+    assert len(by_write) == len(rows)  # taken once, refreshed after each of the first three runs
+    starts = {c[4] for c in locks}
+    assert len(starts) == 1 and None not in starts  # the lock keeps its original start
+    ends = [c[3] for c in by_write]
+    assert ends[0] - starts.pop() >= 60 * 1.5 * sum(r["minutes"] for r in rows)  # the whole stage, with margin
+    assert ends[1] < ends[0]  # runs here take seconds: the measured pace replaces the 1.5 x plan margin
+    runs = [x for x in opslog.read_text().splitlines() if "gates PASS" in x]
+    assert len(runs) == len(rows) and all(" h left" in x and "lock to " in x for x in runs)
+
+
+def test_campaign_rows_must_be_tuned_evaluation_rows_at_the_drivers_delta():
+    rows = mx.build_campaign(delta=1.5)
+    with pytest.raises(SystemExit, match="tuned"):
+        ts.check_stage_rows("campaign", rows, epoch_s=1.5)
+    tuned = mx.apply_tuned(rows, {"posted_cap": 20.0, "posted_onset": 0.0, "cbba_parallelism": 64.0})
+    ts.check_stage_rows("campaign", tuned, epoch_s=1.5)
+    with pytest.raises(SystemExit, match="Delta"):
+        ts.check_stage_rows("campaign", tuned, epoch_s=2.0)
+    with pytest.raises(SystemExit, match="seed"):
+        ts.check_stage_rows("campaign", tuned[:1] + [{**tuned[1], "seed": 2}], epoch_s=1.5)
+
+
+def test_campaign_analysis_counts_completed_and_passing_runs_per_cell_and_hours_left(tmp_path):
+    rows = [r for r in mx.build_campaign(delta=1.5) if r["experiment"] == "E-A" and r["arm"] == "DEP"
+            and r["workload"] == "W0" and r["rho"] == 1.3]
+    tight = sorted((r for r in rows if r["deadline"] == "tight"), key=lambda r: r["seed"])
+    relaxed = [r for r in rows if r["deadline"] == "relaxed"]
+    assert len(tight) == len(relaxed) == 10
+    for r in tight[:3]:
+        _gates(tmp_path, r, status="completed")
+    _gates(tmp_path, tight[3], status="completed", ok=False, failures=["G-c E1 epoch 3"])
+    lines = []
+    dec = ts.analyze_campaign(rows, tmp_path, out=lines.append)
+    t = dec["cells"][("E-A", "DEP", "W0@1.3", "tight")]
+    assert (t["planned"], t["completed"], t["passing"]) == (10, 4, 3)
+    assert dec["cells"][("E-A", "DEP", "W0@1.3", "relaxed")] == {"planned": 10, "completed": 0, "passing": 0,
+                                                                 "hours_left": pytest.approx(10 * 15.0 / 60)}
+    assert t["hours_left"] == pytest.approx(7 * 15.0 / 60)  # the measured minutes per run (15 in _gates)
+    assert dec["passing"] == 3 and dec["planned"] == 20 and dec["hours_left"] == pytest.approx(17 * 15.0 / 60)
+    assert any("E-A DEP W0@1.3 tight" in x and "3/10" in x for x in lines)
+
+
+def test_stage_wrapper_builds_the_campaign_once_and_forwards_the_driver_arguments(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    (tmp_path / "tuned.yaml").write_text("posted_cap: 20.0\nposted_onset: 0.0\ncbba_parallelism: 64.0\n")
+    (tmp_path / "kappa.yaml").write_text("kappa: 4.0\n")
+    env = {**os.environ, "PYTHON": sys.executable, "NPS_LOG_DIR": str(tmp_path), "NPS_STAGE_DIR": str(tmp_path),
+           "NPS_TUNED": str(tmp_path / "tuned.yaml"), "NPS_KAPPA": str(tmp_path / "kappa.yaml")}
+    cmd = ["bash", str(ts.ROOT / "scripts" / "testbed_stage.sh"), "campaign", "--select",
+           "experiment == 'E-A' and arm == 'DEP' and seed == 101 and workload == 'W0' and rho == 1.3 and deadline == 'tight'",
+           "--lam-star", "6.98", "--epoch-s", "1.5", "--tokens-per-demand", "3615", "--dry-run"]
+    out = subprocess.run(cmd, cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
+    rows = mx.read_matrix(tmp_path / "campaign.csv")
+    assert len(rows) == 638 and {(r["delta"], r["kappa"], r["cap"], r["parallelism"]) for r in rows} == {(1.5, 4.0, 20.0, 64.0)}
+    assert (tmp_path / "campaign.order.yaml").exists() and "1/1 start" in out.stdout
+    before = (tmp_path / "campaign.csv").stat().st_mtime_ns
+    subprocess.run(cmd, cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert (tmp_path / "campaign.csv").stat().st_mtime_ns == before  # built only if missing

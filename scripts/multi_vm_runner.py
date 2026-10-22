@@ -516,10 +516,11 @@ def assert_cluster_idle(vm: VMConfig, session: str, dry_run: bool = False) -> No
 
 
 def write_lock(vm: VMConfig, session: str, expected_end: float,
-               dry_run: bool = False) -> None:
+               dry_run: bool = False, start: float | None = None) -> None:
+    """Write (or refresh, keeping *start*) this session's lock."""
     import datetime as _dt
     iso = lambda t: _dt.datetime.fromtimestamp(t, _dt.timezone.utc).isoformat(timespec="seconds")  # noqa: E731
-    text = (f"owner={LOCK_OWNER}\nsession={session}\nstart={iso(time.time())}\n"
+    text = (f"owner={LOCK_OWNER}\nsession={session}\nstart={iso(start or time.time())}\n"
             f"expected_end={iso(expected_end)}\n")
     _exec(vm, f"printf '%s' '{text}' > {LOCK_PATH}", dry_run=dry_run, check=True)
 
