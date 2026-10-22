@@ -301,6 +301,11 @@ def start_tc_agents(dry_run: bool = False) -> None:
     _wait_for_agents(dry_run=dry_run)
 
 
+def _tc_tree_left(vm: VMConfig) -> bool:
+    """Does *vm* still carry a shaping tree (the agent's root is a prio qdisc)?"""
+    return "prio" in (_exec(vm, f"tc qdisc show dev {WAN_INTERFACE}") or "")
+
+
 def stop_tc_agents(dry_run: bool = False) -> None:
     """Remove every tree (read back by the agent), then stop the agents.
     Every VM is attempted; the first failure is raised after the loop."""
@@ -311,9 +316,17 @@ def stop_tc_agents(dry_run: bool = False) -> None:
             if not dry_run:
                 _agent_post(vm, "/heal", {})
         except Exception as e:                          # noqa: BLE001
-            err = err or e
-            logger.error("tc heal on %s failed: %s (by hand: sudo tc qdisc del "
-                         "dev %s root)", vm.name, e, WAN_INTERFACE)
+            # the reply can miss its timeout after the agent healed: the read-back decides, not the reply
+            left = _tc_tree_left(vm)
+            if left:
+                _exec(vm, f"sudo -n tc qdisc del dev {WAN_INTERFACE} root")
+                left = _tc_tree_left(vm)
+            if left:
+                err = err or e
+                logger.error("tc heal on %s failed: %s; tree still there after sudo tc qdisc del "
+                             "dev %s root", vm.name, e, WAN_INTERFACE)
+            else:
+                logger.warning("tc heal on %s: %s; read back, no tree left", vm.name, e)
         _exec(vm, f"tmux kill-session -t {TC_SESSION} 2>/dev/null || true; "
                   f"rm -f {TC_TOKEN_FILE}", dry_run=dry_run)
     _tc_token = None
@@ -1542,11 +1555,9 @@ def run_single(
             if v2 or centralised:
                 fetch_inference_metrics(run_dir, dry_run=dry_run)
 
-            # 7. Collect results
-            collect_results(run_id, results_subdir=results_subdir, dry_run=dry_run, merge=v2 or centralised)
-
-            # 8. Teardown
+            # 7. Teardown, then collect: a broker still ticking while its directory is archived can cut its last line
             stop_cluster(compose_file=compose_file, dry_run=dry_run)
+            collect_results(run_id, results_subdir=results_subdir, dry_run=dry_run, merge=v2 or centralised)
     finally:
         try:
             if wan_emulation:

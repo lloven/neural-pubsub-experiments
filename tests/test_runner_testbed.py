@@ -226,3 +226,56 @@ def test_worker_kill_rows_check_their_targets_when_the_kill_fires_not_before_the
     assert checked == [] and killed == []
     fn()
     assert checked and len(killed) == 1
+
+
+# ---------------------------------------------------------------- teardown
+
+
+def _heal_times_out_on_vm2(monkeypatch, trees):
+    """vm2's /heal reply times out; ``trees`` is what each read-back of vm2's qdisc shows, in order."""
+    def post(vm, path, body=None, timeout=10.0):
+        if vm.name == "vm2":
+            raise TimeoutError("timed out")
+    cmds = []
+
+    def exec_(vm, cmd, **k):
+        cmds.append((vm.name, cmd))
+        return trees.pop(0) if vm.name == "vm2" and "qdisc show" in cmd else ""
+    monkeypatch.setattr(m, "_agent_post", post)
+    monkeypatch.setattr(m, "_exec", exec_)
+    return cmds
+
+
+FQ = "qdisc fq_codel 0: root refcnt 2 limit 10240p"
+PRIO = "qdisc prio 1: root refcnt 2 bands 5"
+
+
+def test_a_heal_reply_that_times_out_after_the_agent_healed_is_not_a_failure(monkeypatch):
+    cmds = _heal_times_out_on_vm2(monkeypatch, [FQ])  # campaign run 14: the tree was gone at the timeout
+    m.stop_tc_agents()
+    assert not any("qdisc del" in c for _, c in cmds)
+
+
+def test_a_tree_left_after_a_failed_heal_is_removed_by_hand(monkeypatch):
+    cmds = _heal_times_out_on_vm2(monkeypatch, [PRIO, FQ])
+    m.stop_tc_agents()
+    assert ("vm2", f"sudo -n tc qdisc del dev {m.WAN_INTERFACE} root") in cmds
+
+
+def test_a_tree_that_survives_the_hand_removal_fails_the_run(monkeypatch):
+    _heal_times_out_on_vm2(monkeypatch, [PRIO, PRIO])
+    with pytest.raises(TimeoutError):
+        m.stop_tc_agents()
+
+
+def test_results_are_collected_after_the_cluster_stops(tmp_path, monkeypatch):
+    """A broker still ticking while its directory is archived can leave a cut-off last line (tar: file changed)."""
+    write_capacity_files(tmp_path, monkeypatch)
+    _fake_cluster(monkeypatch)
+    order = []
+    for f in ("stop_cluster", "collect_results", "fetch_inference_metrics"):
+        monkeypatch.setattr(m, f, lambda *a, _f=f, **k: order.append(_f))
+    m.run_single(config="DEP", seed=1, placement_mode="v2", governance_config="all", warmup_s=0, measurement_s=1,
+                 workload_env={"LAM_STAR": "6", "KAPPA": "1"}, results_subdir="v2", wan_emulation=False,
+                 session="NPS-knee-1", arm="DEP", v2=True)
+    assert order.index("fetch_inference_metrics") < order.index("stop_cluster") < order.index("collect_results")
