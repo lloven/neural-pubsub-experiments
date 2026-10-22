@@ -12,6 +12,8 @@ SL2 on W0 only and outside the proved region; HBA also in the scale-out; E-S ove
     python -m scripts.experiment_matrix_v2 --tuning --out tuning.csv
     python -m scripts.experiment_matrix_v2 --stage knee --out knee.csv    # also: smoke, pilot
     python -m scripts.experiment_matrix_v2 --stage kappa --epoch-s 1.5 --out kappa.csv   # --kappa-grid 4 6 8 12 16 24
+    python -m scripts.experiment_matrix_v2 --stage campaign --epoch-s 1.5 --tuned deploy/tuned.yaml \\
+        --kappa-file deploy/kappa.yaml --out campaign.csv     # also writes campaign.order.yaml
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ from __future__ import annotations
 import argparse
 import csv
 import math
+import random
 from itertools import product
 from pathlib import Path
 
@@ -286,6 +289,31 @@ def build_stage(stage: str, delta: float = TESTBED_DELTA, kappas=KAPPA_GRID) -> 
     raise ValueError(f"unknown stage {stage!r}")
 
 
+#: The campaign: the right-sized testbed rows (E-S is its own later stage with its own deployment), in a seeded
+#: random order blocked by seed, so arm comparisons do not line up with time-of-day drift on the testbed.
+CAMPAIGN_ORDER_SEED = 2027
+
+
+def check_campaign_seeds(rows) -> None:
+    bad = sorted({r["seed"] for r in rows} & set(DEVELOPMENT_SEEDS + TUNING_SEEDS))
+    if bad:
+        raise ValueError(f"campaign rows on development or tuning seeds {bad}: refused")
+
+
+def build_campaign(delta: float, order_seed: int = CAMPAIGN_ORDER_SEED) -> list[dict]:
+    """The right-sized testbed rows at *delta* (a cell's own Delta factor wins), seed by seed, each seed's cells
+    shuffled by one generator seeded with *order_seed*."""
+    rows = [_row(exp, arm, seed, **{"delta": delta, **kw}) for exp, arm, kw, seeds in _cells(False)
+            if kw.get("venue", "testbed") == "testbed" for seed in seeds]
+    check_campaign_seeds(rows)
+    rng, out = random.Random(order_seed), []
+    for s in sorted({r["seed"] for r in rows}):
+        block = [r for r in rows if r["seed"] == s]
+        rng.shuffle(block)
+        out += block
+    return out
+
+
 TUNED_KEYS = ("posted_cap", "posted_onset", "cbba_parallelism")
 
 
@@ -302,9 +330,10 @@ def load_tuned(path) -> dict:
 
 
 def apply_tuned(rows: list[dict], tuned: dict) -> list[dict]:
-    """Every row that is not a tuning cell carries the tuned values (run ids unchanged); tuning cells keep theirs."""
-    return [r if r["seed_role"] == "tuning" else
-            {**r, "cap": tuned["posted_cap"], "onset": tuned["posted_onset"], "parallelism": tuned["cbba_parallelism"]}
+    """Every row that is not a tuning cell carries the tuned values where it sets none of its own (a factor that
+    sets one keeps it; run ids unchanged); tuning cells keep theirs."""
+    cols = {"cap": "posted_cap", "onset": "posted_onset", "parallelism": "cbba_parallelism"}
+    return [r if r["seed_role"] == "tuning" else {**r, **{c: tuned[k] for c, k in cols.items() if r[c] is None}}
             for r in rows]
 
 
@@ -368,7 +397,7 @@ def main(argv=None) -> None:
     ap.add_argument("--variant", default="right-sized", choices=["right-sized", "full", "minimal-smoke"])
     ap.add_argument("--tuning", action="store_true", help="emit only the tuning cells (refuses evaluation seeds)")
     ap.add_argument("--seeds", type=int, nargs="+", default=None, help="tuning seeds (default TUNING_SEEDS)")
-    ap.add_argument("--stage", choices=["smoke", "knee", "kappa", "pilot"], help="emit one pre-campaign stage's rows")
+    ap.add_argument("--stage", choices=["smoke", "knee", "kappa", "pilot", "campaign"], help="emit one stage's rows")
     ap.add_argument("--knee-delta", type=float, default=TESTBED_DELTA, help="knee rows at this Delta (fixed-point rerun)")
     ap.add_argument("--epoch-s", type=float, default=None, help="the Delta the rows run at: required for the kappa stage; the label of the tuning and pilot rows")
     ap.add_argument("--kappa-grid", type=float, nargs="+", default=list(KAPPA_GRID), help="kappa stage: the grid")
@@ -377,11 +406,12 @@ def main(argv=None) -> None:
     ap.add_argument("--kappa-file", type=Path, default=Path(__file__).resolve().parents[1] / "deploy" / "kappa.yaml",
                     help="tuning, pilot and campaign rows: deploy/kappa.yaml from analyze --stage kappa")
     ap.add_argument("--tuned", type=Path, default=None, help="deploy/tuned.yaml: fill the tuned values into the rows")
+    ap.add_argument("--order-seed", type=int, default=CAMPAIGN_ORDER_SEED, help="campaign: the run-order seed")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args(argv)
     if a.seeds and not a.tuning:
         ap.error("--seeds applies to --tuning only; evaluation seeds are fixed")
-    calibrated = a.tuning or a.stage == "pilot" or (not a.stage and a.variant != "minimal-smoke")  # campaign rows too
+    calibrated = a.tuning or a.stage in ("pilot", "campaign") or (not a.stage and a.variant != "minimal-smoke")  # campaign rows too
     if a.kappa is not None and not calibrated:
         ap.error("--kappa applies to the tuning, pilot and campaign rows only")
     kappa = None
@@ -393,16 +423,24 @@ def main(argv=None) -> None:
         else:
             ap.error(f"{a.kappa_file} missing: run and analyze the kappa stage, or pass --kappa explicitly")
     if a.stage:
-        if a.stage == "kappa" and a.epoch_s is None:
-            ap.error("--stage kappa needs --epoch-s (the Delta the stage runs at)")
+        if a.stage in ("kappa", "campaign") and a.epoch_s is None:
+            ap.error(f"--stage {a.stage} needs --epoch-s (the Delta the stage runs at)")
+        if a.stage == "campaign" and not a.tuned:
+            ap.error("--stage campaign needs --tuned (deploy/tuned.yaml)")
         kw = {"knee": {"delta": a.knee_delta}, "kappa": {"delta": a.epoch_s, "kappas": tuple(a.kappa_grid)},
               "pilot": {"delta": a.epoch_s or TESTBED_DELTA}}
-        rows = build_stage(a.stage, **kw.get(a.stage, {}))
+        rows = (build_campaign(a.epoch_s, a.order_seed) if a.stage == "campaign"
+                else build_stage(a.stage, **kw.get(a.stage, {})))
         if kappa is not None:
             rows = apply_kappa(rows, kappa)
         if a.tuned:
             rows = apply_tuned(rows, load_tuned(a.tuned))
         write_csv(rows, a.out)
+        if a.stage == "campaign":
+            side = a.out.with_suffix(".order.yaml")
+            side.write_text(f"# run order of {a.out.name}: seed blocks ascending, each shuffled by one "
+                            f"random.Random(order_seed)\norder_seed: {a.order_seed}\nrows: {len(rows)}\n")
+            print(f"order seed {a.order_seed} -> {side}")
         print(f"{a.stage}: {len(rows)} runs, {sum(r['minutes'] for r in rows) / 60:.2f} h serial -> {a.out}")
         return
     try:

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pre-campaign testbed sequence, one stage at a time from VM1 under tmux (08b sections 1.1 and 5, 15 section 3.5).
 
-Stages, in order: remote smoke, knee (rerun once at the derived Delta if it is not 2 s), kappa, baseline tuning, pilot (rows from ``scripts.experiment_matrix_v2 --stage`` and
+Stages, in order: remote smoke, knee (rerun once at the derived Delta if it is not 2 s), kappa, baseline tuning, pilot, then the campaign (rows from ``scripts.experiment_matrix_v2 --stage`` and
 ``--tuning``). ``run`` takes ``~/5GTN-LOCK`` on all four VMs for the whole stage (refusing a lock that is not its
 own), runs the rows serially through the runner with real inference, gates every run in the platform image on the
 control core, prints a progress line per run, appends to the host operations log, and stops at the first run that
@@ -74,10 +74,16 @@ def core0_warnings(doc) -> list[str]:
 def check_stage_rows(stage: str, rows, epoch_s: float) -> None:
     """Knee rows run at their own Delta (the fixed-point rerun has its own rows), as every kappa, tuning and pilot row at --epoch-s; the pilot runs at the tuned
     posted cap, onset and CBBA parallelism (ruling R4)."""
-    if stage in ("knee", "kappa", "tuning", "pilot") and any(abs(r["delta"] - epoch_s) > 1e-9 for r in rows):
+    if stage in ("knee", "kappa", "tuning", "pilot", "campaign") and any(abs(r["delta"] - epoch_s) > 1e-9 for r in rows):
         raise SystemExit(f"{stage} rows are at Delta {sorted({r['delta'] for r in rows})} s, --epoch-s is {epoch_s}")
-    if stage == "pilot" and any(r[k] is None for r in rows for k in ("cap", "onset", "parallelism")):
-        raise SystemExit("pilot rows lack the tuned values: build them with --tuned deploy/tuned.yaml")
+    if stage in ("pilot", "campaign") and any(r[k] is None for r in rows for k in ("cap", "onset", "parallelism")):
+        raise SystemExit(f"{stage} rows lack the tuned values: build them with --tuned deploy/tuned.yaml")
+    if stage == "campaign":
+        from scripts.experiment_matrix_v2 import check_campaign_seeds
+        try:
+            check_campaign_seeds(rows)
+        except ValueError as e:
+            raise SystemExit(str(e)) from None
 
 
 # ---------------------------------------------------------------------------- knee, Delta, tokens per demand
@@ -408,8 +414,16 @@ def run_stage(stage: str, rows, *, lam_star, kappa, epoch_s: float, tokens_per_d
     for vm in m.VMS:  # a lock that is not ours, a listener in the band or a campaign container: refuse
         m.assert_cluster_idle(vm, session, dry_run=dry_run)
     left = sum(r["minutes"] for r in todo)
+    # The lock's expected_end covers the whole stage: 1.5 x the plan until a run is measured, then refreshed after
+    # every run at the measured pace (+10%), so a days-long stage keeps an honest end on all four VMs.
+    t_lock, pace, spent, planned = time.time(), 1.5, 0.0, 0.0
+
+    def lock_until() -> float:
+        return time.time() + 60 * (pace * left + 15)
+
+    end = lock_until()
     for vm in m.VMS:
-        m.write_lock(vm, session, time.time() + 60 * (1.5 * left + 15), dry_run=dry_run)
+        m.write_lock(vm, session, end, dry_run=dry_run, start=t_lock)
     ks = sorted({r["kappa"] for r in rows if r.get("kappa") is not None})
     kappas = ", ".join(f"{k:g}" for k in ks) + " (per row)" if ks else kappa
     log(f"{stage} start: {len(todo)} runs ({len(rows) - len(todo)} done before), session {session}, lam_star "
@@ -428,8 +442,14 @@ def run_stage(stage: str, rows, *, lam_star, kappa, epoch_s: float, tokens_per_d
             fails = g.get("failures", [])
             stop = blocking_failures(stage, fails)
             verdict = "PASS" if not fails else "FAIL" if stop else "REPORTED"
-            line = (f"{i}/{len(todo)} {r['run_id']} {res.get('status')} in {(time.time() - t) / 60:.1f} min, gates "
-                    f"{verdict}" + (f": {'; '.join((stop or fails)[:3])}" if fails else ""))
+            took = (time.time() - t) / 60
+            spent, planned = spent + took, planned + r["minutes"]
+            pace = 1.1 * spent / planned
+            end = lock_until()
+            line = (f"{i}/{len(todo)} {r['run_id']} {res.get('status')} in {took:.1f} min, gates "
+                    f"{verdict}" + (f": {'; '.join((stop or fails)[:3])}" if fails else "")
+                    + f"; {spent / planned * left / 60:.1f} h left, lock to "
+                    + time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(end)))
             progress(f"{_stamp()} [{stage}] {line}")
             log(line)
             gd = [f for f in fails if f.startswith("G-d ")]
@@ -442,6 +462,9 @@ def run_stage(stage: str, rows, *, lam_star, kappa, epoch_s: float, tokens_per_d
                 log(f"{r['run_id']} instrument warning: {w}")
             if res.get("status") != "completed" or stop:
                 raise StageStopped(line)
+            if i < len(todo):
+                for vm in m.VMS:
+                    m.write_lock(vm, session, end, dry_run=dry_run, start=t_lock)
         log(f"{stage} done: {len(todo)} runs, every gate passed")
     except BaseException as e:
         log(f"{stage} STOPPED: {e!r}")
@@ -683,6 +706,40 @@ def analyze_tuning(rows, results, out=print, tuned_path=DEPLOY / "tuned.yaml") -
     return tuned
 
 
+def _factor(r) -> str:
+    return " ".join([r["deadline"]] + [f"f{r['dynamic_f']:g}"] * (r["workload"] == "W5")
+                    + [r["mix"]] * (r["mix"] != "uniform") + [r["fault"]] * (r["fault"] != "none")
+                    + [f"lie-{r['misreport']}"] * (r["misreport"] != "none"))
+
+
+def analyze_campaign(rows, results, out=print) -> dict:
+    """Campaign progress per (experiment, arm, workload, factor) cell: completed and passing runs of planned, and
+    the hours left at the measured minutes per run (the plan's before any). The scientific analysis comes later."""
+    gs = {g["row"]["run_id"]: g for g in _gated(rows, results)}
+    mins = [g["minutes"] for g in gs.values() if g.get("minutes")]
+    per = statistics.fmean(mins) if mins else None
+    cells = {}
+    for r in rows:
+        c = cells.setdefault((r["experiment"], r["arm"], f"{r['workload']}@{r['rho']:g}", _factor(r)),
+                             {"planned": 0, "completed": 0, "passing": 0, "hours_left": 0.0})
+        g = gs.get(r["run_id"]) or {}
+        done = g.get("status") == "completed"
+        ok = done and not blocking_failures("campaign", g.get("failures", []))
+        c["planned"] += 1
+        c["completed"] += done
+        c["passing"] += ok
+        c["hours_left"] += 0.0 if ok else (per or r["minutes"]) / 60
+    for k, c in sorted(cells.items()):
+        out(f"  {' '.join(k)}: {c['passing']}/{c['planned']} passing, {c['completed']} completed, "
+            f"{c['hours_left']:.1f} h left")
+    dec = {"cells": cells, **{x: sum(c[x] for c in cells.values()) for x in ("planned", "completed", "passing",
+                                                                             "hours_left")}}
+    out(f"campaign: {dec['passing']}/{dec['planned']} runs passing, {dec['completed']} completed, "
+        f"{dec['hours_left']:.1f} h left at {per or rows[0]['minutes'] if rows else 0:.2f} min per run "
+        f"({'measured' if per else 'planned'})")
+    return dec
+
+
 def analyze_simple(rows, results, out=print) -> dict:
     """Smoke and tuning: gates per run; tuning also the mean realised welfare per knob value over its seeds."""
     gs = _gated(rows, results)
@@ -711,7 +768,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="run one stage's rows from VM1 (hold the lock, gate every run, stop on failure)")
-    r.add_argument("--stage", required=True, choices=["smoke", "knee", "kappa", "pilot", "tuning"])
+    r.add_argument("--stage", required=True, choices=["smoke", "knee", "kappa", "pilot", "tuning", "campaign"])
     r.add_argument("--matrix", type=Path, required=True)
     r.add_argument("--select", default=None, help="Python expression over a row's columns")
     r.add_argument("--lam-star", required=True)
@@ -727,7 +784,7 @@ def main(argv=None) -> int:
     g = sub.add_parser("gate", help="gate one run directory (in the platform image)")
     g.add_argument("run_dir", type=Path)
     a = sub.add_parser("analyze", help="print a stage's decision quantities from its runs' gates.json")
-    a.add_argument("--stage", required=True, choices=["smoke", "knee", "kappa", "pilot", "tuning"])
+    a.add_argument("--stage", required=True, choices=["smoke", "knee", "kappa", "pilot", "tuning", "campaign"])
     a.add_argument("--matrix", type=Path, required=True)
     a.add_argument("--results", type=Path, default=m.RESULTS_BASE / m.MATRIX_SUBDIR)
     a.add_argument("--tuned-out", type=Path, default=DEPLOY / "tuned.yaml", help="tuning: where the tuned file goes")
@@ -758,7 +815,7 @@ def main(argv=None) -> int:
         elif args.stage == "kappa":
             analyze_kappa(rows, args.results, kappa_path=args.kappa_out)
         else:
-            {"knee": analyze_knee, "pilot": analyze_pilot}.get(args.stage, analyze_simple)(rows, args.results)
+            {"knee": analyze_knee, "pilot": analyze_pilot, "campaign": analyze_campaign}.get(args.stage, analyze_simple)(rows, args.results)
         return 0
     if args.tuned:
         from scripts.experiment_matrix_v2 import apply_tuned, load_tuned

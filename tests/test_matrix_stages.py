@@ -141,3 +141,63 @@ def test_cli_tuning_and_pilot_rows_take_delta_from_epoch_s(tmp_path):
     for f in ("t.csv", "p.csv"):
         assert {r["delta"] for r in mx.read_matrix(tmp_path / f)} == {1.5}
     assert [r["run_id"] for r in mx.read_matrix(tmp_path / "t.csv")] == [r["run_id"] for r in mx.build_tuning()]
+
+
+# ------------------------------------------------------------------ the campaign stage (PI GO; testbed rows only)
+
+TUNED = {"posted_cap": 20.0, "posted_onset": 0.0, "cbba_parallelism": 64.0}
+
+
+def test_campaign_is_the_right_sized_testbed_rows_at_the_stage_delta():
+    rows = mx.build_campaign(delta=1.5)
+    plan = [r for r in mx.build("right-sized") if r["venue"] == "testbed"]
+    assert len(rows) == len(plan) == 638 and {r["venue"] for r in rows} == {"testbed"}  # E-S is its own 5GTN stage
+    assert sorted(r["run_id"] for r in rows) == sorted(r["run_id"] for r in plan)
+    assert {r["delta"] for r in rows} == {1.5} and "E-S" not in {r["experiment"] for r in rows}
+    assert {r["seed_role"] for r in rows} == {"evaluation"} and all(m.matrix_refusal(r) is None for r in rows)
+
+
+def test_campaign_order_is_seeded_shuffled_and_blocked_by_seed():
+    rows = mx.build_campaign(delta=1.5)
+    seeds = [r["seed"] for r in rows]
+    assert seeds == sorted(seeds)  # all of seed s, then s + 1
+    assert [r["run_id"] for r in rows] == [r["run_id"] for r in mx.build_campaign(delta=1.5)]  # deterministic
+    block = [r["run_id"] for r in rows if r["seed"] == 101]
+    plain = [r["run_id"] for r in mx.build("right-sized") if r["venue"] == "testbed" and r["seed"] == 101]
+    assert block != plain and sorted(block) == sorted(plain)
+    other = [r["run_id"] for r in mx.build_campaign(delta=1.5, order_seed=mx.CAMPAIGN_ORDER_SEED + 1)]
+    assert other != [r["run_id"] for r in rows]
+
+
+def test_campaign_refuses_development_and_tuning_seeds():
+    ok = mx.build_campaign(delta=1.5)
+    mx.check_campaign_seeds(ok)
+    for seed in (*mx.DEVELOPMENT_SEEDS, *mx.TUNING_SEEDS):
+        with pytest.raises(ValueError, match="seed"):
+            mx.check_campaign_seeds(ok[:3] + [{**ok[3], "seed": seed}])
+
+
+def test_tuned_values_fill_only_what_a_row_does_not_set():
+    rows = mx.build_campaign(delta=1.5)
+    own = {**rows[0], "cap": 5.0, "onset": 0.5}  # a factor that sets the cap keeps it
+    out = mx.apply_tuned([own, rows[1]], TUNED)
+    assert (out[0]["cap"], out[0]["onset"], out[0]["parallelism"]) == (5.0, 0.5, 64.0)
+    assert (out[1]["cap"], out[1]["onset"], out[1]["parallelism"]) == (20.0, 0.0, 64.0)
+
+
+def test_cli_builds_the_campaign_with_kappa_tuned_and_an_order_sidecar(tmp_path):
+    (tmp_path / "t.yaml").write_text("posted_cap: 20.0\nposted_onset: 0.0\ncbba_parallelism: 64.0\n")
+    (tmp_path / "k.yaml").write_text("kappa: 4.0\n")
+    out = tmp_path / "campaign.csv"
+    args = ["--stage", "campaign", "--epoch-s", "1.5", "--kappa-file", str(tmp_path / "k.yaml"), "--out", str(out)]
+    with pytest.raises(SystemExit):
+        mx.main(args)  # the campaign never runs untuned
+    mx.main(args + ["--tuned", str(tmp_path / "t.yaml")])
+    rows = mx.read_matrix(out)
+    assert [r["run_id"] for r in rows] == [r["run_id"] for r in mx.build_campaign(delta=1.5)]
+    assert {(r["delta"], r["kappa"], r["cap"], r["onset"], r["parallelism"]) for r in rows} == {(1.5, 4.0, 20.0, 0.0, 64.0)}
+    import yaml
+    side = yaml.safe_load((tmp_path / "campaign.order.yaml").read_text())
+    assert side["order_seed"] == mx.CAMPAIGN_ORDER_SEED and side["rows"] == 638
+    with pytest.raises(SystemExit):
+        mx.main(["--stage", "campaign", "--tuned", str(tmp_path / "t.yaml"), "--kappa", "4", "--out", str(out)])  # no Delta

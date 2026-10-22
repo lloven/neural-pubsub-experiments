@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # One pre-campaign stage on VM1, the command a tmux session runs:
 #     scripts/testbed_stage.sh STAGE [scripts.testbed_sequence run arguments...]
-# STAGE, in order: smoke, knee (and knee@DELTA, the one fixed-point rerun at the derived Delta, B1 only), kappa, tuning, pilot.
+# STAGE, in order: smoke, knee (and knee@DELTA, the one fixed-point rerun at the derived Delta, B1 only), kappa, tuning, pilot,
+# campaign (the right-sized testbed rows at --epoch-s, kappa.yaml and tuned.yaml, seeded order; also writes campaign.order.yaml).
 # Writes the stage's rows to $NPS_STAGE_DIR/STAGE.csv unless that file exists (default results/stages); the kappa
 # rows run at the driver's --epoch-s over $NPS_KAPPA_GRID (default 4 6 8 12 16 24); the tuning and pilot rows carry
 # the driver's explicit --kappa, else that of $NPS_KAPPA (default deploy/kappa.yaml, refused if missing), and the pilot's the tuned values of
@@ -36,7 +37,7 @@ case $stage in
     tuning) matrix=(--tuning --epoch-s "$(argval --epoch-s "$@")" "${kappa_file[@]}") ;;
     knee@*) matrix=(--stage knee --knee-delta "${stage#*@}") ;;
     kappa) matrix=(--stage kappa --epoch-s "$(argval --epoch-s "$@")" ${NPS_KAPPA_GRID:+--kappa-grid $NPS_KAPPA_GRID}) ;;
-    pilot) matrix=(--stage pilot --epoch-s "$(argval --epoch-s "$@")" --tuned "${NPS_TUNED:-$root/deploy/tuned.yaml}" "${kappa_file[@]}") ;;
+    pilot|campaign) matrix=(--stage "$stage" --epoch-s "$(argval --epoch-s "$@")" --tuned "${NPS_TUNED:-$root/deploy/tuned.yaml}" "${kappa_file[@]}") ;;
     *) matrix=(--stage "$stage") ;;
 esac
 if [ ! -f "$csv" ]; then
