@@ -66,8 +66,14 @@ def test_fault_window_is_the_cut_pairs_from_cut_epoch_to_heal_epoch_plus_one(par
 def test_no_fault_record_no_window(partition):
     (partition / "faults.json").unlink()
     assert _window(partition) is None
-    assert ts.fault_failures({"failure_injection": True}, None) == ["fault injected but no faults.json (window unknown)"]
-    assert ts.fault_failures({"failure_injection": False}, None) == []
+    assert ts.fault_failures({"failure_injection": True}, partition) == ["fault injected but no faults.json"]
+    assert ts.fault_failures({"failure_injection": False}, partition) == []
+
+
+def test_a_kill_record_has_no_cut_window_and_passes(partition):
+    (partition / "faults.json").write_text('{"fault_at_s": 200.0, "events": []}')  # a worker kill cuts no pair
+    assert _window(partition) is None
+    assert ts.fault_failures({"failure_injection": True}, partition) == []
 
 
 # ---------------------------------------------------------------- traffic gate

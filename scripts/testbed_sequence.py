@@ -236,10 +236,11 @@ def post_errors(run_dir, window) -> tuple[int, int]:
     return n, ex
 
 
-def fault_failures(flags, window) -> list[str]:
-    """A run that injected a fault must have recorded its window, or the fault-aware gates cannot apply."""
-    return ["fault injected but no faults.json (window unknown)"] if flags.get("failure_injection") and window is None \
-        else []
+def fault_failures(flags, run_dir) -> list[str]:
+    """A run that injected a fault must have its injector record (a partition's window comes from it; a kill cuts no
+    pair, so has none; an injector error fails the run itself)."""
+    return ["fault injected but no faults.json"] if flags.get("failure_injection") \
+        and not (Path(run_dir) / "faults.json").exists() else []
 
 
 #: A gate never passes on empty data: a run at rho >= 0.5 admits something, the measured epochs are at least half
@@ -320,7 +321,7 @@ def gate_run(run_dir) -> dict:
     if not gates_ok(row):
         fail.append("replay or inference gate: " + ", ".join(f"{g} {row[g]}" for g in ("V-1", "V-2", "V-6")
                                                              if row[g] not in (0, "n/a")) + f" {row['inference_gate']}")
-    fail += fault_failures(json.loads(fpath.read_text()) if fpath.exists() else {}, window)
+    fail += fault_failures(json.loads(fpath.read_text()) if fpath.exists() else {}, run_dir)
     row["post_errors"], row["post_errors_exempt"] = post_errors(run_dir, window)
     if window is not None:
         row["fault_window"] = {"pairs": sorted(sorted(p) for p in window["pairs"]), "epochs": list(window["epochs"])}
