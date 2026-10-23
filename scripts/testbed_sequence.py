@@ -219,8 +219,24 @@ def _run_outcomes(run_dir, t_measure: float) -> dict:
     return outcomes(reqs, deadlines, done, t_measure)
 
 
-def post_errors(run_dir, window) -> tuple[int, int]:
-    """(counted, exempt) generator POST errors: exempt is an origin on a cut pair inside the fault window."""
+def broker_kill(run_dir):
+    """(origins, t) of the run's broker kill from its injector record: the origins whose broker died and the kill
+    time; None if the run killed no broker."""
+    p = Path(run_dir) / "faults.json"
+    ev = [e for e in (json.loads(p.read_text()).get("events") or []) if "broker_kill" in e] if p.exists() else []
+    return (set(ev[0]["origins"]), ev[0]["t"]) if ev else None
+
+
+def expected_epochs(man, t_measure, kill, origins) -> float:
+    """measurement_s / Delta; a kill of every origin's broker (a centralised arm's one broker) ends the epochs."""
+    if kill and set(origins) <= kill[0]:
+        return max(0.0, kill[1] - t_measure) / man["epoch_s"]
+    return man["measurement_s"] / man["epoch_s"]
+
+
+def post_errors(run_dir, window, kill=None) -> tuple[int, int]:
+    """(counted, exempt) generator POST errors: exempt is an origin on a cut pair inside the fault window, or an
+    origin whose broker was killed, from the kill on."""
     from scripts.replay.gates import in_window
 
     n = ex = 0
@@ -229,7 +245,8 @@ def post_errors(run_dir, window) -> tuple[int, int]:
         rows = p.with_suffix(".jsonl")
         for r in map(json.loads, rows.read_text().splitlines() if rows.exists() else []):
             if r.get("kind") == "request" and "error" in r:
-                if in_window(window, origin, t=r["t_offered"]):
+                if in_window(window, origin, t=r["t_offered"]) or kill and origin in kill[0] \
+                        and r["t_offered"] >= kill[1]:
                     ex += 1
                 else:
                     n += 1
@@ -322,7 +339,8 @@ def gate_run(run_dir) -> dict:
         fail.append("replay or inference gate: " + ", ".join(f"{g} {row[g]}" for g in ("V-1", "V-2", "V-6")
                                                              if row[g] not in (0, "n/a")) + f" {row['inference_gate']}")
     fail += fault_failures(json.loads(fpath.read_text()) if fpath.exists() else {}, run_dir)
-    row["post_errors"], row["post_errors_exempt"] = post_errors(run_dir, window)
+    kill = broker_kill(run_dir)
+    row["post_errors"], row["post_errors_exempt"] = post_errors(run_dir, window, kill)
     if window is not None:
         row["fault_window"] = {"pairs": sorted(sorted(p) for p in window["pairs"]), "epochs": list(window["epochs"])}
     if row["offered"] == 0 or row["post_errors"]:
@@ -352,7 +370,7 @@ def gate_run(run_dir) -> dict:
                 f"HBA pools reached consensus {'never' if k_c is None else f'at epoch {k_c}'}, after the warm-up "
                 f"(k0 {k0})")
     fail += non_vacuity(row, rep, recs, arm=arm, rho=max((g["rho"] for g in gens), default=0.0),
-                        expected_epochs=man["measurement_s"] / man["epoch_s"], edges=set(topo.edges), r5=out.get("r5"))
+                        expected_epochs=expected_epochs(man, t_measure, kill, {g["origin"] for g in gens}), edges=set(topo.edges), r5=out.get("r5"))
     if arm not in CENTRAL.values():
         from scripts.v15_compose_smoke import manipulation
         out["prices"] = manipulation(run_dir)

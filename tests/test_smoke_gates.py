@@ -190,3 +190,33 @@ def test_traffic_gate_skips_the_first_common_tick_where_a_late_peer_is_not_yet_u
     out = gates.g_traffic(run)
     assert out["failures"] == []
     assert out["checks"] > 0
+
+
+# ---------------------------------------------------------------- broker kill
+
+
+def _kill(d, origins, epoch):  # the injector's record of a broker kill at ``epoch`` (fixture: t0 1792574700, 2 s)
+    (d / "faults.json").write_text(json.dumps({"fault_at_s": 200.0, "events": [
+        {"broker_kill": "deploy-broker-1", "origins": origins, "t": 1792574700.0 + 2 * epoch}]}))
+
+
+def test_a_broker_kill_is_recorded_and_cuts_no_pair(partition):
+    _kill(partition, ["E1"], 200)
+    assert ts.broker_kill(partition) == ({"E1"}, 1792575100.0)
+    assert _window(partition) is None and ts.fault_failures({"failure_injection": True}, partition) == []
+    (partition / "faults.json").write_text('{"fault_at_s": 200.0, "events": []}')  # a worker kill
+    assert ts.broker_kill(partition) is None
+
+
+def test_post_errors_at_a_killed_brokers_origin_after_the_kill_are_exempt(partition):
+    kill = ({"E1"}, 1792574700.0 + 2 * 200)  # the 22 errors are E1's, epochs 216-228
+    assert ts.post_errors(partition, None, kill) == (0, 22)
+    assert ts.post_errors(partition, None, ({"E2"}, kill[1])) == (22, 0)  # another origin's broker
+    assert ts.post_errors(partition, None, ({"E1"}, 1792574700.0 + 2 * 220)) == (5, 17)  # errors before the kill count
+
+
+def test_a_kill_of_every_origins_broker_expects_epochs_only_up_to_the_kill():
+    man = {"measurement_s": 600, "epoch_s": 1.5}
+    assert ts.expected_epochs(man, 1000.0, None, {"E1", "E2"}) == 400
+    assert ts.expected_epochs(man, 1000.0, ({"E2"}, 1200.0), {"E1", "E2"}) == 400  # E1 and C still tick
+    assert ts.expected_epochs(man, 1000.0, ({"E1", "E2"}, 1200.0), {"E1", "E2"}) == pytest.approx(200 / 1.5)

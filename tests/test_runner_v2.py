@@ -430,13 +430,15 @@ def test_e_e_central_kill_targets_vm1_broker(monkeypatch):
     central = [r for r in ee if r["arm"] in m.CENTRALISED]
     market = [r for r in ee if r["arm"] not in m.CENTRALISED]
     assert central and market and all(m.matrix_refusal(r) is None for r in ee)
-    for r in central:
-        fn = m._matrix_failure_fn(r, r["run_id"])
-        assert fn.func is m.inject_remote_kill and fn.args == (m.VMS[0], m.BROKER_CONTAINER)
-        assert fn.keywords["delay_s"] == 0  # the injector waits for the row's fault_at_s into the window
+    kills = []
+    monkeypatch.setattr(m, "inject_remote_kill", lambda vm, c, delay_s=0, dry_run=False: kills.append((vm, c, delay_s)))
+    for r in central:  # the record names the origins that lost their broker (the gates exempt them after the kill)
+        [ev] = m._matrix_failure_fn(r, r["run_id"])()
+        assert kills.pop() == (m.VMS[0], m.BROKER_CONTAINER, 0)  # the injector waits for fault_at_s, not the kill
+        assert ev["broker_kill"] == m.BROKER_CONTAINER and ev["origins"] == ["E1", "E2"] and ev["t"] > 0
     for r in market:
-        fn = m._matrix_failure_fn(r, r["run_id"])
-        assert fn.args == (m.VMS[1], m.V2_BROKER_CONTAINER) and fn.keywords["delay_s"] == 0
+        [ev] = m._matrix_failure_fn(r, r["run_id"])()
+        assert kills.pop() == (m.VMS[1], m.V2_BROKER_CONTAINER, 0) and ev["origins"] == ["E2"]
 
 
 def _run_of(tmp_path, monkeypatch, *, workload_env=W, extra_env=None, arm="DEP"):

@@ -1688,10 +1688,17 @@ def completed_run_ids(results: Path) -> set[str]:
 def _matrix_failure_fn(row: dict, run_id: str):
     from functools import partial
     delay = 0  # run_single anchors the fault: the row's fault_at_s into the measurement window
-    if row["fault"] == "broker_kill" and row["arm"] in CENTRALISED:   # vm1's central broker (BINDING ruling 4)
-        return partial(inject_remote_kill, VMS[0], BROKER_CONTAINER, delay_s=delay)
-    if row["fault"] == "broker_kill":   # E2's broker (vm2), restart policy "no" (docker run without --restart)
-        return partial(inject_remote_kill, VMS[1], V2_BROKER_CONTAINER, delay_s=delay)
+    if row["fault"] == "broker_kill":
+        # vm1's central broker takes both origins (BINDING ruling 4); a market arm loses E2's broker (vm2), restart
+        # policy "no" (docker run without --restart). The record names the origins the gates exempt after the kill.
+        vm, name, origins = ((VMS[0], BROKER_CONTAINER, ["E1", "E2"]) if row["arm"] in CENTRALISED
+                             else (VMS[1], V2_BROKER_CONTAINER, ["E2"]))
+
+        def kill():
+            t = time.time()
+            inject_remote_kill(vm, name, delay_s=delay)
+            return [{"broker_kill": name, "origins": origins, "t": t}]
+        return kill
     if row["fault"] == "partition_e1_c":
         return partial(inject_partition, side_a=[VMS[0]], side_b=[VMS[2], VMS[3]], delay_s=delay,
                        duration_s=row["fault_s"])
