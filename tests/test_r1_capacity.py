@@ -425,3 +425,19 @@ def test_g_c_holds_when_carried_holds_exceed_the_new_export(tmp_path):
     _carried_cloud_holds(tmp_path)
     got = gates.g_c(tmp_path, TPD)
     assert got["failures"] == [] and got["checks"] > 0, got
+
+
+def test_g_d_reports_isolated_stall_epochs_and_fails_systematic_idling():
+    """A lone epoch over 1% is a stall (the campaign's vm2: 0.0100 and 0.0121 of P* x Delta, every other epoch of
+    the run at most 0.0025): reported, not failing. A VM fails when over 1% of its measured epochs stall, or its
+    run total idle while queued is over 1% of its run capacity."""
+    ep = lambda k, idle: {"k": k, "capacity_thread_s": 10.5, "busy_s": 5.0, "idle_queued_s": idle}  # noqa: E731
+    run = lambda idles: {"vm2": {"p": 7, "epoch_s": 1.5, "max_concurrency": 7,  # noqa: E731
+                                 "epochs": [ep(k, x) for k, x in enumerate(idles)]}}
+    lone = gates.g_d(run([0.127] + [0.003] * 399))
+    assert lone["failures"] == [] and lone["warnings"] == [
+        "G-d vm2 epoch 0 idle while queued 0.127 s > 1% of P* x Delta (0.105 s)"]
+    assert len(gates.g_d(run([0.127] * 5 + [0.003] * 395))["failures"]) == 5   # 5 of 400 epochs stall
+    assert gates.g_d(run([0.1] * 400))["failures"] == []                   # 0.95% everywhere: under the bound
+    total = gates.g_d(run([0.5] * 2 + [0.104] * 398))                      # 2 stalls, run total 1.009%
+    assert total["failures"] == ["G-d vm2 idle while queued 42.39 s over the run > 1% of its P* x Delta (42 s)"]

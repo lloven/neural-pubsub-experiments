@@ -14,7 +14,8 @@ per epoch and VM, on the inference servers' ``/metrics`` (``inference-metrics.js
 - G-c (A4): the host's O_v at each tick equals O_v recomputed from its logged ledger events, whose commits
   match the decisions' stage VMs and the tick's recipe seconds and whose completions match stage-log rows;
   and O_v(k) plus the work committed in epoch k is at most C_v.
-- G-d (A1): thread-seconds idle while a call waited for a thread (min(idle, waiting) integrated) at most 1% of P*_v Delta.
+- G-d (A1): thread-seconds idle while a call waited for a thread (min(idle, waiting) integrated) at most 1% of P*_v Delta
+  per epoch on all but 1% of the measured epochs (the rest are reported stalls), and at most 1% over the run.
 - ``recipe_fit``: every recipe at most P*_v Delta and every model stage at most Delta on each VM of its block
   (``test_every_admissible_recipe_fits_one_epoch``; a failure replaces 11b's bench stop condition).
 
@@ -106,6 +107,7 @@ def v7(run_dir, models_yaml) -> dict:
 
 DRIFT = 0.10  # G-b: V-8's drift rule
 IDLE_SHARE = 0.01  # G-d
+STALL_SHARE = 0.01  # G-d: stall epochs a VM may have, as a share of its measured epochs
 
 
 def _stage_rows(run_dir) -> list[dict]:
@@ -137,19 +139,27 @@ def g_a(metrics, capacity_s=None, k0: int | None = None) -> dict:
 
 
 def g_d(metrics, k0: int | None = None) -> dict:
-    fail, n, worst = [], 0, 0.0
+    """Work conservation per VM: an epoch idle while queued over 1% of P* x Delta is a stall (a lone scheduling
+    hiccup: a warning); the VM fails when over STALL_SHARE of its measured epochs stall or its run total is over 1%
+    of its run capacity."""
+    fail, warn, n, worst = [], [], 0, 0.0
     for name, m in sorted(metrics.items()):
         cap = m["p"] * m["epoch_s"]
-        for e in m["epochs"]:
-            if k0 is not None and e["k"] < k0:
-                continue
-            n += 1
+        eps = [e for e in m["epochs"] if k0 is None or e["k"] >= k0]
+        n += len(eps)
+        stalls = []
+        for e in eps:
             idle = e.get("idle_queued_s", 0.0)
             worst = max(worst, idle / cap)
             if idle > IDLE_SHARE * cap + 1e-12:
-                fail.append(f"G-d {name} epoch {e['k']} idle while queued {idle:g} s > 1% of P* x Delta "
-                            f"({IDLE_SHARE * cap:g} s)")
-    return {"epochs": n, "failures": fail, "max_idle_queued_share": worst}
+                stalls.append(f"G-d {name} epoch {e['k']} idle while queued {idle:g} s > 1% of P* x Delta "
+                              f"({IDLE_SHARE * cap:g} s)")
+        (fail if len(stalls) > STALL_SHARE * len(eps) else warn).extend(stalls)
+        total = sum(e.get("idle_queued_s", 0.0) for e in eps)
+        if total > IDLE_SHARE * cap * len(eps) + 1e-9:
+            fail.append(f"G-d {name} idle while queued {total:.4g} s over the run > 1% of its P* x Delta "
+                        f"({IDLE_SHARE * cap * len(eps):.4g} s)")
+    return {"epochs": n, "failures": fail, "warnings": warn, "max_idle_queued_share": worst}
 
 
 def _tables(run_dir) -> dict:

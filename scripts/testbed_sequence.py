@@ -367,6 +367,7 @@ def gate_run(run_dir) -> dict:
         fail.append(f"offered {row['offered']}, post errors {row['post_errors']}")
     rep = gates.report(run_dir, k0=row["k0"], window=window)
     fail += [f for v in rep.values() if isinstance(v, dict) for f in v.get("failures", [])]
+    stalls = [w for v in rep.values() if isinstance(v, dict) for w in v.get("warnings", [])]
     k0 = row["k0"]
     measured = [r for r in results if r.epoch >= k0]
     welfare = {}
@@ -396,7 +397,7 @@ def gate_run(run_dir) -> dict:
         out["prices"] = manipulation(run_dir)
     cpath = run_dir / "core0.json"
     out["core0"] = json.loads(cpath.read_text()) if cpath.exists() else {}
-    out["warnings"] = out.pop("pre_warnings", []) + (core0_warnings(out["core0"]) if out["core0"] else ["no core0.json"])
+    out["warnings"] = out.pop("pre_warnings", []) + stalls + (core0_warnings(out["core0"]) if out["core0"] else ["no core0.json"])
     out.update(failures=fail, ok=not fail)
     (run_dir / "gates.json").write_text(json.dumps(out, indent=1, default=str))
     return out
