@@ -31,6 +31,7 @@ from pathlib import Path
 
 from scripts import multi_vm_runner as m
 from scripts.experiment_matrix_v2 import KAPPA_RHO, KAPPA_TARGET, KNEE_LAM_REF, read_matrix
+from src.market.defaults import DEFAULT_STALE_PEER_EPOCHS
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / "deploy"
@@ -227,6 +228,21 @@ def broker_kill(run_dir):
     return (set(ev[0]["origins"]), ev[0]["t"]) if ev else None
 
 
+def exempt_kill_replay(results, kill, *, epoch_t0, epoch_s, stale_epochs) -> int:
+    """Drop V-1 and V-6 failures in the epochs from a broker kill to the stale-peer bound (+1 for the tick): peers may
+    still admit on the dead broker's last export, which no tick line records. Returns the failures dropped."""
+    if not kill:
+        return 0
+    k = math.floor((kill[1] - epoch_t0) / epoch_s)
+    n = 0
+    for r in results:
+        if k <= r.epoch <= k + stale_epochs + 1:
+            keep = [f for f in r.failures if f.split()[0] not in ("V-1", "V-6")]
+            n += len(r.failures) - len(keep)
+            r.failures[:] = keep
+    return n
+
+
 def expected_epochs(man, t_measure, kill, origins) -> float:
     """measurement_s / Delta; a kill of every origin's broker (a centralised arm's one broker) ends the epochs."""
     if kill and set(origins) <= kill[0]:
@@ -328,6 +344,10 @@ def gate_run(run_dir) -> dict:
     t = time.time()
     results, totals = (replay.replay_run(run_dir, time_limit_s=REPLAY_LIMIT_S) if replay_applies(arm) else ([], {}))
     replay_s = time.time() - t
+    kill = broker_kill(run_dir)
+    flags = json.loads(fpath.read_text()) if fpath.exists() else {}
+    replay_exempt = exempt_kill_replay(results, kill, epoch_t0=man["epoch_t0"], epoch_s=man["epoch_s"],
+                                       stale_epochs=int(flags.get("STALE_PEER_EPOCHS") or DEFAULT_STALE_PEER_EPOCHS))
     row = summarize(run_dir, metrics, t_measure=t_measure, epoch_t0=man["epoch_t0"], epoch_s=man["epoch_s"],
                     replayed=results)
     row["arm"] = arm
@@ -338,8 +358,8 @@ def gate_run(run_dir) -> dict:
     if not gates_ok(row):
         fail.append("replay or inference gate: " + ", ".join(f"{g} {row[g]}" for g in ("V-1", "V-2", "V-6")
                                                              if row[g] not in (0, "n/a")) + f" {row['inference_gate']}")
-    fail += fault_failures(json.loads(fpath.read_text()) if fpath.exists() else {}, run_dir)
-    kill = broker_kill(run_dir)
+    fail += fault_failures(flags, run_dir)
+    row["replay_exempt"] = replay_exempt
     row["post_errors"], row["post_errors_exempt"] = post_errors(run_dir, window, kill)
     if window is not None:
         row["fault_window"] = {"pairs": sorted(sorted(p) for p in window["pairs"]), "epochs": list(window["epochs"])}

@@ -220,3 +220,16 @@ def test_a_kill_of_every_origins_broker_expects_epochs_only_up_to_the_kill():
     assert ts.expected_epochs(man, 1000.0, None, {"E1", "E2"}) == 400
     assert ts.expected_epochs(man, 1000.0, ({"E2"}, 1200.0), {"E1", "E2"}) == 400  # E1 and C still tick
     assert ts.expected_epochs(man, 1000.0, ({"E1", "E2"}, 1200.0), {"E1", "E2"}) == pytest.approx(200 / 1.5)
+
+
+def test_replay_failures_are_exempt_only_while_peers_may_still_hold_the_killed_brokers_export():
+    """A peer stays on menus until silent STALE_PEER_EPOCHS x Delta, so the epochs from the kill to that bound may
+    admit on the dead broker's last export, which no tick line records (campaign: E1 admitted onto E1/E2/eo at
+    epoch 318 on E2's 229 ms old export; E2 died in epoch 317). V-1 and V-6 there are exempt, nothing else."""
+    from types import SimpleNamespace as R
+    rs = [R(epoch=k, failures=["V-1 x", "V-6 y", "V-2 z"]) for k in (316, 317, 320, 321)]
+    kill = ({"E2"}, 1000.0 + 317.5 * 1.5)  # epoch_t0 1000, Delta 1.5: the kill falls in epoch 317
+    assert ts.exempt_kill_replay(rs, kill, epoch_t0=1000.0, epoch_s=1.5, stale_epochs=2) == 4
+    assert [r.failures for r in rs] == [["V-1 x", "V-6 y", "V-2 z"], ["V-2 z"], ["V-2 z"],
+                                        ["V-1 x", "V-6 y", "V-2 z"]]
+    assert ts.exempt_kill_replay(rs, None, epoch_t0=1000.0, epoch_s=1.5, stale_epochs=2) == 0
