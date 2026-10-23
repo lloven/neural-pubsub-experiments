@@ -278,27 +278,47 @@ def _put_secret(vm: VMConfig, path: str, text: str) -> None:
                    input=text, text=True, capture_output=True, timeout=30, check=True)
 
 
+def _start_agent(vm: VMConfig, dry_run: bool = False) -> None:
+    """(Re)start *vm*'s agent in tmux, peers = the other VMs only; tmux's own errors go to tc-agent.log."""
+    peers = ",".join(p.ip for p in VMS if p is not vm)
+    _exec(vm, (
+        f"cd {REMOTE_PROJECT_DIR} && "
+        f"(tmux kill-session -t {TC_SESSION} 2>/dev/null; true) && "
+        f"tmux new-session -d -s {TC_SESSION} "
+        f"'NPS_TC_PEERS={peers} NPS_TC_IFACE={WAN_INTERFACE} "
+        f"NPS_TC_TOKEN_FILE={TC_TOKEN_FILE} "
+        f"NPS_TC_TIMEOUT={TC_HEARTBEAT_TIMEOUT_S} "
+        f"taskset -c {CONTROL_CPUSET} python3 -m src.measurement.tc_agent >> tc-agent.log 2>&1' 2>> tc-agent.log"),
+        dry_run=dry_run, check=True)
+
+
+def _agent_up(vm: VMConfig) -> bool:
+    try:
+        _agent_post(vm, "/heartbeat", timeout=2.0)
+        return True
+    except (OSError, RuntimeError):
+        return False
+
+
 def start_tc_agents(dry_run: bool = False) -> None:
-    """(Re)start the agent on every VM in tmux, peers = the other VMs only.
-    The agent itself runs tc through ``sudo -n`` on its host. A fresh token
-    per run goes to each VM's TC_TOKEN_FILE; every agent call carries it."""
+    """(Re)start the agent on every VM. The agent itself runs tc through ``sudo -n`` on its host. A fresh token
+    per run goes to each VM's TC_TOKEN_FILE; every agent call carries it. An agent that does not come up is
+    restarted once (the campaign once saw one never start, with nothing in its log)."""
     import secrets
     global _tc_token
     _tc_token = secrets.token_hex(16)
     for vm in VMS:
-        peers = ",".join(p.ip for p in VMS if p is not vm)
         if not dry_run:
             _put_secret(vm, TC_TOKEN_FILE, _tc_token)
-        _exec(vm, (
-            f"cd {REMOTE_PROJECT_DIR} && "
-            f"(tmux kill-session -t {TC_SESSION} 2>/dev/null; true) && "
-            f"tmux new-session -d -s {TC_SESSION} "
-            f"'NPS_TC_PEERS={peers} NPS_TC_IFACE={WAN_INTERFACE} "
-            f"NPS_TC_TOKEN_FILE={TC_TOKEN_FILE} "
-            f"NPS_TC_TIMEOUT={TC_HEARTBEAT_TIMEOUT_S} "
-            f"taskset -c {CONTROL_CPUSET} python3 -m src.measurement.tc_agent >> tc-agent.log 2>&1'"),
-            dry_run=dry_run, check=True)
-    _wait_for_agents(dry_run=dry_run)
+        _start_agent(vm, dry_run=dry_run)
+    try:
+        _wait_for_agents(dry_run=dry_run)
+    except RuntimeError as e:
+        logger.warning("%s; restarting the agents that do not answer, once", e)
+        for vm in VMS:
+            if not _agent_up(vm):
+                _start_agent(vm, dry_run=dry_run)
+        _wait_for_agents(dry_run=dry_run)
 
 
 def _tc_tree_left(vm: VMConfig) -> bool:

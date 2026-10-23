@@ -335,6 +335,10 @@ def main() -> None:                                   # pragma: no cover - VM ho
     import subprocess
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+    import sys
+    import time
+    print(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} tc-agent: starting pid {os.getpid()}", file=sys.stderr,
+          flush=True)  # a start that dies before "up" still leaves a line
     port = int(os.environ.get("NPS_TC_PORT", AGENT_PORT))
     iface = os.environ.get("NPS_TC_IFACE", "enp1s0")
     timeout = float(os.environ.get("NPS_TC_TIMEOUT", "180"))

@@ -213,3 +213,30 @@ def test_tc_token_per_run_sent_in_header_and_never_logged(vms, monkeypatch, capl
     assert token not in caplog.text
     m.start_tc_agents()
     assert m._tc_token != token, "one token per run"
+
+
+def _start_with_waits(monkeypatch, waits, up):
+    """start_tc_agents with ``waits`` (each True passes, False raises) and ``up`` (the VMs answering a probe)."""
+    starts = []
+    monkeypatch.setattr(m, "_put_secret", lambda *a: None)
+    monkeypatch.setattr(m, "_exec", lambda vm, cmd, **kw: starts.append(vm.name) if "tmux new-session" in cmd else "")
+
+    def wait(dry_run=False):
+        if not waits.pop(0):
+            raise RuntimeError("tc agent on vm3 not answering on :8092")
+    monkeypatch.setattr(m, "_wait_for_agents", wait)
+    monkeypatch.setattr(m, "_agent_up", lambda vm: vm.name in up)
+    return starts
+
+
+def test_an_agent_that_did_not_come_up_is_restarted_once(vms, monkeypatch):
+    """Campaign: vm3's agent never started once in about 45 starts and the stage stopped; one restart recovers it."""
+    starts = _start_with_waits(monkeypatch, [False, True], up={"vm1", "vm2", "vm4"})
+    m.start_tc_agents()
+    assert sorted(starts) == ["vm1", "vm2", "vm3", "vm3", "vm4"]
+
+
+def test_an_agent_still_down_after_its_restart_stops_the_run(vms, monkeypatch):
+    _start_with_waits(monkeypatch, [False, False], up={"vm1", "vm2", "vm4"})
+    with pytest.raises(RuntimeError, match="vm3"):
+        m.start_tc_agents()
