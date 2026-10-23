@@ -190,6 +190,10 @@ def g_b(run_dir, tpd: float) -> dict:
 
 
 def g_c(run_dir, tpd: float) -> dict:
+    """The ledger against the tick lines. Capacity: O_v at a tick plus the epoch's commits <= C_v; under
+    capacity_semantics "continuous" (B1-continuous admits on the live C_v - O_v) O_v <= C_v after every commit."""
+    fpath = Path(run_dir) / "flags.json"
+    continuous = fpath.exists() and json.loads(fpath.read_text()).get("capacity_semantics") == "continuous"
     recs = read_run(run_dir)
     stages = _stages(run_dir)
     done = {(r["domain"], r["pipeline"], r["stage"]) for r in _stage_rows(run_dir) if str(r.get("success")) == "True"}
@@ -208,6 +212,12 @@ def g_c(run_dir, tpd: float) -> dict:
         prev = None
         for line in lines:  # a line's events happened after the previous tick and before this one
             admitted = Counter()
+            live = Counter(prev.outstanding_s) if prev is not None else None   # O_v as the events change it
+
+            def drop(key):
+                vm_sec = open_.pop(key, None)
+                if vm_sec is not None and live is not None:
+                    live[vm_sec[0]] -= vm_sec[1]
             for e in line.ledger:
                 rid = e["req_id"]
                 if e["op"] in ("commit", "uncommit"):
@@ -215,9 +225,14 @@ def g_c(run_dir, tpd: float) -> dict:
                     for sid, (vm, sec) in e["stages"].items():
                         admitted[vm] += sign * sec
                         if sign < 0:
-                            open_.pop((rid, sid), None)
+                            drop((rid, sid))
                             continue
                         open_[(rid, sid)] = (vm, sec)
+                        if continuous and live is not None:
+                            live[vm] += sec
+                            c = prev.capacity_s.get(vm)
+                            if c is not None and live[vm] > c + 1e-6:
+                                fail.append(f"G-c {dom} epoch {prev.epoch} {vm} live O_v {live[vm]:.6g} > C_v {c:.6g}")
                         dv = vms_of.get(rid, {}).get(sid)
                         if dv is not None and dv != vm:
                             fail.append(f"G-c {dom} {rid}/{sid} committed at {vm}, its decision says {dv}")
@@ -227,13 +242,13 @@ def g_c(run_dir, tpd: float) -> dict:
                         if want is not None and abs(want - sec) > 1e-9:
                             fail.append(f"G-c {dom} {rid}/{sid} committed {sec:.6g} s != recipe {want:.6g} s at {vm}")
                 elif e["op"] in ("complete", "revoke"):
-                    open_.pop((rid, e["stage_id"]), None)
+                    drop((rid, e["stage_id"]))
                     if e["op"] == "complete" and (dom, rid, e["stage_id"]) not in done:
                         fail.append(f"G-c {dom} {rid}/{e['stage_id']} completed with no stage row")
                 elif e["op"] == "release":
                     for key in [x for x in open_ if x[0] == rid]:
-                        del open_[key]
-            if prev is not None:  # the work committed in epoch prev.epoch on top of O_v at its tick
+                        drop(key)
+            if prev is not None and not continuous:  # the work committed in epoch prev.epoch on top of O_v at its tick
                 for v, c in prev.capacity_s.items():
                     x = prev.outstanding_s.get(v, 0.0) + admitted[v]
                     if x > c + 1e-6:

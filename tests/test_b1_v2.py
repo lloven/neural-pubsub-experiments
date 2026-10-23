@@ -760,3 +760,34 @@ def test_central_broker_hears_every_vm_by_health_answers_and_reports():
     b.central.last_seen["vm4"] = 0.0  # both cloud VMs silent
     r = c.post("/publish", json={"pipeline_type": "cqi_chain", "config": {}})
     assert r.status_code == 409 and "capacity" in r.text
+
+
+@pytest.mark.parametrize("semantics", ["continuous", "epoch"])
+def test_g_c_checks_b1_continuous_live_and_the_epoch_arms_per_epoch(tmp_path, semantics):
+    """B1-continuous admits against the live C_v - O_v, so freed work is refilled inside the epoch: the per-epoch
+    G-c (O_v at the tick plus the epoch's commits <= C_v) fails it by design (campaign: 1,116 failures on its first
+    row). Under capacity_semantics "continuous" G-c checks O_v <= C_v after every commit instead."""
+    import json
+    from scripts.replay import gates
+    from src.broker.b1_v2 import CentralEpochLog
+    from src.market.ablation import Flags
+    from src.measurement.epoch_clock import EpochClock
+
+    p = placer("b1_continuous")
+    log = CentralEpochLog(p, tmp_path, "r", EpochClock(0.0, EPOCH_S), Flags().record(), now=lambda: 0.0)
+    log.tick(0)
+    dag, placed = TEMPLATES["cqi_chain"](), []
+    while (plan := p.place(f"pid{len(placed)}", dag, request(origin="E1"), name=f"r{len(placed)}")[0]) is not None:
+        placed.append(plan)
+    for s in placed[0]:                       # the first pipeline's work leaves O_v ...
+        p.done("pid0", s, op="revoke")
+    p.release("pid0")
+    assert p.place("pidX", dag, request(origin="E1"), name="rX")[0] is not None   # ... and is refilled at once
+    log.tick(1)
+    log.flush()
+    (tmp_path / "flags.json").write_text(json.dumps({"capacity_semantics": semantics}))
+    fails = gates.g_c(tmp_path, TPD)["failures"]
+    if semantics == "continuous":
+        assert fails == []
+    else:
+        assert fails and all("O_v plus admitted" in f for f in fails)
