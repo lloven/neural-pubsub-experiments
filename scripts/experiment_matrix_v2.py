@@ -90,11 +90,11 @@ MISREPORT_FRACTION = 0.2
 HBA_NOTE = "consensus warm-up before the measurement window, excluded from measured epochs (V4c ruling 2)"
 
 FIELDS = ("run_id", "experiment", "arm", "workload", "rho", "deadline", "dynamic_f", "mix", "fault", "refresh",
-          "brokers", "clouds", "edges_per_cloud", "delta", "kappa", "misreport", "misreport_fraction", "knob", "cap", "onset", "parallelism", "seed", "seed_role", "venue", "warmup_s",
+          "brokers", "clouds", "edges_per_cloud", "lam_star", "delta", "kappa", "misreport", "misreport_fraction", "knob", "cap", "onset", "parallelism", "seed", "seed_role", "venue", "warmup_s",
           "measurement_s", "fault_at_s", "fault_s", "minutes", "outside_proved_region", "ledger_rows", "hypothesis",
           "notes")
 _INT = {"brokers", "clouds", "edges_per_cloud", "seed", "warmup_s", "measurement_s"}
-_FLOAT = {"rho", "delta", "kappa", "misreport_fraction", "dynamic_f", "cap", "onset", "parallelism", "minutes", "fault_at_s",
+_FLOAT = {"rho", "lam_star", "delta", "kappa", "misreport_fraction", "dynamic_f", "cap", "onset", "parallelism", "minutes", "fault_at_s",
           "fault_s"}
 #: A fault fires FAULT_AT of the way into the measurement window and lasts FAULT_FOR of it (a kill: the recovery
 #: observed), so the heal and the recovery both fall inside; at least FAULT_TAIL_S of the window follows.
@@ -136,7 +136,7 @@ def _row(experiment, arm, seed, *, workload="W0", rho=1.0, deadline="tight", dyn
         hyp += "; time cost of batched exact clearing under tight deadlines (NPS-only, 12-PLAN ruling 2)"
     return _faulted({"run_id": "_".join(parts), "experiment": experiment, "arm": arm, "workload": workload, "rho": rho,
             "deadline": deadline, "dynamic_f": dynamic_f, "mix": mix, "fault": fault, "refresh": refresh,
-            "brokers": clouds * (edges_per_cloud + 1), "clouds": clouds, "edges_per_cloud": edges_per_cloud,
+            "brokers": clouds * (edges_per_cloud + 1), "clouds": clouds, "edges_per_cloud": edges_per_cloud, "lam_star": None,
             "delta": delta, "kappa": kappa, "misreport": misreport, "misreport_fraction": MISREPORT_FRACTION, "knob": knob, "cap": cap, "onset": onset, "parallelism": parallelism,
             "seed": seed, "seed_role": seed_role, "venue": venue, "warmup_s": 120 if short else 240,
             "measurement_s": 300 if short else 600, "minutes": SHORT_MIN if short else RUN_MIN,
@@ -399,8 +399,6 @@ def main(argv=None) -> None:
     ap.add_argument("--seeds", type=int, nargs="+", default=None, help="tuning seeds (default TUNING_SEEDS)")
     ap.add_argument("--stage", choices=["smoke", "knee", "kappa", "pilot", "campaign", "scaleout"],
                     help="emit one stage's rows")
-    ap.add_argument("--lam-per-edge", type=float, default=None,
-                    help="scaleout: offered pipelines/s per edge at rho 1 (host budgets; the driver's --lam-star)")
     ap.add_argument("--knee-delta", type=float, default=TESTBED_DELTA, help="knee rows at this Delta (fixed-point rerun)")
     ap.add_argument("--epoch-s", type=float, default=None, help="the Delta the rows run at: required for the kappa stage; the label of the tuning and pilot rows")
     ap.add_argument("--kappa-grid", type=float, nargs="+", default=list(KAPPA_GRID), help="kappa stage: the grid")
@@ -430,13 +428,11 @@ def main(argv=None) -> None:
             ap.error(f"--stage {a.stage} needs --epoch-s (the Delta the stage runs at)")
         if a.stage in ("campaign", "scaleout") and not a.tuned:
             ap.error(f"--stage {a.stage} needs --tuned (deploy/tuned.yaml)")
-        if a.stage == "scaleout" and a.lam_per_edge is None:
-            ap.error("--stage scaleout needs --lam-per-edge (offered pipelines/s per edge at rho 1)")
         kw = {"knee": {"delta": a.knee_delta}, "kappa": {"delta": a.epoch_s, "kappas": tuple(a.kappa_grid)},
               "pilot": {"delta": a.epoch_s or TESTBED_DELTA}}
         if a.stage == "scaleout":
             from scripts.scaleout import stage as es
-            rows = es.build(a.lam_per_edge, a.order_seed)
+            rows = es.build(a.order_seed)
         else:
             rows = (build_campaign(a.epoch_s, a.order_seed) if a.stage == "campaign"
                     else build_stage(a.stage, **kw.get(a.stage, {})))
@@ -454,7 +450,7 @@ def main(argv=None) -> None:
             import yaml
 
             side = a.out.with_suffix(".order.yaml")
-            doc = es.plan(rows, a.lam_per_edge, a.order_seed)
+            doc = es.plan(rows, a.order_seed)
             side.write_text(f"# hosts and run order of {a.out.name}: per host, seed blocks ascending, each shuffled by "
                             f"one random.Random(order_seed)\n" + yaml.safe_dump(doc, sort_keys=False))
             for h, x in doc["hosts"].items():

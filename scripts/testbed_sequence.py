@@ -798,7 +798,7 @@ def main(argv=None) -> int:
     r.add_argument("--stage", required=True, choices=["smoke", "knee", "kappa", "pilot", "tuning", "campaign", "scaleout"])
     r.add_argument("--matrix", type=Path, required=True)
     r.add_argument("--select", default=None, help="Python expression over a row's columns")
-    r.add_argument("--lam-star", required=True, help="the knee (scaleout: per edge, x the shape's edges)")
+    r.add_argument("--lam-star", default=None, help="the knee (required except scaleout: its rows carry lambda*_shape)")
     r.add_argument("--kappa", default=None, help="value scale for rows without their own (kappa.yaml, kappa stage)")
     r.add_argument("--epoch-s", type=float, default=None, help="Delta (required except scaleout: its rows' own)")
     r.add_argument("--tokens-per-demand", type=float, required=True)
@@ -848,8 +848,8 @@ def main(argv=None) -> int:
     if args.tuned:
         from scripts.experiment_matrix_v2 import apply_tuned, load_tuned
         rows = [x if x["cap"] is not None else y for x, y in zip(rows, apply_tuned(rows, load_tuned(args.tuned)))]
-    if args.epoch_s is None and args.stage != "scaleout":
-        raise SystemExit(f"--stage {args.stage} needs --epoch-s")
+    if args.stage != "scaleout" and (args.epoch_s is None or args.lam_star is None):
+        raise SystemExit(f"--stage {args.stage} needs --epoch-s and --lam-star")
     check_stage_rows(args.stage, rows, args.epoch_s)
     if args.kappa is None and any(x.get("kappa") is None for x in rows):
         raise SystemExit("rows without their own kappa need --kappa (tuning and pilot rows: build with deploy/kappa.yaml)")
@@ -865,7 +865,7 @@ def main(argv=None) -> int:
     try:
         if args.stage == "scaleout":  # one queue per VM, each run's whole topology on its VM
             from scripts.scaleout import stage as es
-            es.run_stage(rows, lam_per_edge=float(args.lam_star), tokens_per_demand=args.tokens_per_demand,
+            es.run_stage(rows, tokens_per_demand=args.tokens_per_demand,
                          kappa=args.kappa, opslog=args.opslog, resume=args.resume, dry_run=args.dry_run,
                          progress=lambda s: print(s, flush=True))
             return 0

@@ -15,10 +15,16 @@ the cloud's share per edge it serves), the full-mesh Exports, B (B - 1) per epoc
 goes on a VM only if that estimate stays within ``CORE_HEADROOM`` of its emulation cores and its containers fit its
 RAM; the measured busy share of those cores is a per-run gate (``STARVED``), which is what decides.
 
-    python3 -m scripts.experiment_matrix_v2 --stage scaleout --lam-per-edge 1.97 --tuned deploy/tuned.yaml \\
+Load: each shape at its nominal rho. Per edge lambda*_shape = min(edge bound, cloud bound / M), the fluid bounds of
+``scripts.testbed_sequence.predict_lambda`` generalised to K clouds of M edges (one bench for every node), and a
+row offers rho x lambda*_shape per edge. The bounds need numpy, which vm1's host python lacks, so they are computed
+on the laptop into ``LAMBDA_FILE`` (committed; a test checks it against the model) and the build reads it.
+
+    python3 -m scripts.scaleout.stage lambdas --tokens-per-demand 3615        # writes deploy/scaleout_lambda.yaml
+    python3 -m scripts.experiment_matrix_v2 --stage scaleout --tuned deploy/tuned.yaml \\
         --kappa-file deploy/kappa.yaml --out results/stages/scaleout.csv    # also scaleout.order.yaml
     python3 -m scripts.testbed_sequence run --stage scaleout --matrix results/stages/scaleout.csv \\
-        --lam-star 1.97 --tokens-per-demand 3615 [--resume] [--dry-run]     # --lam-star: per edge
+        --tokens-per-demand 3615 [--resume] [--dry-run]
 """
 
 from __future__ import annotations
@@ -36,6 +42,7 @@ from scripts import multi_vm_runner as m
 ROOT = Path(__file__).resolve().parents[2]
 #: One bench for every emulated node on every host, so a run's capacity does not depend on the VM it lands on.
 BENCH = "deploy/capacity/vm1.json"
+LAMBDA_FILE = "deploy/scaleout_lambda.yaml"
 SUBDIR = "scaleout"
 IMAGE = "neural-pubsub:latest"
 PROJECT = "nps-emu"  # gen_topology's compose project name
@@ -115,6 +122,72 @@ def fits(k: int, mm: int, delta: float, edge_rate: float, host: str, n_w: int | 
             and memory_gb(k, mm, n_w) <= HOSTS[host][1] - GB_RESERVED)
 
 
+# ---------------------------------------------------------------------------- per-shape load
+
+
+def shape_bounds(k: int, mm: int, tpd: float) -> dict:
+    """Fluid bounds, pipelines/s per edge, of the nested shape under the default mix: an edge's threads over its
+    edge model seconds per pipeline; a cloud's threads over its seconds per cloud-bound pipeline, divided by the
+    cloud-bound share (as ``predict_lambda``), shared by its M edges. ``lam_star`` is the smaller. Needs numpy."""
+    import tempfile
+
+    from scripts.scaleout import gen_topology as gt
+    from scripts.testbed_sequence import _service
+    from src.market.export import stage_key
+    from src.market.routes import TEMPLATES, is_cloud_bound, stage_class, tier_segments
+    from src.workload.schedules import DEFAULT_MIX
+
+    with tempfile.TemporaryDirectory() as d:
+        gt.generate(d, clouds=k, edges_per_cloud=mm, bench=ROOT / BENCH, models=ROOT / "deploy" / "models.yaml")
+        topo, caps, table = _service(tpd, d)
+
+    def seconds(dag, tier, vm):
+        return sum(table[vm][stage_key(dag.get_stage(s), tpd)] for s in tier_segments(dag)[tier]
+                   if stage_class(dag.get_stage(s)) == "model")
+
+    dags = {t: f() for t, f in TEMPLATES.items()}
+    f_cb = sum(DEFAULT_MIX[t] for t, g in dags.items() if is_cloud_bound(g))
+    edge = min(caps[e.vm]["p_star"] / sum(DEFAULT_MIX[t] * seconds(g, "edge", e.vm) for t, g in dags.items())
+               for e in topo.edges.values())
+    per_cloud = {c: sum(caps[v]["p_star"] / (sum(DEFAULT_MIX[t] * seconds(g, "cloud", v) for t, g in dags.items()
+                                                  if is_cloud_bound(g)) / f_cb) for v in cl.vms) / f_cb
+                 for c, cl in topo.clouds.items()}
+    children = {c: sum(e.parent == c for e in topo.edges.values()) for c in topo.clouds}
+    cloud = min(per_cloud.values())
+    return {"edge": edge, "cloud": cloud, "lam_star": min(edge, min(per_cloud[c] / children[c] for c in per_cloud))}
+
+
+def write_lambdas(tpd: float, path=None) -> dict:
+    from scripts.experiment_matrix_v2 import SCALE_OUT_SHAPES
+    import yaml
+
+    doc = {"tokens_per_demand": tpd, "bench": BENCH,
+           "lam_star_per_edge": {f"K{k}M{mm}": round(shape_bounds(k, mm, tpd)["lam_star"], 6)
+                                 for k, mm in SCALE_OUT_SHAPES}}
+    Path(path or ROOT / LAMBDA_FILE).write_text(
+        "# E-S per-edge load bound per shape (python3 -m scripts.scaleout.stage lambdas): min(edge bound, cloud bound\n"
+        "# / M), pipelines/s per edge; a row offers rho x this per edge. Generated; do not edit.\n"
+        + yaml.safe_dump(doc, sort_keys=False))
+    return doc
+
+
+def _lambdas() -> dict:
+    import yaml
+
+    return yaml.safe_load((ROOT / LAMBDA_FILE).read_text())
+
+
+def lam_star(k: int, mm: int) -> float:
+    return float(_lambdas()["lam_star_per_edge"][f"K{k}M{mm}"])
+
+
+def check_tokens_per_demand(tpd: float) -> None:
+    want = float(_lambdas()["tokens_per_demand"])
+    if abs(want - float(tpd)) > 1e-9:
+        raise SystemExit(f"{LAMBDA_FILE} is at tokens per demand {want:g}, the driver at {tpd:g}: rerun "
+                         f"'python3 -m scripts.scaleout.stage lambdas --tokens-per-demand {tpd:g}' and rebuild the rows")
+
+
 # ---------------------------------------------------------------------------- rows, hosts, order
 
 
@@ -122,11 +195,15 @@ def _shape(r) -> tuple[int, int]:
     return r["clouds"], r["edges_per_cloud"]
 
 
-def _worst(rs, lam: float) -> float:
-    return max(cores_needed(*_shape(r), r["delta"], r["rho"] * lam) for r in rs)
+def _worst(rs) -> float:
+    return max(cores_needed(*_shape(r), r["delta"], r["rho"] * r["lam_star"]) for r in rs)
 
 
-def assign(rows, lam_per_edge: float, hosts=HOSTS) -> list[dict]:
+def _fits_all(rs, host, n_w) -> bool:
+    return all(fits(*_shape(r), r["delta"], r["rho"] * r["lam_star"], host, n_w) for r in rs)
+
+
+def assign(rows, hosts=HOSTS) -> list[dict]:
     """Each row's host in ``venue``. A VM with fewer cores takes whole shapes, cheapest first, while every row of
     the shape fits it and its queue stays within an equal share of the stage; every other row is dealt in turn over
     the largest VMs (identical), so their queues differ by at most one run."""
@@ -139,10 +216,10 @@ def assign(rows, lam_per_edge: float, hosts=HOSTS) -> list[dict]:
     for r in rows:
         by.setdefault(_shape(r), []).append(r)
     load, place = dict.fromkeys(small, 0.0), {}
-    for sh in sorted(by, key=lambda s: _worst(by[s], lam_per_edge)):
+    for sh in sorted(by, key=lambda s: _worst(by[s])):
         mins = sum(r["minutes"] for r in by[sh])
         h = next((h for h in small if load[h] + mins <= share + 1e-9
-                  and all(fits(*sh, r["delta"], r["rho"] * lam_per_edge, h, n_w) for r in by[sh])), None)
+                  and _fits_all(by[sh], h, n_w)), None)
         if h:
             place[sh], load[h] = h, load[h] + mins
     out, i = [], 0
@@ -165,13 +242,16 @@ def order(rows, order_seed: int) -> list[dict]:
     return out
 
 
-def build(lam_per_edge: float, order_seed: int | None = None) -> list[dict]:
-    """The E-S rows of the right-sized matrix (evaluation seeds only), each on its host, in the seeded run order."""
+def build(order_seed: int | None = None) -> list[dict]:
+    """The E-S rows of the right-sized matrix (evaluation seeds only), each with its shape's lambda*_shape, on its
+    host, in the seeded run order."""
     from scripts import experiment_matrix_v2 as mx
 
-    rows = [r for r in mx.build("right-sized") if r["experiment"] == "E-S"]
+    lam = _lambdas()["lam_star_per_edge"]
+    rows = [{**r, "lam_star": float(lam[f"K{r['clouds']}M{r['edges_per_cloud']}"])}
+            for r in mx.build("right-sized") if r["experiment"] == "E-S"]
     mx.check_campaign_seeds(rows)
-    return order(assign(rows, lam_per_edge), mx.CAMPAIGN_ORDER_SEED if order_seed is None else order_seed)
+    return order(assign(rows), mx.CAMPAIGN_ORDER_SEED if order_seed is None else order_seed)
 
 
 def queue_hours(rows) -> dict[str, float]:
@@ -185,7 +265,7 @@ def wall_clock_hours(rows) -> float:
     return max(queue_hours(rows).values())
 
 
-def plan(rows, lam_per_edge: float, order_seed: int) -> dict:
+def plan(rows, order_seed: int) -> dict:
     """The stage's order record: per host its runs, hours, cpuset and shapes, and the shapes whose core estimate
     exceeds the headroom on their host (the attended start measures those first)."""
     n_w, hours = bench_n_w(), queue_hours(rows)
@@ -195,12 +275,12 @@ def plan(rows, lam_per_edge: float, order_seed: int) -> dict:
         shapes = sorted({_shape(r) for r in rs})
         hosts[h] = {"runs": len(rs), "hours": round(hours[h], 2), "cpuset": cpuset(h),
                     "shapes": [f"K{k}M{mm}" for k, mm in shapes],
-                    "at_risk": [f"K{k}M{mm}: {_worst([r for r in rs if _shape(r) == (k, mm)], lam_per_edge):.1f} "
+                    "at_risk": [f"K{k}M{mm}: {_worst([r for r in rs if _shape(r) == (k, mm)]):.1f} "
                                 f"cores estimated, {CORE_HEADROOM * emulation_cores(h):.1f} budget"
-                                for k, mm in shapes
-                                if not all(fits(k, mm, r["delta"], r["rho"] * lam_per_edge, h, n_w)
-                                           for r in rs if _shape(r) == (k, mm))]}
-    return {"order_seed": order_seed, "lam_per_edge": lam_per_edge, "bench": BENCH, "n_w": n_w, "rows": len(rows),
+                                for k, mm in shapes if not _fits_all([r for r in rs if _shape(r) == (k, mm)], h, n_w)]}
+    lam = _lambdas()
+    return {"order_seed": order_seed, "tokens_per_demand": lam["tokens_per_demand"],
+            "lam_star_per_edge": lam["lam_star_per_edge"], "bench": BENCH, "n_w": n_w, "rows": len(rows),
             "wall_clock_hours": round(wall_clock_hours(rows), 2), "hosts": hosts}
 
 
@@ -228,7 +308,7 @@ def cpu_failures(doc) -> list[str]:
     return []
 
 
-def run_one(r: dict, *, session: str, lam_per_edge: float, tokens_per_demand: float, kappa=None,
+def run_one(r: dict, *, session: str, tokens_per_demand: float, kappa=None,
             dry_run: bool = False) -> dict:
     """One E-S row on its VM (``r['venue']``); returns its status and gate record."""
     from src.market.ablation import Flags
@@ -239,8 +319,9 @@ def run_one(r: dict, *, session: str, lam_per_edge: float, tokens_per_demand: fl
     rd = f"results/{SUBDIR}/{rid}"
     k, mm, delta = r["clouds"], r["edges_per_cloud"], float(r["delta"])
     kappa = r["kappa"] if r.get("kappa") is not None else kappa
-    if kappa is None or r.get("cap") is None:
-        raise ValueError(f"{rid}: no kappa or no tuned values")
+    if kappa is None or r.get("cap") is None or r.get("lam_star") is None:
+        raise ValueError(f"{rid}: no kappa, tuned values or lambda*_shape (build with --stage scaleout)")
+    lam_per_edge = float(r["lam_star"])
 
     def x(cmd: str, timeout: int = 120, check: bool = True) -> str:
         return m._exec(vm, f"cd {code} && {cmd}", dry_run=dry_run, timeout=timeout, check=check) or ""
@@ -265,7 +346,7 @@ def run_one(r: dict, *, session: str, lam_per_edge: float, tokens_per_demand: fl
     manifest = {"run_id": rid, "config": r["arm"], "arm": r["arm"], "seed": r["seed"], "venue": "emulated",
                 "host": r["venue"], "clouds": k, "edges_per_cloud": mm, "brokers": k * (mm + 1),
                 "warmup_s": r["warmup_s"], "measurement_s": r["measurement_s"], "commit": m._git_commit(),
-                "epoch_t0": float(epoch_t0), "epoch_s": delta, "lam_per_edge": lam_per_edge,
+                "epoch_t0": float(epoch_t0), "epoch_s": delta, "lam_star_shape": lam_per_edge,
                 "lam_star": lam_per_edge * k * mm, "session": session, "status": "started", "t_start": time.time()}
     record_run_inference(manifest, tokens_per_demand=tokens_per_demand, service_curves={"emulated": ROOT / BENCH})
 
@@ -350,13 +431,16 @@ def _done(r: dict) -> bool:
         return False
 
 
-def run_stage(rows, *, lam_per_edge: float, tokens_per_demand: float, kappa=None, opslog, progress=print,
+def run_stage(rows, *, tokens_per_demand: float, kappa=None, opslog, progress=print,
               resume: bool = False, dry_run: bool = False, run_one=run_one) -> None:
     """One queue per VM in the CSV's order, all four in parallel under one lock session; the lock's end is the
     longest queue's minutes at 1.5 x the plan, then at the measured pace + 10%, rewritten after every run. A failed
     run or gate stops its queue at once and the others after their current run; the stage then raises."""
     from scripts.testbed_sequence import StageStopped, _stamp
 
+    check_tokens_per_demand(tokens_per_demand)
+    if any(r.get("lam_star") is None for r in rows):
+        raise SystemExit("scaleout rows without lambda*_shape: rebuild them with --stage scaleout")
     session = f"NPS-scaleout-{int(time.time())}"
     guard, stop, failures = threading.Lock(), threading.Event(), []
 
@@ -389,7 +473,7 @@ def run_stage(rows, *, lam_per_edge: float, tokens_per_demand: float, kappa=None
     write_locks()
     n = sum(map(len, queues.values()))
     log(f"scaleout start: {n} runs ({len(rows) - n} done before) on {', '.join(f'{h} {len(q)}' for h, q in queues.items())}, "
-        f"session {session}, {lam_per_edge:g} pipelines/s per edge, tokens/demand {tokens_per_demand:g}, "
+        f"session {session}, rho x lambda*_shape per edge, tokens/demand {tokens_per_demand:g}, "
         f"commit {m._git_commit()[:12]}")
 
     def queue(h: str) -> None:
@@ -399,7 +483,7 @@ def run_stage(rows, *, lam_per_edge: float, tokens_per_demand: float, kappa=None
             progress(f"{_stamp()} [scaleout {h}] {i}/{len(queues[h])} start {r['run_id']} ({left[h]:.0f} min left)")
             t = time.time()
             try:
-                res = run_one(r, session=session, lam_per_edge=lam_per_edge, tokens_per_demand=tokens_per_demand,
+                res = run_one(r, session=session, tokens_per_demand=tokens_per_demand,
                               kappa=kappa, dry_run=dry_run)
             except Exception as e:  # noqa: BLE001 - run_one tore its compose down; stop the stage
                 res = {"status": "aborted", "gate": {"failures": [f"run raised {e!r}"]}}
@@ -440,3 +524,20 @@ def run_stage(rows, *, lam_per_edge: float, tokens_per_demand: float, kappa=None
     finally:
         for vm in m.VMS:
             m.remove_lock(vm, session, dry_run=dry_run)
+
+
+def main(argv=None) -> None:
+    import argparse
+
+    ap = argparse.ArgumentParser(description="E-S stage helpers")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    w = sub.add_parser("lambdas", help=f"write {LAMBDA_FILE} (needs numpy: the laptop)")
+    w.add_argument("--tokens-per-demand", type=float, required=True)
+    a = ap.parse_args(argv)
+    doc = write_lambdas(a.tokens_per_demand)
+    for key, lam in doc["lam_star_per_edge"].items():
+        print(f"{key}: {lam:.3f} pipelines/s per edge")
+
+
+if __name__ == "__main__":
+    main()

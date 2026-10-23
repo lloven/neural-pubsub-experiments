@@ -1,0 +1,14 @@
+# E-S per-edge load bound per shape (python3 -m scripts.scaleout.stage lambdas): min(edge bound, cloud bound
+# / M), pipelines/s per edge; a row offers rho x this per edge. Generated; do not edit.
+tokens_per_demand: 3615.0
+bench: deploy/capacity/vm1.json
+lam_star_per_edge:
+  K1M2: 1.97015
+  K1M3: 1.97015
+  K2M1: 1.97015
+  K1M7: 1.657433
+  K2M3: 1.97015
+  K2M7: 1.657433
+  K4M3: 1.97015
+  K4M7: 1.657433
+  K8M3: 1.97015
