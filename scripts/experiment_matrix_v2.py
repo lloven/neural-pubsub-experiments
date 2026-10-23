@@ -397,7 +397,10 @@ def main(argv=None) -> None:
     ap.add_argument("--variant", default="right-sized", choices=["right-sized", "full", "minimal-smoke"])
     ap.add_argument("--tuning", action="store_true", help="emit only the tuning cells (refuses evaluation seeds)")
     ap.add_argument("--seeds", type=int, nargs="+", default=None, help="tuning seeds (default TUNING_SEEDS)")
-    ap.add_argument("--stage", choices=["smoke", "knee", "kappa", "pilot", "campaign"], help="emit one stage's rows")
+    ap.add_argument("--stage", choices=["smoke", "knee", "kappa", "pilot", "campaign", "scaleout"],
+                    help="emit one stage's rows")
+    ap.add_argument("--lam-per-edge", type=float, default=None,
+                    help="scaleout: offered pipelines/s per edge at rho 1 (host budgets; the driver's --lam-star)")
     ap.add_argument("--knee-delta", type=float, default=TESTBED_DELTA, help="knee rows at this Delta (fixed-point rerun)")
     ap.add_argument("--epoch-s", type=float, default=None, help="the Delta the rows run at: required for the kappa stage; the label of the tuning and pilot rows")
     ap.add_argument("--kappa-grid", type=float, nargs="+", default=list(KAPPA_GRID), help="kappa stage: the grid")
@@ -411,7 +414,7 @@ def main(argv=None) -> None:
     a = ap.parse_args(argv)
     if a.seeds and not a.tuning:
         ap.error("--seeds applies to --tuning only; evaluation seeds are fixed")
-    calibrated = a.tuning or a.stage in ("pilot", "campaign") or (not a.stage and a.variant != "minimal-smoke")  # campaign rows too
+    calibrated = a.tuning or a.stage in ("pilot", "campaign", "scaleout") or (not a.stage and a.variant != "minimal-smoke")  # campaign rows too
     if a.kappa is not None and not calibrated:
         ap.error("--kappa applies to the tuning, pilot and campaign rows only")
     kappa = None
@@ -425,12 +428,18 @@ def main(argv=None) -> None:
     if a.stage:
         if a.stage in ("kappa", "campaign") and a.epoch_s is None:
             ap.error(f"--stage {a.stage} needs --epoch-s (the Delta the stage runs at)")
-        if a.stage == "campaign" and not a.tuned:
-            ap.error("--stage campaign needs --tuned (deploy/tuned.yaml)")
+        if a.stage in ("campaign", "scaleout") and not a.tuned:
+            ap.error(f"--stage {a.stage} needs --tuned (deploy/tuned.yaml)")
+        if a.stage == "scaleout" and a.lam_per_edge is None:
+            ap.error("--stage scaleout needs --lam-per-edge (offered pipelines/s per edge at rho 1)")
         kw = {"knee": {"delta": a.knee_delta}, "kappa": {"delta": a.epoch_s, "kappas": tuple(a.kappa_grid)},
               "pilot": {"delta": a.epoch_s or TESTBED_DELTA}}
-        rows = (build_campaign(a.epoch_s, a.order_seed) if a.stage == "campaign"
-                else build_stage(a.stage, **kw.get(a.stage, {})))
+        if a.stage == "scaleout":
+            from scripts.scaleout import stage as es
+            rows = es.build(a.lam_per_edge, a.order_seed)
+        else:
+            rows = (build_campaign(a.epoch_s, a.order_seed) if a.stage == "campaign"
+                    else build_stage(a.stage, **kw.get(a.stage, {})))
         if kappa is not None:
             rows = apply_kappa(rows, kappa)
         if a.tuned:
@@ -441,6 +450,17 @@ def main(argv=None) -> None:
             side.write_text(f"# run order of {a.out.name}: seed blocks ascending, each shuffled by one "
                             f"random.Random(order_seed)\norder_seed: {a.order_seed}\nrows: {len(rows)}\n")
             print(f"order seed {a.order_seed} -> {side}")
+        if a.stage == "scaleout":
+            import yaml
+
+            side = a.out.with_suffix(".order.yaml")
+            doc = es.plan(rows, a.lam_per_edge, a.order_seed)
+            side.write_text(f"# hosts and run order of {a.out.name}: per host, seed blocks ascending, each shuffled by "
+                            f"one random.Random(order_seed)\n" + yaml.safe_dump(doc, sort_keys=False))
+            for h, x in doc["hosts"].items():
+                print(f"  {h} cores {x['cpuset']}: {x['runs']} runs, {x['hours']:.1f} h, {' '.join(x['shapes'])}"
+                      + (f"; AT RISK {'; '.join(x['at_risk'])}" if x["at_risk"] else ""))
+            print(f"wall clock {doc['wall_clock_hours']:.1f} h (the longest queue at the planned minutes) -> {side}")
         print(f"{a.stage}: {len(rows)} runs, {sum(r['minutes'] for r in rows) / 60:.2f} h serial -> {a.out}")
         return
     try:
