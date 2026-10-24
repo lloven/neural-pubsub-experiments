@@ -201,9 +201,14 @@ def g_b(run_dir, tpd: float) -> dict:
 
 def g_c(run_dir, tpd: float) -> dict:
     """The ledger against the tick lines. Capacity: O_v at a tick plus the epoch's commits <= C_v; under
-    capacity_semantics "continuous" (B1-continuous admits on the live C_v - O_v) O_v <= C_v after every commit."""
+    capacity_semantics "continuous" (B1-continuous admits on the live C_v - O_v) O_v <= C_v after every commit.
+    LED0 (RESERVATION_LEDGER off) over-commits by design: there the per-epoch overflows are counted (over_commit),
+    the bookkeeping checks still fail."""
     fpath = Path(run_dir) / "flags.json"
-    continuous = fpath.exists() and json.loads(fpath.read_text()).get("capacity_semantics") == "continuous"
+    flags = json.loads(fpath.read_text()) if fpath.exists() else {}
+    continuous = flags.get("capacity_semantics") == "continuous"
+    led0 = flags.get("RESERVATION_LEDGER") == "off"
+    over = 0
     recs = read_run(run_dir)
     stages = _stages(run_dir)
     done = {(r["domain"], r["pipeline"], r["stage"]) for r in _stage_rows(run_dir) if str(r.get("success")) == "True"}
@@ -261,7 +266,9 @@ def g_c(run_dir, tpd: float) -> dict:
             if prev is not None and not continuous:  # the work committed in epoch prev.epoch on top of O_v at its tick
                 for v, c in prev.capacity_s.items():
                     x = prev.outstanding_s.get(v, 0.0) + admitted[v]
-                    if x > c + 1e-6:
+                    if x > c + 1e-6 and led0:
+                        over += 1
+                    elif x > c + 1e-6:
                         fail.append(f"G-c {dom} epoch {prev.epoch} {v} O_v plus admitted {x:.6g} > C_v {c:.6g}")
             for v, logged in line.outstanding_s.items():
                 checks += 1
@@ -269,7 +276,7 @@ def g_c(run_dir, tpd: float) -> dict:
                 if abs(got - logged) > 1e-6:
                     fail.append(f"G-c {dom} epoch {line.epoch} {v} O_v {logged:.6g} != recomputed {got:.6g}")
             prev = line
-    return {"checks": checks, "failures": fail}
+    return {"checks": checks, "failures": fail, "over_commit": over}
 
 
 def fault_window(run_dir, topology, epoch_t0: float, epoch_s: float):

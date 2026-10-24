@@ -762,11 +762,13 @@ def test_central_broker_hears_every_vm_by_health_answers_and_reports():
     assert r.status_code == 409 and "capacity" in r.text
 
 
-@pytest.mark.parametrize("semantics", ["continuous", "epoch"])
+@pytest.mark.parametrize("semantics", ["continuous", "epoch", "led0"])
 def test_g_c_checks_b1_continuous_live_and_the_epoch_arms_per_epoch(tmp_path, semantics):
     """B1-continuous admits against the live C_v - O_v, so freed work is refilled inside the epoch: the per-epoch
     G-c (O_v at the tick plus the epoch's commits <= C_v) fails it by design (campaign: 1,116 failures on its first
-    row). Under capacity_semantics "continuous" G-c checks O_v <= C_v after every commit instead."""
+    row). Under capacity_semantics "continuous" G-c checks O_v <= C_v after every commit instead. LED0 (no hold, no
+    within-epoch decrement) over-commits by design (its first campaign row: 835 failures, all this line), so there
+    the per-epoch overflow is LED0's measurement, counted in over_commit, not a failure."""
     import json
     from scripts.replay import gates
     from src.broker.b1_v2 import CentralEpochLog
@@ -785,9 +787,13 @@ def test_g_c_checks_b1_continuous_live_and_the_epoch_arms_per_epoch(tmp_path, se
     assert p.place("pidX", dag, request(origin="E1"), name="rX")[0] is not None   # ... and is refilled at once
     log.tick(1)
     log.flush()
-    (tmp_path / "flags.json").write_text(json.dumps({"capacity_semantics": semantics}))
-    fails = gates.g_c(tmp_path, TPD)["failures"]
+    (tmp_path / "flags.json").write_text(json.dumps({"RESERVATION_LEDGER": "off"} if semantics == "led0"
+                                                    else {"capacity_semantics": semantics}))
+    gc = gates.g_c(tmp_path, TPD)
+    fails = gc["failures"]
     if semantics == "continuous":
         assert fails == []
+    elif semantics == "led0":
+        assert fails == [] and gc["over_commit"] > 0
     else:
         assert fails and all("O_v plus admitted" in f for f in fails)
