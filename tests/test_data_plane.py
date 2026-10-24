@@ -244,3 +244,63 @@ def test_replay_identities_hold_on_direct(tmp_path, arm):
         assert r.failures == [], (r.epoch, r.failures)  # V-1, V-2, V-6
         assert r.exposure + r.rule + r.staleness == pytest.approx(r.w_f - r.w_dep)
     assert totals["epochs_failed"] == 0 and totals["w_dep"] > 0
+
+
+async def _strand(fed, vm, rid="r1"):
+    """r1 (cqi_chain at E1) admitted with every stage on ``vm``'s workers held unrun: what a SIGKILLed worker leaves
+    (accepted, never run, never reported). Returns the plan's node for the first held stage, now down."""
+    import src.worker.worker as wk
+
+    held = {w.config.node_id for w in fed.workers if VM_OF_WORKER[w.config.node_id] == vm}
+    run = wk.Worker._run_direct
+
+    async def gated(self, a, st):
+        if self.config.node_id in held:
+            await asyncio.Event().wait()
+        await run(self, a, st)
+
+    wk.Worker._run_direct = gated
+    try:
+        await fed.start()
+        await fed.tick(0)
+        await fed.submit(offered(rid))
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+    finally:
+        wk.Worker._run_direct = run
+    plan = fed.brokers["E1"].pipelines[rid].plan
+    victim = next(s["node"] for s in plan["stages"].values() if s["node"] in held)
+    fed.router.down.add(victim)
+    return victim
+
+
+@pytest.mark.parametrize("vm,host", [("vm1", "E1"), ("vm3", "C")])
+def test_a_dead_worker_is_evicted_and_its_stranded_pipeline_fails(tmp_path, vm, host):
+    """E-F: a SIGKILLed worker never deregisters and never reports the stage it accepted. With no
+    worker liveness the DEP brokers kept planning onto it (completion after kill_half: 0 of 1,113) and its stage stayed
+    in O_v to the run's end. The domain broker sweeps its workers as the centralised broker does
+    (health_check_max_failures consecutive failed /health probes): a dead worker leaves this domain's plans and its
+    Export, and a pipeline stranded on it fails at its origin, which releases it on every host. ``host``: the dead
+    worker's domain (the origin itself, or a peer whose Export the origin reads)."""
+    fed = Fed(tmp_path, flags=DIRECT)
+
+    async def go():
+        victim = await _strand(fed, vm)
+        b, origin = fed.brokers[host], fed.brokers["E1"]
+        for _ in range(b.config.health_check_max_failures - 1):
+            await b.check_workers()
+        assert victim in b.workers                                  # consecutive failures, not one blip
+        await b.check_workers()
+        assert victim not in b.workers
+        await fed.tick(1)                                           # the Export no longer lists it
+        assert all(victim not in p.workers for d, x in fed.brokers.items() if d != host for p in x.peers.values())
+        await origin.check_workers()
+        assert origin.completed["r1"]["success"] is False
+        for x in fed.brokers.values():                              # released on every host
+            assert not x.host.work._open.get("r1")
+        await fed.submit(offered("r2"))                             # new plans avoid it
+        await fed.drain()
+        assert origin.completed["r2"]["success"] is True
+        await fed.close()
+
+    asyncio.run(go())

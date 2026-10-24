@@ -75,6 +75,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException
 
 from src.broker import admission as adm
+from src.broker import health_safety
 from src.broker.b1_v2 import DISPATCH_COLUMNS
 from src.broker.models import RegisterRequest, RegisterResponse, StageResultRequest
 from src.broker.route_dispatch import segments, stage_assignment
@@ -234,6 +235,8 @@ class DomainConfig:
     hba_epoch_steps: int = 16  # HBA: CBRA rounds per epoch (src.market.hba DEVIATION 9); ~55 ms a round on 5GTN
     http_timeout_s: float = 10.0
     dispatch_timeout_s: float = 120.0
+    health_check_interval_s: float = 5.0  # worker liveness, as the centralised broker's (neural_broker)
+    health_check_max_failures: int = 3
     # V-5 (12-PLAN V15 ruling 1): the templates the run offers; their recipes (plus pending fragments) are the
     # blocks' recipe sets, so a single-template run exports single-recipe blocks
     templates: tuple[str, ...] = tuple(TEMPLATES)
@@ -311,6 +314,7 @@ class PeerHost:
         self.stage_prices: dict[str, float] = {}  # SL
         self.residual_at_tick: dict[str, float] = {}  # SL
         self.workers: dict[str, list] = {}  # direct data plane: node -> [vm, url]
+        self.gone: set[str] = set()  # workers a later Export no longer lists (dead: check_workers)
 
     def update(self, msg: Mapping) -> None:
         if self.epoch is not None and msg["epoch"] < self.epoch:
@@ -324,6 +328,8 @@ class PeerHost:
         self.rtt_min_ms = dict(msg.get("rtt_min_ms") or {})
         self.stage_prices = dict(msg.get("stage_type_posted_price") or {})
         self.residual_at_tick = dict(msg.get("residuals_s") or {})
+        if "workers" in msg:
+            self.gone |= self.workers.keys() - msg["workers"].keys()
         self.workers = dict(msg.get("workers") or {})
 
     def call(self, path: str, body: dict) -> dict:
@@ -446,6 +452,8 @@ class DomainBroker:
         self._tick_pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix=f"tick-{self.domain}")
         self.peers = {d: PeerHost(d, u, c.topology, c.flags, self._call_sync) for d, u in c.peers.items()}
         self.workers: dict[str, WorkerRef] = {}
+        self._worker_failures: dict[str, int] = {}
+        self._dead: set[str] = set()
         self._rr = itertools.count()
         self._log = EpochLog(c.run_dir, c.domain) if c.run_dir is not None else None
         self._exa_log = EpochLog(c.run_dir, "exa") if c.run_dir is not None and c.role == "cloud" else None
@@ -698,6 +706,7 @@ class DomainBroker:
         clock = self.config.clock
         k = clock.index(self.now())
         probe: Optional[asyncio.Task] = None
+        health = asyncio.get_running_loop().create_task(self._health_loop())
         try:
             while not self._stopped:
                 while (wait := clock.start(k + 1) - self.now()) > 0:  # the loop's timer may wake a hair early
@@ -710,8 +719,63 @@ class DomainBroker:
                     probe = asyncio.get_running_loop().create_task(self.probe_rtt())
                 await self.epoch_tick(k)
         finally:
+            health.cancel()
             if probe is not None:
                 probe.cancel()
+
+    async def _health_loop(self) -> None:
+        while not self._stopped:
+            await asyncio.sleep(self.config.health_check_interval_s)
+            try:
+                await self.check_workers()
+            except Exception:  # noqa: BLE001 - a failed sweep must not end liveness for the run
+                log.exception("%s: worker sweep failed", self.domain)
+
+    async def check_workers(self) -> None:
+        """One liveness sweep, the centralised broker's rule: a worker failing ``health_check_max_failures``
+        consecutive /health probes is dead (``health_safety``: broker-side errors do not count, one sweep evicts at
+        most a quorum share). A dead worker leaves this domain's plans and its Export, and every pipeline stranded on
+        a dead worker fails (a SIGKILLed worker never deregisters and never reports the stage it accepted)."""
+        async def probe(n: str, w: WorkerRef):
+            try:
+                (await self.client.get(f"{w.url.rstrip('/')}/health", timeout=2.0)).raise_for_status()
+                return n, True
+            except Exception as exc:  # noqa: BLE001 - a silent worker is what the sweep detects
+                return n, False if health_safety.is_worker_fault(exc) else None
+
+        fleet, dead = dict(self.workers), []
+        for n, ok in await asyncio.gather(*(probe(n, w) for n, w in fleet.items())):
+            if ok:
+                self._worker_failures.pop(n, None)
+            elif ok is False:
+                self._worker_failures[n] = self._worker_failures.get(n, 0) + 1
+                if self._worker_failures[n] >= self.config.health_check_max_failures:
+                    dead.append(n)
+        for n in health_safety.evictable(dead, len(fleet)):
+            self.workers.pop(n, None)
+            self._worker_failures.pop(n, None)
+            self._dead.add(n)
+            log.error("%s: worker %s dead after %d failed probes; fleet is now %d", self.domain, n,
+                      self.config.health_check_max_failures, len(self.workers))
+        await self._fail_stranded()
+
+    async def _fail_stranded(self) -> None:
+        """Fail what a dead worker holds: a segment here with an unfinished stage on it, and, at the origin, a
+        pipeline whose plan puts a stage on it (its host may never have heard of the segment)."""
+        gone = self._dead.union(*(p.gone for p in self.peers.values()))
+        if not gone:
+            return
+        for run in [r for r in self.segs.values() if r.plan is not None and not r.over]:
+            node = {s: run.rows.get(s, {}).get("node", run.plan["stages"][s]["node"]) for s in run.stages}
+            sid = next((s for s in run.stages if s not in run.finished | run.skipped and node[s] in gone), None)
+            if sid is not None:
+                await self._stage_failed(run, sid, f"worker {node[sid]} dead")
+        # ponytail: a stage that already finished on the dead worker also counts; at detection (~15 s after the
+        # kill) such a pipeline is long past its deadline, so its completion was already lost
+        for rid, p in list(self.pipelines.items()):
+            if (rid not in self.completed and p.plan is not None
+                    and any(s["node"] in gone for s in p.plan["stages"].values())):
+                await self.complete({"req_id": rid, "success": False, "error": "a planned worker died"})
 
     async def probe_rtt(self) -> None:
         """k rounds probing every peer's ``/health`` concurrently (each probe bounded by min(timeout, Delta));
