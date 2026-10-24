@@ -1,0 +1,425 @@
+"""The E-S scale-out stage on the four testbed VMs: one run's whole nested topology on one VM, four runs in parallel
+(one queue per VM), host budgets from the scale-out compose, seeds, per-run gates, lock and resume. No ssh, Docker
+or HTTP: every remote command goes through a fake ``_exec``."""
+
+from __future__ import annotations
+
+import json
+import time
+from collections import Counter
+from types import SimpleNamespace
+
+import pytest
+import yaml
+
+from scripts import experiment_matrix_v2 as mx
+from scripts import multi_vm_runner as m
+from scripts import testbed_sequence as ts
+from scripts.scaleout import gen_topology as gt
+from scripts.scaleout import stage as st
+
+TPD = 3615.0
+
+
+@pytest.fixture(scope="module")
+def rows():
+    return st.build()
+
+
+# ------------------------------------------------------------------ budgets from the scale-out compose
+
+
+@pytest.mark.parametrize("k,mm", [(1, 2), (2, 3), (4, 7)])
+def test_container_budget_is_the_generated_compose(tmp_path, k, mm):
+    """The budget counts what gen_topology deploys with the stage's bench: per node a broker, N_w workers and a
+    sampled-sleep server, plus one generator per edge."""
+    gt.generate(tmp_path, clouds=k, edges_per_cloud=mm, bench=st.ROOT / st.BENCH, models=st.ROOT / "deploy/models.yaml")
+    svcs = yaml.safe_load((tmp_path / "docker-compose.yaml").read_text())["services"]
+    assert st.containers(k, mm, st.bench_n_w()) == len(svcs)
+
+
+def test_the_largest_shapes_do_not_fit_vm1_and_the_smallest_do():
+    for k, mm in ((4, 7), (8, 3), (2, 7), (4, 3)):
+        assert not st.fits(k, mm, 0.5, 1.3 * st.lam_star(k, mm), "vm1"), (k, mm)
+    assert st.memory_gb(4, 7, st.bench_n_w()) > st.HOSTS["vm1"][1]  # 32 brokers: not even the RAM
+    for k, mm in ((1, 2), (1, 3), (2, 1)):
+        assert st.fits(k, mm, 0.5, 1.3 * st.lam_star(k, mm), "vm1"), (k, mm)
+    assert st.cpuset("vm1") == "1-3" and st.cpuset("vm2") == "1-7"  # core 0 is the control core
+
+
+def test_core_estimate_grows_with_edges_rate_and_the_export_mesh():
+    base = st.cores_needed(2, 3, 2.0, 2.0)
+    assert st.cores_needed(4, 3, 2.0, 2.0) > base and st.cores_needed(2, 3, 2.0, 4.0) > base
+    assert st.cores_needed(2, 3, 0.5, 2.0) > base  # B (B - 1) Exports per epoch: Delta 0.5 costs most
+
+
+# ------------------------------------------------------------------ per-shape load: lambda*_shape
+
+
+def test_testbed_shape_reproduces_the_single_cloud_predictor(tmp_path):
+    """K 1, M 2 is the testbed's own shape: lambda*_shape per edge is predict_lambda on its deploy dir over 2."""
+    gt.generate(tmp_path, clouds=1, edges_per_cloud=2, bench=st.ROOT / st.BENCH, models=st.ROOT / "deploy/models.yaml")
+    assert st.shape_bounds(1, 2, TPD)["lam_star"] == pytest.approx(ts.predict_lambda(TPD, tmp_path) / 2, rel=1e-9)
+
+
+@pytest.mark.parametrize("k", [1, 2, 4])
+def test_seven_edge_shapes_load_their_cloud_at_nominal_rho_not_above(k):
+    """lambda*_shape = min(edge bound, cloud bound / M): at rho x lambda*_shape per edge, a cloud's M edges offer it
+    at most rho x its bound; with M = 7 the cloud binds, so the cloud is loaded at exactly rho."""
+    b = st.shape_bounds(k, 7, TPD)
+    assert b["lam_star"] == pytest.approx(b["cloud"] / 7) and b["cloud"] / 7 < b["edge"]
+    assert 7 * b["lam_star"] <= b["cloud"] * (1 + 1e-12)
+    small = st.shape_bounds(k, 3, TPD)
+    assert small["lam_star"] == pytest.approx(min(small["edge"], small["cloud"] / 3))
+
+
+def test_committed_lambda_table_matches_the_model():
+    doc = yaml.safe_load((st.ROOT / st.LAMBDA_FILE).read_text())
+    assert doc["tokens_per_demand"] == TPD and doc["bench"] == st.BENCH
+    for key, lam in doc["lam_star_per_edge"].items():
+        k, mm = (int(x) for x in key[1:].split("M"))
+        assert lam == pytest.approx(st.shape_bounds(k, mm, TPD)["lam_star"], rel=1e-6), key
+    assert set(doc["lam_star_per_edge"]) == {f"K{k}M{mm}" for k, mm in mx.SCALE_OUT_SHAPES}
+
+
+def test_every_row_carries_its_shapes_lambda(rows):
+    assert all(r["lam_star"] == st.lam_star(r["clouds"], r["edges_per_cloud"]) for r in rows)
+
+
+def test_driver_refuses_a_lambda_table_at_other_tokens_per_demand(rows, tmp_path):
+    with pytest.raises(SystemExit, match="tokens per demand"):
+        st.check_tokens_per_demand(2048.0)
+    st.check_tokens_per_demand(TPD)
+
+
+# ------------------------------------------------------------------ rows, hosts, seeds, order
+
+
+def test_all_es_rows_each_on_one_host_with_shapes_whole_on_vm1(rows):
+    es = [r for r in mx.build("right-sized") if r["experiment"] == "E-S"]
+    assert len(rows) == len(es) == 1080 and {r["run_id"] for r in rows} == {r["run_id"] for r in es}
+    assert {r["venue"] for r in rows} == set(st.HOSTS)
+    on = {h: {(r["clouds"], r["edges_per_cloud"]) for r in rows if r["venue"] == h} for h in st.HOSTS}
+    assert all(st.fits(k, mm, 0.5, 1.3 * st.lam_star(k, mm), "vm1") for k, mm in on["vm1"])
+    assert not on["vm1"] & (on["vm2"] | on["vm3"] | on["vm4"])  # a shape on vm1 is on vm1 only
+    n = Counter(r["venue"] for r in rows)
+    assert max(n[h] for h in ("vm2", "vm3", "vm4")) - min(n[h] for h in ("vm2", "vm3", "vm4")) <= 1
+    assert n["vm1"] * mx.SHORT_MIN <= sum(r["minutes"] for r in rows) / len(st.HOSTS) + 1e-9
+
+
+def test_wall_clock_is_the_longest_queue(rows):
+    hours = st.queue_hours(rows)
+    assert sum(hours.values()) == pytest.approx(1080 * mx.SHORT_MIN / 60)
+    assert st.wall_clock_hours(rows) == max(hours.values()) == pytest.approx(280 * mx.SHORT_MIN / 60)
+
+
+def test_scaleout_rows_are_evaluation_seeds_and_dev_or_tuning_seeds_are_refused(rows):
+    assert {r["seed"] for r in rows} == set(mx.EVALUATION_SEEDS[:5]) and {r["seed_role"] for r in rows} == {"evaluation"}
+    tuned = mx.apply_tuned(rows, {"posted_cap": 20.0, "posted_onset": 0.0, "cbba_parallelism": 64.0})
+    ts.check_stage_rows("scaleout", tuned, epoch_s=None)
+    with pytest.raises(SystemExit, match="seed"):
+        ts.check_stage_rows("scaleout", tuned[:1] + [{**tuned[1], "seed": 12}], epoch_s=None)
+    with pytest.raises(SystemExit, match="tuned"):
+        ts.check_stage_rows("scaleout", rows, epoch_s=None)
+    with pytest.raises(SystemExit, match="host"):
+        ts.check_stage_rows("scaleout", [{**tuned[0], "venue": "local"}], epoch_s=None)
+
+
+def test_run_order_is_seeded_blocked_by_seed_per_host_and_reproducible(rows):
+    again, other = st.build(), st.build(order_seed=7)
+    assert [r["run_id"] for r in again] == [r["run_id"] for r in rows]
+    assert [r["run_id"] for r in other] != [r["run_id"] for r in rows]
+    for h in st.HOSTS:
+        seeds = [r["seed"] for r in rows if r["venue"] == h]
+        assert seeds == sorted(seeds)  # seed blocks ascending on every host
+        block = [r["run_id"] for r in rows if r["venue"] == h and r["seed"] == 101]
+        assert block != sorted(block)  # shuffled within the block
+
+
+def test_matrix_cli_writes_the_stage_csv_and_its_order_file(tmp_path):
+    (tmp_path / "tuned.yaml").write_text("posted_cap: 20.0\nposted_onset: 0.0\ncbba_parallelism: 64.0\n")
+    (tmp_path / "kappa.yaml").write_text("kappa: 4.0\n")
+    out = tmp_path / "scaleout.csv"
+    mx.main(["--stage", "scaleout", "--tuned", str(tmp_path / "tuned.yaml"),
+             "--kappa-file", str(tmp_path / "kappa.yaml"), "--out", str(out)])
+    back = mx.read_matrix(out)
+    assert len(back) == 1080 and {r["kappa"] for r in back} == {4.0} and {r["cap"] for r in back} == {20.0}
+    assert {r["venue"] for r in back} == set(st.HOSTS)
+    order = yaml.safe_load((tmp_path / "scaleout.order.yaml").read_text())
+    assert order["order_seed"] == mx.CAMPAIGN_ORDER_SEED and order["tokens_per_demand"] == TPD
+    assert order["lam_star_per_edge"]["K1M2"] == pytest.approx(st.lam_star(1, 2))
+    assert {r["lam_star"] for r in back if (r["clouds"], r["edges_per_cloud"]) == (4, 7)} == {st.lam_star(4, 7)}
+    assert sum(order["hosts"][h]["runs"] for h in st.HOSTS) == 1080 and order["wall_clock_hours"] > 30
+
+
+# ------------------------------------------------------------------ one run on one VM
+
+
+@pytest.fixture
+def remote(monkeypatch, tmp_path):
+    seen = SimpleNamespace(cmds=[], files={})
+    monkeypatch.setattr(m, "VMS", [m.VMConfig(f"vm{i}", f"10.0.0.{i}", f"host{i}", "x.env", "edge", f"d{i}")
+                                   for i in range(1, 5)])
+
+    def fake(vm, cmd, dry_run=False, timeout=60, check=False, local_vm_override=None):
+        seen.cmds.append((vm.name, cmd))
+        if "printf '%s'" in cmd:
+            path = cmd.rsplit("> ", 1)[1]
+            seen.files[path] = cmd
+        if "/health" in cmd:
+            return "ok\n" * 64
+        if "docker wait" in cmd:
+            return "0\n" * cmd.count("nps-emu-g-")
+        if "/proc/stat" in cmd:  # first read idle, second read half busy since
+            seen.stat = getattr(seen, "stat", -1) + 1
+            b = 50 * seen.stat
+            return "".join(f"cpu{c} {b} 0 0 {1000 + b} 0 0 0 0 0 0\n" for c in range(8))
+        if "gates.json" in cmd and cmd.startswith("cat"):
+            return json.dumps({"ok": True, "failures": []})
+        return ""
+
+    monkeypatch.setattr(m, "_exec", fake)
+    return seen
+
+
+def _row(rows, k=2, mm=3, arm="DEP", host=None):
+    r = next(r for r in rows if (r["clouds"], r["edges_per_cloud"], r["arm"]) == (k, mm, arm)
+             and (host is None or r["venue"] == host))
+    return {**r, "kappa": 4.0, "cap": 20.0, "onset": 0.0, "parallelism": 64.0}
+
+
+def test_one_run_sets_aside_generates_runs_tears_down_and_gates_on_its_own_vm(remote, rows):
+    r = _row(rows)
+    res = st.run_one(r, session="NPS-scaleout-1", tokens_per_demand=TPD)
+    assert res["status"] == "completed" and res["gate"]["ok"]
+    hosts = {h for h, _ in remote.cmds}
+    assert hosts == {r["venue"]}  # nothing on any other VM
+    cmds = [c for _, c in remote.cmds]
+    idx = lambda s: next(i for i, c in enumerate(cmds) if s in c)  # noqa: E731
+    assert idx(".stale") < idx("scripts.scaleout.gen_topology") < idx(" up -d") < idx("--profile gen") \
+        < idx(" down") < idx("scripts.testbed_sequence gate")
+    gen = cmds[idx("scripts.scaleout.gen_topology")]
+    assert f"--clouds {r['clouds']} --edges-per-cloud {r['edges_per_cloud']}" in gen and f"--bench {st.BENCH}" in gen
+    assert f"--cpuset {st.cpuset(r['venue'])}" in gen and "--cpuset-cpus 0" in gen
+    up = cmds[idx(" up -d")]
+    edges = r["clouds"] * r["edges_per_cloud"]
+    assert f"LAM_STAR={r['lam_star'] * edges:g}" in up and f"EPOCH_S={r['delta']:g}" in up and "KAPPA=4" in up
+    assert f"RUN_ID={r['run_id']}" in up and f"SEED={r['seed']}" in up and f"RHO={r['rho']:g}" in up
+    assert "POSTED_CAP=20" in up and "WORKER_INFERENCE_TOKENS_PER_DEMAND=3615" in up
+    assert "--cpuset-cpus 0" in cmds[idx("scripts.testbed_sequence gate")]
+    manifest = next(v for p, v in remote.files.items() if p.endswith("manifest.json"))
+    assert "emulated" in manifest and r["venue"] in manifest
+    assert any(p.endswith("cpu.json") for p in remote.files)
+    assert any(p.endswith("inference-metrics.json") for p in remote.files)
+
+
+def test_one_run_tears_down_when_a_step_raises(remote, rows, monkeypatch):
+    fake = m._exec
+
+    def boom(vm, cmd, **k):
+        if "--profile gen up" in cmd:
+            raise RuntimeError("generator failed")
+        return fake(vm, cmd, **k)
+
+    monkeypatch.setattr(m, "_exec", boom)
+    with pytest.raises(RuntimeError, match="generator"):
+        st.run_one(_row(rows), session="s", tokens_per_demand=TPD)
+    after = [c for _, c in remote.cmds][-4:]
+    assert any(" down" in c for c in after) and '"status": "aborted"' in remote.files[next(p for p in remote.files if p.endswith("manifest.json"))]
+
+
+def test_dry_run_of_one_row_touches_nothing(remote, rows):
+    res = st.run_one(_row(rows), session="s", tokens_per_demand=TPD, dry_run=True)
+    assert res["status"] == "dry-run" and not remote.files
+
+
+# ------------------------------------------------------------------ the parallel driver
+
+
+@pytest.fixture
+def cluster(monkeypatch, remote):
+    seen = SimpleNamespace(calls=[], runs=[], lock_owner=None, fail=set())
+
+    def idle(vm, session, dry_run=False):
+        seen.calls.append(("idle", vm.name))
+        if seen.lock_owner and seen.lock_owner != session:
+            raise RuntimeError(f"{vm.name} is in use: lock {seen.lock_owner}")
+
+    monkeypatch.setattr(m, "assert_cluster_idle", idle)
+    monkeypatch.setattr(m, "write_lock", lambda vm, s, end, dry_run=False, start=None:
+                        seen.calls.append(("lock", vm.name, s, end, start)))
+    monkeypatch.setattr(m, "remove_lock", lambda vm, s, dry_run=False: seen.calls.append(("unlock", vm.name, s)))
+
+    def run_one(r, **k):
+        seen.runs.append((r["venue"], r["run_id"], k))
+        bad = r["run_id"] in seen.fail
+        if not bad and seen.fail:
+            time.sleep(0.05)  # the failing queue reports before the others finish their current run
+        return {"status": "completed", "gate": {"ok": not bad, "failures": ["V-2 epoch 3"] if bad else []}}
+
+    seen.run_one = run_one
+    return seen
+
+
+def _drive(tmp_path, rows, cluster, **kw):
+    lines = []
+    st.run_stage(rows, tokens_per_demand=TPD, opslog=tmp_path / "OPS.md",
+                 progress=lines.append, run_one=cluster.run_one, **kw)
+    return lines
+
+
+def _few(rows, n=3):
+    return [r for h in st.HOSTS for r in [x for x in rows if x["venue"] == h][:n]]
+
+
+def test_driver_runs_one_queue_per_vm_under_one_lock_and_releases(cluster, tmp_path, rows):
+    few = _few(rows)
+    lines = _drive(tmp_path, few, cluster)
+    by = {h: [rid for v, rid, _ in cluster.runs if v == h] for h in st.HOSTS}
+    assert all(by[h] == [r["run_id"] for r in few if r["venue"] == h] for h in st.HOSTS)  # each VM's own order
+    locks = [c for c in cluster.calls if c[0] == "lock"]
+    assert len({c[2] for c in locks}) == 1 and {c[1] for c in locks} == set(st.HOSTS)
+    assert len({c[4] for c in locks}) == 1  # the lock keeps its start
+    assert len(locks) >= len(st.HOSTS) * (1 + len(few) - 1)  # refreshed after every run
+    assert sum(c[0] == "unlock" for c in cluster.calls) == len(st.HOSTS)
+    log = (tmp_path / "OPS.md").read_text()
+    assert "scaleout start" in log and "scaleout done" in log and log.count("gates PASS") == len(few)
+    assert all("lock to " in x for x in log.splitlines() if "gates PASS" in x)
+
+
+def test_driver_refreshes_the_lock_end_from_the_measured_pace_of_the_longest_queue(cluster, tmp_path, rows, monkeypatch):
+    clock = iter(range(0, 10 ** 7, 30))
+    monkeypatch.setattr(st.time, "time", lambda: float(next(clock)))
+    few = _few(rows, 2)
+    _drive(tmp_path, few, cluster)
+    locks = [c for c in cluster.calls if c[0] == "lock"]
+    start = locks[0][4]
+    assert locks[0][3] - start >= 60 * 1.5 * 2 * mx.SHORT_MIN  # the longest queue, 1.5 x the plan
+    assert min(c[3] for c in locks[len(st.HOSTS):]) < locks[0][3]  # runs take seconds here: the measured pace
+
+
+def test_driver_stops_every_queue_after_a_failed_gate_and_releases_the_lock(cluster, tmp_path, rows):
+    few = _few(rows, 3)
+    cluster.fail = {next(r["run_id"] for r in few if r["venue"] == "vm2")}
+    with pytest.raises(ts.StageStopped, match="V-2"):
+        _drive(tmp_path, few, cluster)
+    assert sum(v == "vm2" for v, _, _ in cluster.runs) == 1  # the failing queue stops at once
+    assert len(cluster.runs) < len(few)  # the others stop after their current run
+    assert sum(c[0] == "unlock" for c in cluster.calls) == len(st.HOSTS)
+    assert "STOPPED" in (tmp_path / "OPS.md").read_text()
+
+
+def test_driver_refuses_a_lock_owned_by_someone_else(cluster, tmp_path, rows):
+    cluster.lock_owner = "MELD-x"
+    with pytest.raises(RuntimeError, match="in use"):
+        _drive(tmp_path, _few(rows, 1), cluster)
+    assert not cluster.runs and not any(c[0] == "lock" for c in cluster.calls)
+
+
+def test_resume_skips_runs_whose_vm_holds_a_completed_passing_run(cluster, tmp_path, rows, remote, monkeypatch):
+    few = _few(rows, 2)
+    done = few[0]
+    fake = m._exec
+
+    def ex(vm, cmd, **k):
+        if cmd.startswith("cat ") and done["run_id"] in cmd and vm.name == done["venue"]:
+            return json.dumps({"status": "completed"}) + "\n---\n" + json.dumps({"ok": True, "failures": []})
+        return "" if cmd.startswith("cat ") else fake(vm, cmd, **k)
+
+    monkeypatch.setattr(m, "_exec", ex)
+    _drive(tmp_path, few, cluster, resume=True)
+    assert done["run_id"] not in {rid for _, rid, _ in cluster.runs} and len(cluster.runs) == len(few) - 1
+
+
+def test_dry_run_over_every_row_needs_no_ssh_and_writes_no_log(remote, tmp_path, rows, monkeypatch):
+    for f in ("assert_cluster_idle", "write_lock", "remove_lock"):
+        monkeypatch.setattr(m, f, lambda *a, dry_run=False, **k: None if dry_run else pytest.fail("not dry"))
+    real = m._exec
+
+    def ex(vm, cmd, dry_run=False, **k):
+        assert dry_run, cmd
+        return real(vm, cmd, dry_run=dry_run, **k)
+
+    monkeypatch.setattr(m, "_exec", ex)
+    tuned = mx.apply_kappa(mx.apply_tuned(rows, {"posted_cap": 20.0, "posted_onset": 0.0, "cbba_parallelism": 64.0}), 4.0)
+    lines = []
+    st.run_stage(tuned, tokens_per_demand=TPD, opslog=tmp_path / "OPS.md",
+                 progress=lines.append, dry_run=True)
+    assert not (tmp_path / "OPS.md").exists() and sum("start" in x and "[scaleout" in x for x in lines) == 1080
+
+
+# ------------------------------------------------------------------ per-run gates
+
+
+def test_emulated_gate_expectations_come_from_the_runs_own_topology(tmp_path):
+    gt.generate(tmp_path / "deploy", clouds=2, edges_per_cloud=3, bench=st.ROOT / st.BENCH,
+                models=st.ROOT / "deploy/models.yaml")
+    topo, n_gen, vms = ts.run_expectations(tmp_path)
+    assert len(topo.edges) == n_gen == 6 and vms == {f"vm{i}" for i in range(1, 9)}
+    topo2, n2, vms2 = ts.run_expectations(tmp_path / "nothing")  # a testbed run: deploy/topology.yaml
+    assert n2 == 2 and vms2 == {v.name for v in m.VMS}
+
+
+def test_a_cpu_starved_emulated_run_fails_its_gate():
+    assert st.cpu_failures({"cpuset": "1-7", "busy": 0.5}) == []
+    assert any("starved" in f for f in st.cpu_failures({"cpuset": "1-7", "busy": 0.85}))
+    assert any("cpu.json" in f for f in st.cpu_failures(None))
+
+
+def test_scaleout_gate_scope_lists_every_gate_applied_or_not():
+    scope = st.GATE_SCOPE
+    for g in ("V-1", "V-2", "V-6", "G-a", "G-b", "G-c", "G-d", "traffic", "recipe_fit", "R-5", "V-3",
+              "inference", "generators", "non-vacuity", "cpu"):
+        assert scope[g].startswith("applies"), g
+    for g in ("core-0", "E1 saturation", "faults", "WAN read-back", "V-9", "G-e"):
+        assert scope[g].startswith("n/a"), g
+
+
+# ------------------------------------------------------------------ deployment pieces
+
+
+def test_generated_services_are_pinned_to_the_emulation_cores(tmp_path):
+    gt.generate(tmp_path, clouds=1, edges_per_cloud=2, bench=st.ROOT / st.BENCH, models=st.ROOT / "deploy/models.yaml",
+                cpuset="1-7")
+    svcs = yaml.safe_load((tmp_path / "docker-compose.yaml").read_text())["services"]
+    assert {s.get("cpuset") for s in svcs.values()} == {"1-7"}
+    gt.generate(tmp_path / "b", clouds=1, edges_per_cloud=2, bench=st.ROOT / st.BENCH,
+                models=st.ROOT / "deploy/models.yaml")
+    assert all("cpuset" not in s for s in yaml.safe_load((tmp_path / "b" / "docker-compose.yaml").read_text())["services"].values())
+
+
+def test_cluster_idle_refuses_a_leftover_scaleout_container(monkeypatch):
+    vm = m.VMConfig("vm2", "10.0.0.2", "h2", "x.env", "edge", "d2")
+    monkeypatch.setattr(m, "_exec", lambda vm, cmd, **k: "nps-emu-b-c1-1\n---\n---\n")
+    with pytest.raises(RuntimeError, match="in use"):
+        m.assert_cluster_idle(vm, "s")
+
+
+def test_set_aside_can_target_one_vm(monkeypatch):
+    seen = []
+    monkeypatch.setattr(m, "_exec", lambda vm, cmd, **k: seen.append(vm.name))
+    m.set_aside_stale_run_dirs("scaleout", "RUN", vms=[m.VMConfig("vm3", "a", "b", "c", "cloud", "d3")])
+    assert seen == ["vm3"]
+
+
+def test_campaign_analysis_keeps_scaleout_cells_apart_by_shape_and_delta(tmp_path, rows):
+    cells = ts.analyze_campaign(rows, tmp_path, out=lambda s: None)["cells"]
+    assert len(cells) == 3 * 2 * 9 * 4 and all(c["planned"] == 5 for c in cells.values())
+
+
+def test_stage_wrapper_builds_the_scaleout_rows_and_forwards_a_dry_run(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    (tmp_path / "tuned.yaml").write_text("posted_cap: 20.0\nposted_onset: 0.0\ncbba_parallelism: 64.0\n")
+    (tmp_path / "kappa.yaml").write_text("kappa: 4.0\n")
+    env = {**os.environ, "PYTHON": sys.executable, "NPS_LOG_DIR": str(tmp_path), "NPS_STAGE_DIR": str(tmp_path),
+           "NPS_TUNED": str(tmp_path / "tuned.yaml"), "NPS_KAPPA": str(tmp_path / "kappa.yaml")}
+    cmd = ["bash", str(ts.ROOT / "scripts" / "testbed_stage.sh"), "scaleout", "--select",
+           "arm == 'DEP' and seed == 101 and delta == 0.5 and workload == 'W0'",
+           "--tokens-per-demand", "3615", "--dry-run"]
+    out = subprocess.run(cmd, cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
+    assert len(mx.read_matrix(tmp_path / "scaleout.csv")) == 1080 and (tmp_path / "scaleout.order.yaml").exists()
+    assert out.stdout.count("start E-S_DEP") == 9 and "EXIT 0" in (tmp_path / "scaleout.log").read_text()

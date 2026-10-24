@@ -77,14 +77,31 @@ def check_stage_rows(stage: str, rows, epoch_s: float) -> None:
     posted cap, onset and CBBA parallelism (ruling R4)."""
     if stage in ("knee", "kappa", "tuning", "pilot", "campaign") and any(abs(r["delta"] - epoch_s) > 1e-9 for r in rows):
         raise SystemExit(f"{stage} rows are at Delta {sorted({r['delta'] for r in rows})} s, --epoch-s is {epoch_s}")
-    if stage in ("pilot", "campaign") and any(r[k] is None for r in rows for k in ("cap", "onset", "parallelism")):
+    if stage in ("pilot", "campaign", "scaleout") and any(r[k] is None for r in rows for k in ("cap", "onset", "parallelism")):
         raise SystemExit(f"{stage} rows lack the tuned values: build them with --tuned deploy/tuned.yaml")
-    if stage == "campaign":
+    if stage in ("campaign", "scaleout"):
         from scripts.experiment_matrix_v2 import check_campaign_seeds
         try:
             check_campaign_seeds(rows)
         except ValueError as e:
             raise SystemExit(str(e)) from None
+    if stage == "scaleout":  # Delta is each row's own (the sweep); its host VM is in venue
+        from scripts.scaleout.stage import HOSTS
+        if any(r["experiment"] != "E-S" or r["venue"] not in HOSTS for r in rows):
+            raise SystemExit("scaleout rows must be E-S rows with their host VM in venue (build with --stage scaleout)")
+
+
+def run_expectations(run_dir):
+    """(topology, generator records, VMs with inference metrics) a run must have: an emulated run's own nested
+    topology (``<run_dir>/deploy``, E-S), else the testbed's."""
+    from src.market.routes import load_topology
+
+    emu = Path(run_dir) / "deploy" / "topology.yaml"
+    if emu.exists():
+        topo = load_topology(emu)
+        return topo, len(topo.edges), {e.vm for e in topo.edges.values()} | {v for c in topo.clouds.values() for v in c.vms}
+    topo = load_topology(DEPLOY / "topology.yaml")
+    return topo, len(topo.edges), {v.name for v in m.VMS}
 
 
 # ---------------------------------------------------------------------------- knee, Delta, tokens per demand
@@ -321,28 +338,29 @@ def gate_run(run_dir) -> dict:
     Needs numpy and scipy (the replay): run it in the platform image (``gate_cmd``)."""
     from scripts.local_smoke_v2 import REPLAY_LIMIT_S, gates_ok, replay_applies, summarize
     from scripts.replay import gates, replay
-    from src.market.routes import load_topology
     from src.measurement.epoch_log import read_manifest, read_run
 
     run_dir = Path(run_dir)
     man = read_manifest(run_dir)
-    topo = load_topology(DEPLOY / "topology.yaml")
+    topo, n_gens, metric_vms = run_expectations(run_dir)
+    emulated = man.get("venue") == "emulated"
     recs = read_run(run_dir)
     fpath = run_dir / "flags.json"
     window = gates.fault_window(run_dir, topo, man["epoch_t0"], man["epoch_s"])
     arm = man.get("arm") or CENTRAL.get(man.get("placement_mode"), man.get("config"))
     fail = [] if man.get("status") == "completed" else [f"run status {man.get('status')!r}"]
     gens = [json.loads(p.read_text()) for p in sorted(run_dir.glob("gen-*.json"))]
-    if len(gens) != 2:
-        fail.append(f"{len(gens)} generator records (want one per edge)")
+    if len(gens) != n_gens:
+        fail.append(f"{len(gens)} generator records (want one per edge, {n_gens})")
     t_measure = max((g["t0"] + g["warmup"] for g in gens), default=0.0)
     mpath = run_dir / "inference-metrics.json"
     metrics = json.loads(mpath.read_text()) if mpath.exists() else {}
-    missing = sorted({v.name for v in m.VMS} - set(metrics))
+    missing = sorted(metric_vms - set(metrics))
     if missing:
         fail.append(f"no inference metrics from {missing}")
     t = time.time()
-    results, totals = (replay.replay_run(run_dir, time_limit_s=REPLAY_LIMIT_S) if replay_applies(arm) else ([], {}))
+    results, totals = (replay.replay_run(run_dir, time_limit_s=REPLAY_LIMIT_S, topology=topo) if replay_applies(arm)
+                       else ([], {}))
     replay_s = time.time() - t
     kill = broker_kill(run_dir)
     flags = json.loads(fpath.read_text()) if fpath.exists() else {}
@@ -365,7 +383,7 @@ def gate_run(run_dir) -> dict:
         row["fault_window"] = {"pairs": sorted(sorted(p) for p in window["pairs"]), "epochs": list(window["epochs"])}
     if row["offered"] == 0 or row["post_errors"]:
         fail.append(f"offered {row['offered']}, post errors {row['post_errors']}")
-    rep = gates.report(run_dir, k0=row["k0"], window=window)
+    rep = gates.report(run_dir, k0=row["k0"], window=window, topology=topo)
     fail += [f for v in rep.values() if isinstance(v, dict) for f in v.get("failures", [])]
     stalls = [w for v in rep.values() if isinstance(v, dict) for w in v.get("warnings", [])]
     k0 = row["k0"]
@@ -379,7 +397,7 @@ def gate_run(run_dir) -> dict:
            "tokens_per_demand": man.get("tokens_per_demand"), "epoch_s": man["epoch_s"], "replay_s": replay_s,
            "summary": row, "report": {k: v for k, v in rep.items() if k != "traffic" or isinstance(v, str)},
            "welfare": welfare, "w_f_brackets": totals.get("w_f_brackets"), **_run_outcomes(run_dir, t_measure)}
-    out["e1_saturated_share"] = e1_saturated_share(recs, k0)
+    out["e1_saturated_share"] = None if emulated else e1_saturated_share(recs, k0)  # a testbed pilot check
     if arm == "EXA":
         r5 = gates.r5(run_dir)
         out["r5"] = {k: r5[k] for k in ("exa_epochs", "over_bid_epochs", "share", "valid")}
@@ -397,7 +415,14 @@ def gate_run(run_dir) -> dict:
         out["prices"] = manipulation(run_dir)
     cpath = run_dir / "core0.json"
     out["core0"] = json.loads(cpath.read_text()) if cpath.exists() else {}
-    out["warnings"] = out.pop("pre_warnings", []) + stalls + (core0_warnings(out["core0"]) if out["core0"] else ["no core0.json"])
+    if emulated:  # the run's containers are off core 0: its emulation cores must not be starved (E-S)
+        from scripts.scaleout.stage import cpu_failures
+        epath = run_dir / "cpu.json"
+        out["cpu"] = json.loads(epath.read_text()) if epath.exists() else None
+        fail += cpu_failures(out["cpu"])
+        out["warnings"] = out.pop("pre_warnings", []) + stalls
+    else:
+        out["warnings"] = out.pop("pre_warnings", []) + stalls + (core0_warnings(out["core0"]) if out["core0"] else ["no core0.json"])
     out.update(failures=fail, ok=not fail)
     (run_dir / "gates.json").write_text(json.dumps(out, indent=1, default=str))
     return out
@@ -749,7 +774,8 @@ def analyze_tuning(rows, results, out=print, tuned_path=DEPLOY / "tuned.yaml") -
 def _factor(r) -> str:
     return " ".join([r["deadline"]] + [f"f{r['dynamic_f']:g}"] * (r["workload"] == "W5")
                     + [r["mix"]] * (r["mix"] != "uniform") + [r["fault"]] * (r["fault"] != "none")
-                    + [f"lie-{r['misreport']}"] * (r["misreport"] != "none"))
+                    + [f"lie-{r['misreport']}"] * (r["misreport"] != "none")
+                    + [f"K{r['clouds']}M{r['edges_per_cloud']} D{r['delta']:g}"] * (r["experiment"] == "E-S"))
 
 
 def analyze_campaign(rows, results, out=print) -> dict:
@@ -808,12 +834,12 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="run one stage's rows from VM1 (hold the lock, gate every run, stop on failure)")
-    r.add_argument("--stage", required=True, choices=["smoke", "knee", "kappa", "pilot", "tuning", "campaign"])
+    r.add_argument("--stage", required=True, choices=["smoke", "knee", "kappa", "pilot", "tuning", "campaign", "scaleout"])
     r.add_argument("--matrix", type=Path, required=True)
     r.add_argument("--select", default=None, help="Python expression over a row's columns")
-    r.add_argument("--lam-star", required=True)
+    r.add_argument("--lam-star", default=None, help="the knee (required except scaleout: its rows carry lambda*_shape)")
     r.add_argument("--kappa", default=None, help="value scale for rows without their own (kappa.yaml, kappa stage)")
-    r.add_argument("--epoch-s", type=float, required=True)
+    r.add_argument("--epoch-s", type=float, default=None, help="Delta (required except scaleout: its rows' own)")
     r.add_argument("--tokens-per-demand", type=float, required=True)
     r.add_argument("--opslog", default=OPSLOG)
     r.add_argument("--local-vm", default="vm1", help="the VM this driver runs on (its commands run locally)")
@@ -824,7 +850,7 @@ def main(argv=None) -> int:
     g = sub.add_parser("gate", help="gate one run directory (in the platform image)")
     g.add_argument("run_dir", type=Path)
     a = sub.add_parser("analyze", help="print a stage's decision quantities from its runs' gates.json")
-    a.add_argument("--stage", required=True, choices=["smoke", "knee", "kappa", "pilot", "tuning", "campaign"])
+    a.add_argument("--stage", required=True, choices=["smoke", "knee", "kappa", "pilot", "tuning", "campaign", "scaleout"])
     a.add_argument("--matrix", type=Path, required=True)
     a.add_argument("--results", type=Path, default=m.RESULTS_BASE / m.MATRIX_SUBDIR)
     a.add_argument("--tuned-out", type=Path, default=DEPLOY / "tuned.yaml", help="tuning: where the tuned file goes")
@@ -855,15 +881,18 @@ def main(argv=None) -> int:
         elif args.stage == "kappa":
             analyze_kappa(rows, args.results, kappa_path=args.kappa_out)
         else:
-            {"knee": analyze_knee, "pilot": analyze_pilot, "campaign": analyze_campaign}.get(args.stage, analyze_simple)(rows, args.results)
+            {"knee": analyze_knee, "pilot": analyze_pilot, "campaign": analyze_campaign,
+             "scaleout": analyze_campaign}.get(args.stage, analyze_simple)(rows, args.results)
         return 0
     if args.tuned:
         from scripts.experiment_matrix_v2 import apply_tuned, load_tuned
         rows = [x if x["cap"] is not None else y for x, y in zip(rows, apply_tuned(rows, load_tuned(args.tuned)))]
+    if args.stage != "scaleout" and (args.epoch_s is None or args.lam_star is None):
+        raise SystemExit(f"--stage {args.stage} needs --epoch-s and --lam-star")
     check_stage_rows(args.stage, rows, args.epoch_s)
     if args.kappa is None and any(x.get("kappa") is None for x in rows):
         raise SystemExit("rows without their own kappa need --kappa (tuning and pilot rows: build with deploy/kappa.yaml)")
-    bad = {x["run_id"]: why for x in rows if (why := m.matrix_refusal(x))}
+    bad = {} if args.stage == "scaleout" else {x["run_id"]: why for x in rows if (why := m.matrix_refusal(x))}
     if bad:
         raise SystemExit(f"cannot run {len(bad)} rows: " + "; ".join(sorted(set(bad.values()))))
     import logging
@@ -873,6 +902,12 @@ def main(argv=None) -> int:
         import tempfile
         m.RESULTS_BASE = Path(tempfile.mkdtemp(prefix="nps-dry-run-"))
     try:
+        if args.stage == "scaleout":  # one queue per VM, each run's whole topology on its VM
+            from scripts.scaleout import stage as es
+            es.run_stage(rows, tokens_per_demand=args.tokens_per_demand,
+                         kappa=args.kappa, opslog=args.opslog, resume=args.resume, dry_run=args.dry_run,
+                         progress=lambda s: print(s, flush=True))
+            return 0
         run_stage(args.stage, rows, lam_star=args.lam_star, kappa=args.kappa, epoch_s=args.epoch_s,
                   tokens_per_demand=args.tokens_per_demand, opslog=args.opslog, resume=args.resume,
                   gate=gate_run if args.gate_local else None, dry_run=args.dry_run,

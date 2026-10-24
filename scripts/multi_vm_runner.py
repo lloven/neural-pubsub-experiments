@@ -510,14 +510,14 @@ LOCK_OWNER = "NPS-v2"
 BAND = range(8080, 8093)
 
 
-def set_aside_stale_run_dirs(results_subdir: str, run_id: str, dry_run: bool = False) -> None:
-    """Move an earlier copy of *run_id*'s directory aside on every VM, so a rerun starts empty.
+def set_aside_stale_run_dirs(results_subdir: str, run_id: str, dry_run: bool = False, vms=None) -> None:
+    """Move an earlier copy of *run_id*'s directory aside on every VM (or on *vms*), so a rerun starts empty.
 
     Brokers and generators append to their logs, so a leftover directory on any VM
     silently merges two runs (the first testbed smoke's HBA rerun on vm2 and vm3).
     """
     d = f"results/{results_subdir}/{run_id}"
-    for vm in VMS:
+    for vm in VMS if vms is None else vms:
         _exec(vm, f"cd {REMOTE_PROJECT_DIR} && if [ -e {d} ]; then mkdir -p results/{results_subdir}/.stale && "
                   f"mv {d} results/{results_subdir}/.stale/{run_id}-$(date +%s); fi", dry_run=dry_run)
 
@@ -537,7 +537,7 @@ def assert_cluster_idle(vm: VMConfig, session: str, dry_run: bool = False) -> No
     out = _exec(vm, "docker ps --format '{{.Names}}'; echo ---; ss -ltnH; "
                     f"echo ---; cat {LOCK_PATH} 2>/dev/null || true")
     containers, listeners, lock = (out.split("---", 2) + ["", ""])[:3]
-    busy = [n for n in containers.split() if re.search(r"meld-brain|broker|npubsub-workload", n)]
+    busy = [n for n in containers.split() if re.search(r"meld-brain|broker|npubsub-workload|nps-emu", n)]
     ports = sorted({int(p) for p in re.findall(r"\S*:(\d+)\s", listeners + " ")
                     if int(p) in BAND})
     held = lock.strip() and f"session={session}" not in lock.split()
