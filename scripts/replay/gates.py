@@ -316,7 +316,9 @@ def g_traffic(run_dir, window=None) -> dict:
     the first and last of them excluded: brokers start and stop one after another, so the run's first common tick
     can push to a peer not yet up (start-up) and its last common tick, or any tick after it, can find a peer gone
     (teardown). Central arms push no Exports: n/a. ``window`` (``fault_window``): inside it a
-    push across a cut pair may fail; every other push of the window still needs its row."""
+    push across a cut pair may fail; every other push of the window still needs its row. A push to a receiver whose
+    tick came over Delta/4 after the epoch's first (the push timeout, ``DomainBroker._push_export``) may time out
+    unlogged: a stall, warned as in G-d, failed when a receiver stalls on over STALL_SHARE of the checked epochs."""
     import re
 
     from src.broker.b1_v2 import MODES
@@ -344,7 +346,11 @@ def g_traffic(run_dir, window=None) -> dict:
     common.discard(max(common, default=None))
     common.discard(min(common, default=None))  # start-up: a peer may begin ticking after the others' pushes
     peers = len(ticked) - 1
-    checks, fail = 0, []
+    first = defaultdict(lambda: float("inf"))
+    for r in recs:
+        first[r.epoch] = min(first[r.epoch], r.t_tick)
+    late = {(r.domain, r.epoch): r.t_tick - first[r.epoch] for r in recs}
+    checks, fail, warn, stalled = 0, [], [], Counter()
     for r in (r for r in recs if r.epoch in common):
         checks += 1
         if in_window(window, r.domain, r.epoch):
@@ -354,13 +360,25 @@ def g_traffic(run_dir, window=None) -> dict:
                     fail.append(f"{r.domain} epoch {r.epoch}: {to[(r.domain, r.epoch)][d]} Export rows to {d} "
                                 f"(cut pairs exempt)")
         elif exports[(r.domain, r.epoch)] != peers:
-            fail.append(f"{r.domain} epoch {r.epoch}: {exports[(r.domain, r.epoch)]} Export rows, {peers} peers")
+            missing = [d for d in sorted(set(ticked) - {r.domain}) if to[(r.domain, r.epoch)][d] == 0]
+            timeout = r.epoch_s / 4
+            if exports[(r.domain, r.epoch)] + len(missing) == peers and all(
+                    late.get((d, r.epoch), 0) > timeout for d in missing):
+                for d in missing:
+                    stalled[(d, r.epoch)] = late[(d, r.epoch)]
+                    warn.append(f"{r.domain} epoch {r.epoch}: no Export row to {d}, which ticked "
+                                f"{late[(d, r.epoch)]:.3f} s late (push timeout {timeout:g} s)")
+            else:
+                fail.append(f"{r.domain} epoch {r.epoch}: {exports[(r.domain, r.epoch)]} Export rows, {peers} peers")
         if r.control.get("arm") == "cbba" and "messages" in r.control:
             checks += 1
             if rounds[r.epoch - 1] != r.control["messages"]:
                 fail.append(f"{r.domain} epoch {r.epoch}: CBBA logged {r.control['messages']} messages, "
                             f"{rounds[r.epoch - 1]} on the wire")
-    return {"checks": checks, "failures": fail}
+    per_receiver = Counter(d for d, _ in stalled)
+    if any(n > STALL_SHARE * len(common) for n in per_receiver.values()):
+        fail, warn = fail + warn, []
+    return {"checks": checks, "failures": fail, "warnings": warn}
 
 
 def recipe_fit(topology, capacity_s, table, recipes, delta: float) -> list[str]:

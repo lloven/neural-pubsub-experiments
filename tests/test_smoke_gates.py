@@ -24,9 +24,11 @@ FIX = Path(__file__).resolve().parent / "fixtures" / "smoke"
 TOPO = load_topology(Path(__file__).resolve().parents[1] / "deploy" / "topology.yaml")
 EDGES = set(TOPO.edges)
 # the testbed's own verdict on the partition run (gates.json, smoke.log line 553)
+# the late receivers' rows read as stalls, over STALL_SHARE of the fixture's 21 checks, so they still fail
 TESTBED_TRAFFIC = ["C epoch 189: 1 Export rows, 2 peers", "E1 epoch 189: 1 Export rows, 2 peers",
-                   "C epoch 190: 1 Export rows, 2 peers", "E1 epoch 190: 1 Export rows, 2 peers",
-                   "E1 epoch 245: 1 Export rows, 2 peers"]
+                   "C epoch 190: no Export row to E1, which ticked 1.546 s late (push timeout 0.5 s)",
+                   "E1 epoch 190: no Export row to C, which ticked 1.036 s late (push timeout 0.5 s)",
+                   "E1 epoch 245: no Export row to C, which ticked 1.152 s late (push timeout 0.5 s)"]
 
 
 @pytest.fixture
@@ -191,6 +193,19 @@ def test_traffic_gate_skips_the_first_common_tick_where_a_late_peer_is_not_yet_u
     assert out["failures"] == []
     assert out["checks"] > 0
 
+
+
+def test_a_push_lost_to_a_stalled_receiver_is_a_warning_not_a_failure(monkeypatch):
+    """E-A EXA rho 0.8 seed 105 on the testbed: E2's broker ticked epoch 135 0.58 s late, past the Delta/4 push
+    timeout, so C's and E1's epoch-135 Exports to it timed out unlogged (by design: a push must not hold the tick).
+    A lone stall is a warning, as in G-d; a receiver that stalls on over STALL_SHARE of the checked epochs fails
+    (the fixture keeps 7 checked epochs of the run's 406, so its one stall is over the 1% default)."""
+    run = Path(__file__).parent / "fixtures" / "smoke" / "stall"
+    stalls = ["C epoch 135: no Export row to E2, which ticked 0.576 s late (push timeout 0.375 s)",
+              "E1 epoch 135: no Export row to E2, which ticked 0.576 s late (push timeout 0.375 s)"]
+    assert gates.g_traffic(run) == {"checks": 21, "failures": stalls, "warnings": []}
+    monkeypatch.setattr(gates, "STALL_SHARE", 0.2)
+    assert gates.g_traffic(run) == {"checks": 21, "failures": [], "warnings": stalls}
 
 # ---------------------------------------------------------------- broker kill
 
