@@ -53,7 +53,7 @@ GB_RESERVED = 2.0          # host OS, Docker and the gate container
 #: Pilot core-0 busy shares at W0 rho 1.3 (DEP, EXA): edge VM 0.17-0.27, cloud 0.19 + 0.06 over two edges, so about
 #: 0.34 cores per edge at its offered rate of 1.3 x 6.98 / 2 pipelines/s.
 CORE_PER_EDGE, REF_EDGE_RATE = 0.34, 4.54
-CORE_S_PER_EXPORT = 0.0015  # assumed: one Export push, sender and receiver (not measurable on 3 brokers)
+CORE_S_PER_EXPORT = 0.0085  # measured: one Export push, sender and receiver, 8-9 ms at 16 brokers on one VM
 CORE_PER_NODE = 0.03        # assumed: the sampled-sleep server's HTTP and the per-container netem
 CORE_HEADROOM = 0.8         # the estimate must stay within 80% of the emulation cores
 STARVED = 0.8               # measured busy share of the emulation cores above this fails the run

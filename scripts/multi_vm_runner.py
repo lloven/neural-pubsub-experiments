@@ -1282,9 +1282,16 @@ def ingress_plan(oracle_mode: bool = False) -> list[tuple[VMConfig, str, str]]:
 
 
 def _git_commit() -> str:
+    """HEAD of the checkout, or on a VM (code delivered by git archive, no .git) the delivery's .deployed-commit."""
     try:
-        return subprocess.run(["git", "rev-parse", "HEAD"], cwd=DEPLOY_DIR.parent,
-                              capture_output=True, text=True).stdout.strip()
+        sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=DEPLOY_DIR.parent,
+                             capture_output=True, text=True).stdout.strip()
+    except OSError:
+        sha = ""
+    if sha:
+        return sha
+    try:
+        return (DEPLOY_DIR.parent / ".deployed-commit").read_text().strip()
     except OSError:
         return ""
 

@@ -78,8 +78,12 @@ ARM_HYPOTHESIS = {
 }
 #: E-S nested shapes (K clouds, M edges per cloud; O1, F-9): two per broker count B = K (M + 1), one deeper fan-out
 #: and one with more clouds, plus the testbed's own shape (K 1, M 2) as the anchor; Delta crossed with each.
-SCALE_OUT_SHAPES = ((1, 2), (1, 3), (2, 1), (1, 7), (2, 3), (2, 7), (4, 3), (4, 7), (8, 3))
-SCALE_OUT_DELTAS = (0.5, 1.0, 2.0, 4.0)
+#: Up to 16 brokers: one 8-core VM does not carry 32 (post errors 15-21% and no completions at Delta 2 and 4), and
+#: Delta 0.5 is below the bench's smallest epoch (a recipe of 2.149 s within P* x Delta, P* = 3).
+SCALE_OUT_SHAPES = ((1, 2), (1, 3), (2, 1), (1, 7), (2, 3), (2, 7), (4, 3))
+SCALE_OUT_DELTAS = (1.0, 2.0, 4.0)
+#: 16 brokers on one VM lose Exports at Delta 1 (the CPU burst at each epoch boundary outlasts the Delta / 4 timeout).
+SCALE_OUT_MIN_DELTA_16 = 2.0
 TESTBED_DELTA = 2.0
 #: E-M agent misreport (12-PLAN section 13 item 5): per arm, the seeded misreporting agents' gain at W0 rho 1.3
 #: (tight). Every run marks the same agents (fraction 0.2), so the truthful counterfactual of an E-M row is the
@@ -195,6 +199,8 @@ def _cells(full: bool):
     # E-S (off-testbed, local Docker, short runs): HBA joins DEP and EXA (12-PLAN V4c/O2 ruling 1); nested shapes
     # x the Delta sweep (12-PLAN section 13 item 4).
     for arm, w, (k, m), delta in product(("DEP", "EXA", "HBA"), ("W0@1.3", "W4"), SCALE_OUT_SHAPES, SCALE_OUT_DELTAS):
+        if k * (m + 1) >= 16 and delta < SCALE_OUT_MIN_DELTA_16:
+            continue
         yield "E-S", arm, {**_workload(w), "clouds": k, "edges_per_cloud": m, "delta": delta, "venue": "local",
                            "short": True}, s(5)
 

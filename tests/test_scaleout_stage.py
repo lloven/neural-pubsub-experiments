@@ -79,7 +79,7 @@ def test_committed_lambda_table_matches_the_model():
     for key, lam in doc["lam_star_per_edge"].items():
         k, mm = (int(x) for x in key[1:].split("M"))
         assert lam == pytest.approx(st.shape_bounds(k, mm, TPD)["lam_star"], rel=1e-6), key
-    assert set(doc["lam_star_per_edge"]) == {f"K{k}M{mm}" for k, mm in mx.SCALE_OUT_SHAPES}
+    assert set(doc["lam_star_per_edge"]) >= {f"K{k}M{mm}" for k, mm in mx.SCALE_OUT_SHAPES}
 
 
 def test_every_row_carries_its_shapes_lambda(rows):
@@ -97,7 +97,7 @@ def test_driver_refuses_a_lambda_table_at_other_tokens_per_demand(rows, tmp_path
 
 def test_all_es_rows_each_on_one_host_with_shapes_whole_on_vm1(rows):
     es = [r for r in mx.build("right-sized") if r["experiment"] == "E-S"]
-    assert len(rows) == len(es) == 1080 and {r["run_id"] for r in rows} == {r["run_id"] for r in es}
+    assert len(rows) == len(es) == 570 and {r["run_id"] for r in rows} == {r["run_id"] for r in es}
     assert {r["venue"] for r in rows} == set(st.HOSTS)
     on = {h: {(r["clouds"], r["edges_per_cloud"]) for r in rows if r["venue"] == h} for h in st.HOSTS}
     assert all(st.fits(k, mm, 0.5, 1.3 * st.lam_star(k, mm), "vm1") for k, mm in on["vm1"])
@@ -109,8 +109,8 @@ def test_all_es_rows_each_on_one_host_with_shapes_whole_on_vm1(rows):
 
 def test_wall_clock_is_the_longest_queue(rows):
     hours = st.queue_hours(rows)
-    assert sum(hours.values()) == pytest.approx(1080 * mx.SHORT_MIN / 60)
-    assert st.wall_clock_hours(rows) == max(hours.values()) == pytest.approx(280 * mx.SHORT_MIN / 60)
+    assert sum(hours.values()) == pytest.approx(570 * mx.SHORT_MIN / 60)
+    assert st.wall_clock_hours(rows) == max(hours.values()) == pytest.approx(160 * mx.SHORT_MIN / 60)
 
 
 def test_scaleout_rows_are_evaluation_seeds_and_dev_or_tuning_seeds_are_refused(rows):
@@ -143,13 +143,13 @@ def test_matrix_cli_writes_the_stage_csv_and_its_order_file(tmp_path):
     mx.main(["--stage", "scaleout", "--tuned", str(tmp_path / "tuned.yaml"),
              "--kappa-file", str(tmp_path / "kappa.yaml"), "--out", str(out)])
     back = mx.read_matrix(out)
-    assert len(back) == 1080 and {r["kappa"] for r in back} == {4.0} and {r["cap"] for r in back} == {20.0}
+    assert len(back) == 570 and {r["kappa"] for r in back} == {4.0} and {r["cap"] for r in back} == {20.0}
     assert {r["venue"] for r in back} == set(st.HOSTS)
     order = yaml.safe_load((tmp_path / "scaleout.order.yaml").read_text())
     assert order["order_seed"] == mx.CAMPAIGN_ORDER_SEED and order["tokens_per_demand"] == TPD
     assert order["lam_star_per_edge"]["K1M2"] == pytest.approx(st.lam_star(1, 2))
-    assert {r["lam_star"] for r in back if (r["clouds"], r["edges_per_cloud"]) == (4, 7)} == {st.lam_star(4, 7)}
-    assert sum(order["hosts"][h]["runs"] for h in st.HOSTS) == 1080 and order["wall_clock_hours"] > 30
+    assert {r["lam_star"] for r in back if (r["clouds"], r["edges_per_cloud"]) == (4, 3)} == {st.lam_star(4, 3)}
+    assert sum(order["hosts"][h]["runs"] for h in st.HOSTS) == 570
 
 
 # ------------------------------------------------------------------ one run on one VM
@@ -227,6 +227,14 @@ def test_local_run_passes_input_on_stdin(tmp_path):
     out = tmp_path / "f.json"
     m._local_run(f"cat > {out}", input="x" * 200_000, check=True)
     assert out.read_text() == "x" * 200_000
+
+
+def test_commit_on_a_vm_comes_from_the_delivery_marker(tmp_path, monkeypatch):
+    """Code reaches a VM by git archive (no .git), so the manifest's commit is the delivery's .deployed-commit."""
+    (tmp_path / "deploy").mkdir()
+    (tmp_path / ".deployed-commit").write_text("3032943abc\n")
+    monkeypatch.setattr(m, "DEPLOY_DIR", tmp_path / "deploy")
+    assert m._git_commit() == "3032943abc"
 
 
 def test_one_run_tears_down_when_a_step_raises(remote, rows, monkeypatch):
@@ -361,7 +369,7 @@ def test_dry_run_over_every_row_needs_no_ssh_and_writes_no_log(remote, tmp_path,
     lines = []
     st.run_stage(tuned, tokens_per_demand=TPD, opslog=tmp_path / "OPS.md",
                  progress=lines.append, dry_run=True)
-    assert not (tmp_path / "OPS.md").exists() and sum("start" in x and "[scaleout" in x for x in lines) == 1080
+    assert not (tmp_path / "OPS.md").exists() and sum("start" in x and "[scaleout" in x for x in lines) == 570
 
 
 # ------------------------------------------------------------------ per-run gates
@@ -420,7 +428,7 @@ def test_set_aside_can_target_one_vm(monkeypatch):
 
 def test_campaign_analysis_keeps_scaleout_cells_apart_by_shape_and_delta(tmp_path, rows):
     cells = ts.analyze_campaign(rows, tmp_path, out=lambda s: None)["cells"]
-    assert len(cells) == 3 * 2 * 9 * 4 and all(c["planned"] == 5 for c in cells.values())
+    assert len(cells) == 3 * 2 * (5 * 3 + 2 * 2) and all(c["planned"] == 5 for c in cells.values())
 
 
 def test_stage_wrapper_builds_the_scaleout_rows_and_forwards_a_dry_run(tmp_path):
@@ -433,9 +441,9 @@ def test_stage_wrapper_builds_the_scaleout_rows_and_forwards_a_dry_run(tmp_path)
     env = {**os.environ, "PYTHON": sys.executable, "NPS_LOG_DIR": str(tmp_path), "NPS_STAGE_DIR": str(tmp_path),
            "NPS_TUNED": str(tmp_path / "tuned.yaml"), "NPS_KAPPA": str(tmp_path / "kappa.yaml")}
     cmd = ["bash", str(ts.ROOT / "scripts" / "testbed_stage.sh"), "scaleout", "--select",
-           "arm == 'DEP' and seed == 101 and delta == 0.5 and workload == 'W0'",
+           "arm == 'DEP' and seed == 101 and delta == 4.0 and workload == 'W0'",
            "--tokens-per-demand", "3615", "--dry-run"]
     out = subprocess.run(cmd, cwd=tmp_path, env=env, capture_output=True, text=True)
     assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
-    assert len(mx.read_matrix(tmp_path / "scaleout.csv")) == 1080 and (tmp_path / "scaleout.order.yaml").exists()
-    assert out.stdout.count("start E-S_DEP") == 9 and "EXIT 0" in (tmp_path / "scaleout.log").read_text()
+    assert len(mx.read_matrix(tmp_path / "scaleout.csv")) == 570 and (tmp_path / "scaleout.order.yaml").exists()
+    assert out.stdout.count("start E-S_DEP") == 7 and "EXIT 0" in (tmp_path / "scaleout.log").read_text()
