@@ -72,8 +72,16 @@ def request_table(run_dir) -> list[dict]:
                          "value": g.get("true_value"), "route": route, "reason": g.get("reject_reason"),
                          "admitted": route is not None, "done": ok and lat <= dl, "latency_ms": lat,
                          "decision_ms": (g["t_admit"] - g["t_offered"]) * 1000 if g.get("t_admit") else None,
-                         "non_origin_edge": route is not None and route.split("/")[2] != origin})
+                         "non_origin_edge": route is not None and other_edge(route, origin)})
     return sorted(rows, key=lambda r: r["t_offered"])
+
+
+def other_edge(route: str, origin: str) -> bool:
+    """Does an admitted route use an edge site other than its origin? Route ids are
+    ``template/origin/edge/class``, or ``sl/template/origin/D1+D2+...`` for stage-level placement."""
+    parts = route.split("/")
+    doms = parts[3].split("+") if parts[0] == "sl" else [parts[2]]
+    return any(d != origin and d != "C" for d in doms)
 
 
 def outcomes(rows: Sequence[Mapping]) -> dict:
@@ -150,12 +158,13 @@ def route_audit(run_dir) -> dict:
             if route is None or rid in seen or origin_t.get(rid, -math.inf) < t_m:
                 continue
             seen.add(rid)
-            _, origin, edge, _ = route.split("/")
+            parts = route.split("/")
+            cross = other_edge(route, parts[2] if parts[0] == "sl" else parts[1])
             out["admitted"] += 1
-            out["cross_edge"] += edge != origin
+            out["cross_edge"] += cross
             if sov.get(rid):
                 out["sovereign_admitted"] += 1
-                out["residency_violations"] += edge != origin
+                out["residency_violations"] += cross
     return out
 
 
@@ -452,7 +461,7 @@ def cell_stats(runs: Sequence[Mapping], metrics: Sequence[str], keys: Sequence[s
     for k, rs in sorted(groups.items(), key=lambda kv: tuple(str(x) for x in kv[0])):
         row = dict(zip(keys, k), n=len(rs))
         for m in metrics:
-            v = np.array([r[m] for r in rs if r.get(m) is not None], dtype=float)
+            v = np.array([r[m] for r in rs if isinstance(r.get(m), (int, float))], dtype=float)  # "n/a": missing
             row[m] = float(v.mean()) if len(v) else None
             row[f"{m}_hw"] = float(stats.t.ppf(0.975, len(v) - 1) * v.std(ddof=1) / np.sqrt(len(v))) \
                 if len(v) > 1 else None
@@ -658,7 +667,10 @@ def e_e(runs, root: Path, out: Path) -> dict:
             sel = [q for q in reqs if win(q, lo, hi) and q["origin"] == "E1" and q["admitted"]]
             row[f"e1_cloud_via_e1_{name}"] = sum(q["route"].endswith("/E1/E1/cb") for q in sel) / max(hi - lo, 1e-9)
             row[f"e1_cloud_via_e2_{name}"] = sum(q["route"].endswith("/E1/E2/cb") for q in sel) / max(hi - lo, 1e-9)
-        row["recovery_s"] = recovery_s(b, t_fault=t_f, t_heal=t_h) if r["fault"] != "none" else None
+        if r["fault"] != "none":
+            row["recovery_s"] = recovery_s(b, t_fault=t_f, t_heal=t_h)
+            for o in ("E1", "E2"):
+                row[f"recovery_s_{o}"] = recovery_s(bins([q for q in reqs if q["origin"] == o]), t_fault=t_f, t_heal=t_h)
         if r["fault"] == "partition_e1_c":
             row["e1_marks_c_stale_s"] = first_stale_s(d, peer="C", t_fault=f["t_start"], domain="E1")
         if r["fault"] == "broker_kill" and r["arm"] == "DEP":
@@ -667,7 +679,7 @@ def e_e(runs, root: Path, out: Path) -> dict:
         per_run.append(row)
     write_csv(out / "E-E_runs.csv", per_run)
     write_csv(out / "E-E_bins.csv", bin_rows)
-    keys = [k for k in per_run[0] if k not in ("arm", "fault", "seed")]
+    keys = [k for k in dict.fromkeys(k for x in per_run for k in x) if k not in ("arm", "fault", "seed")]
     cells = cell_stats(per_run, keys, ("arm", "fault"))
     write_csv(out / "E-E_cells.csv", cells)
     return {"cells": cells}

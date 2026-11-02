@@ -116,3 +116,8 @@ def test_offered_deadline_wins_over_the_remaining_one(tmp_path):
     lines[0]["arrivals"][1].update(deadline_ms=100.0, deadline_orig_ms=3000.0)  # c: an EXA clearer's remaining
     (d / "epochs-E1.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
     assert {r["req_id"]: r["done"] for r in ca.request_table(d)}["c"]
+
+
+def test_other_edge_on_both_route_formats():
+    assert ca.other_edge("t/E1/E2/cb", "E1") and not ca.other_edge("t/E1/E1/cb", "E1")
+    assert ca.other_edge("sl/t/E1/E1+E2+C", "E1") and not ca.other_edge("sl/t/E1/E1+C", "E1")
