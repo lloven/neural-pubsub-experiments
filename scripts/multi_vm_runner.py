@@ -130,17 +130,18 @@ def _local_run(
     dry_run: bool = False,
     timeout: int = 60,
     check: bool = False,
+    input: str | None = None,
 ) -> str:
     """Execute a command locally (for VM1 operations).
 
-    Same interface as _ssh but runs via subprocess.run(shell=True).
+    Same interface as _ssh but runs via subprocess.run(shell=True); *input* goes to its stdin.
     """
     if dry_run:
         logger.info("[DRY RUN] LOCAL: %s", cmd)
         return ""
     logger.info("[LOCAL] %s", cmd)
     result = subprocess.run(
-        cmd, shell=True, capture_output=True, text=True, timeout=timeout,
+        cmd, shell=True, capture_output=True, text=True, timeout=timeout, input=input,
     )
     if result.returncode != 0:
         logger.error("Local command failed (rc=%d): %s", result.returncode, result.stderr)
@@ -158,16 +159,17 @@ def _exec(
     timeout: int = 60,
     check: bool = False,
     local_vm_override: str | None = None,
+    input: str | None = None,
 ) -> str:
-    """Execute a command on *vm*, locally or via SSH.
+    """Execute a command on *vm*, locally or via SSH; *input* goes to the command's stdin.
 
     Routes to _local_run when the VM is the local machine, _ssh with
     retry otherwise.
     """
     if is_local_vm(vm, local_vm_override):
-        return _local_run(cmd, dry_run=dry_run, timeout=timeout, check=check)
+        return _local_run(cmd, dry_run=dry_run, timeout=timeout, check=check, input=input)
     return _ssh(vm.ssh_host, cmd, dry_run=dry_run, timeout=timeout, check=check,
-                retries=2)
+                retries=2, input=input)
 
 
 # ---------------------------------------------------------------------------
@@ -598,7 +600,7 @@ def assert_containers_exist(vm: VMConfig, names: list[str],
 # ---------------------------------------------------------------------------
 
 def _ssh(host: str, cmd: str, dry_run: bool = False, timeout: int = 60,
-         check: bool = False, retries: int = 0, retry_delay: float = 2.0) -> str:
+         check: bool = False, retries: int = 0, retry_delay: float = 2.0, input: str | None = None) -> str:
     """Execute a command on a remote host via SSH.
 
     Args:
@@ -616,7 +618,7 @@ def _ssh(host: str, cmd: str, dry_run: bool = False, timeout: int = 60,
         try:
             logger.info("[SSH] %s: %s", host, cmd)
             result = subprocess.run(
-                full_cmd, capture_output=True, text=True, timeout=timeout,
+                full_cmd, capture_output=True, text=True, timeout=timeout, input=input,
             )
             if result.returncode != 0:
                 logger.error("SSH failed on %s: %s", host, result.stderr)

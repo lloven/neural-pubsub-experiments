@@ -323,12 +323,12 @@ def run_one(r: dict, *, session: str, tokens_per_demand: float, kappa=None,
         raise ValueError(f"{rid}: no kappa, tuned values or lambda*_shape (build with --stage scaleout)")
     lam_per_edge = float(r["lam_star"])
 
-    def x(cmd: str, timeout: int = 120, check: bool = True) -> str:
-        return m._exec(vm, f"cd {code} && {cmd}", dry_run=dry_run, timeout=timeout, check=check) or ""
+    def x(cmd: str, timeout: int = 120, check: bool = True, input: str | None = None) -> str:
+        return m._exec(vm, f"cd {code} && {cmd}", dry_run=dry_run, timeout=timeout, check=check, input=input) or ""
 
-    def put(name: str, doc: dict) -> None:
+    def put(name: str, doc: dict) -> None:  # on stdin: a 16-node metrics record is past exec's 128 kB per argument
         if not dry_run:
-            x(f"mkdir -p {rd} && printf '%s' {shlex.quote(json.dumps(doc, indent=1, default=str))} > {rd}/{name}")
+            x(f"mkdir -p {rd} && cat > {rd}/{name}", input=json.dumps(doc, indent=1, default=str))
 
     topo_brokers = [f"c{i}" for i in range(1, k + 1)] + [f"e{i}" for i in range(1, k * mm + 1)]
     node_vms = [f"vm{i}" for i in range(1, k * (mm + 1) + 1)]

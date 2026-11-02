@@ -161,11 +161,13 @@ def remote(monkeypatch, tmp_path):
     monkeypatch.setattr(m, "VMS", [m.VMConfig(f"vm{i}", f"10.0.0.{i}", f"host{i}", "x.env", "edge", f"d{i}")
                                    for i in range(1, 5)])
 
-    def fake(vm, cmd, dry_run=False, timeout=60, check=False, local_vm_override=None):
+    def fake(vm, cmd, dry_run=False, timeout=60, check=False, local_vm_override=None, input=None):
         seen.cmds.append((vm.name, cmd))
-        if "printf '%s'" in cmd:
-            path = cmd.rsplit("> ", 1)[1]
-            seen.files[path] = cmd
+        if input is not None and "cat > " in cmd:
+            seen.files[cmd.rsplit("cat > ", 1)[1]] = input
+        if "/metrics" in cmd:  # 16 busy nodes: well past one argument's 128 kB
+            return "".join(f"vm{i} " + json.dumps({"epochs": [{"k": k, "busy_s": 1.0} for k in range(1500)]}) + "\n"
+                           for i in range(1, 17))
         if "/health" in cmd:
             return "ok\n" * 64
         if "docker wait" in cmd:
@@ -211,6 +213,20 @@ def test_one_run_sets_aside_generates_runs_tears_down_and_gates_on_its_own_vm(re
     assert "emulated" in manifest and r["venue"] in manifest
     assert any(p.endswith("cpu.json") for p in remote.files)
     assert any(p.endswith("inference-metrics.json") for p in remote.files)
+
+
+def test_run_files_go_through_stdin_not_the_command_line(remote, rows):
+    """A run's records travel on stdin: one argument above 128 kB fails exec with E2BIG (16-broker inference metrics)."""
+    st.run_one(_row(rows), session="s", tokens_per_demand=TPD)
+    assert max(len(c) for _, c in remote.cmds) < 32_000
+    metrics = json.loads(next(v for p, v in remote.files.items() if p.endswith("inference-metrics.json")))
+    assert len(metrics) == 16 and len(metrics["vm16"]["epochs"]) == 1500
+
+
+def test_local_run_passes_input_on_stdin(tmp_path):
+    out = tmp_path / "f.json"
+    m._local_run(f"cat > {out}", input="x" * 200_000, check=True)
+    assert out.read_text() == "x" * 200_000
 
 
 def test_one_run_tears_down_when_a_step_raises(remote, rows, monkeypatch):
