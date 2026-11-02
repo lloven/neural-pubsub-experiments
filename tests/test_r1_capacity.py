@@ -165,6 +165,27 @@ def test_g_c_flags_committed_work_above_capacity(tmp_path):
     assert any("epoch 0 vm3 O_v plus admitted" in x for x in f), f
 
 
+@pytest.mark.parametrize("deadline_ms,fails", [(3000.0, False), (1000.0, True)])
+def test_g_c_segment_open_at_teardown(tmp_path, deadline_ms, fails):
+    """A segment writes its stage rows when it ends: one still running at the host's last tick, within its
+    deadline, was cut by the teardown (E-S r002152, admitted 3.5 s before the end); one past its deadline is
+    stranded (the pre-dc8c337 dead-worker class) and still fails."""
+    from src.pipeline.dag import Stage
+
+    st = [Stage(s, "predict", 1.0, 0.0, metadata={"domain": "C"}) for s in ("s1", "s2")]
+    arr = Arrival("r1", "r1", "cqi_chain", "E1", 1.0, deadline_ms, False, [], t_arrival=0.5, stages=tuple(st))
+    key = export.stage_key(st[0], TPD)
+    base = dict(run_id="t", domain="C", capacity_s={"vm3": 10.0}, service_s={"vm3": {key: 0.5}})
+    log = EpochLog(tmp_path, "C")
+    log.write(EpochRecord(epoch=0, t_tick=0.0, outstanding_s={"vm3": 0.0}, **base))
+    log.write(EpochRecord(epoch=1, t_tick=1.0, outstanding_s={"vm3": 1.0}, arrivals=[arr], **base, ledger=[
+        {"op": "commit", "req_id": "r1", "t": 0.6, "stages": {"s1": ["vm3", 0.5], "s2": ["vm3", 0.5]}}]))
+    log.write(EpochRecord(epoch=2, t_tick=2.0, outstanding_s={"vm3": 0.5}, **base, ledger=[
+        {"op": "complete", "req_id": "r1", "stage_id": "s1", "t": 1.5}]))
+    f = [x for x in gates.g_c(tmp_path, TPD)["failures"] if "no stage row" in x]
+    assert bool(f) == fails, f
+
+
 # ------------------------------------------------------------------ the server
 
 

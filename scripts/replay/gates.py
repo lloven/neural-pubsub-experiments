@@ -203,7 +203,9 @@ def g_c(run_dir, tpd: float) -> dict:
     """The ledger against the tick lines. Capacity: O_v at a tick plus the epoch's commits <= C_v; under
     capacity_semantics "continuous" (B1-continuous admits on the live C_v - O_v) O_v <= C_v after every commit.
     LED0 (RESERVATION_LEDGER off) over-commits by design: there the per-epoch overflows are counted (over_commit),
-    the bookkeeping checks still fail."""
+    the bookkeeping checks still fail. A segment writes its stage rows when it ends, so a completion with no stage
+    row is cut by the teardown, not lost, when its segment is still open at the host's last tick and the pipeline's
+    deadline had not passed by then (``in_flight_at_end``); a segment open past its deadline is stranded and fails."""
     fpath = Path(run_dir) / "flags.json"
     flags = json.loads(fpath.read_text()) if fpath.exists() else {}
     continuous = flags.get("capacity_semantics") == "continuous"
@@ -212,19 +214,22 @@ def g_c(run_dir, tpd: float) -> dict:
     recs = read_run(run_dir)
     stages = _stages(run_dir)
     done = {(r["domain"], r["pipeline"], r["stage"]) for r in _stage_rows(run_dir) if str(r.get("success")) == "True"}
-    vms_of = {}
+    vms_of, due = {}, {}
     for r in recs:
+        for a in r.arrivals:
+            if a.t_arrival is not None:
+                due[a.req_id] = max(due.get(a.req_id, 0.0), a.t_arrival + a.deadline_ms / 1000)
         for d in r.decisions:
             if d.route_id is not None:
                 vms_of.setdefault(d.req_id, {}).update(d.stage_vms)
-    fail, checks = [], 0
+    fail, checks, in_flight = [], 0, 0
     by_dom = defaultdict(list)
     for r in recs:
         if r.domain != "exa":  # centralised arms log their placer's ledger per domain too
             by_dom[r.domain].append(r)
     for dom, lines in sorted(by_dom.items()):
         open_: dict[tuple, tuple] = {}
-        prev = None
+        prev, no_row = None, defaultdict(list)
         for line in lines:  # a line's events happened after the previous tick and before this one
             admitted = Counter()
             live = Counter(prev.outstanding_s) if prev is not None else None   # O_v as the events change it
@@ -259,7 +264,7 @@ def g_c(run_dir, tpd: float) -> dict:
                 elif e["op"] in ("complete", "revoke"):
                     drop((rid, e["stage_id"]))
                     if e["op"] == "complete" and (dom, rid, e["stage_id"]) not in done:
-                        fail.append(f"G-c {dom} {rid}/{e['stage_id']} completed with no stage row")
+                        no_row[rid].append(f"G-c {dom} {rid}/{e['stage_id']} completed with no stage row")
                 elif e["op"] == "release":
                     for key in [x for x in open_ if x[0] == rid]:
                         drop(key)
@@ -276,7 +281,13 @@ def g_c(run_dir, tpd: float) -> dict:
                 if abs(got - logged) > 1e-6:
                     fail.append(f"G-c {dom} epoch {line.epoch} {v} O_v {logged:.6g} != recomputed {got:.6g}")
             prev = line
-    return {"checks": checks, "failures": fail, "over_commit": over}
+        end = prev.t_tick if prev is not None else None
+        for rid, msgs in no_row.items():
+            if end is not None and any(k[0] == rid for k in open_) and due.get(rid, -1.0) > end:
+                in_flight += 1
+            else:
+                fail.extend(msgs)
+    return {"checks": checks, "failures": fail, "over_commit": over, "in_flight_at_end": in_flight}
 
 
 def fault_window(run_dir, topology, epoch_t0: float, epoch_s: float):
