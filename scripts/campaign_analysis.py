@@ -748,9 +748,9 @@ def fragment_stats(run_dir) -> tuple[dict, dict]:
     dec = {d["req_id"]: d.get("route_id") for r in lines for d in r.get("decisions", [])}
     done = {e["req_id"]: (bool(e["success"]), float(e["t"])) for r in lines for e in r.get("segments", [])
             if e.get("event") == "complete"}
-    arr = {}
+    arr, clearer = {}, any(r["domain"] == "exa" for r in lines)  # EXA: the clearer's line holds the bids
     for r in lines:
-        if r["domain"] == "exa" or r["t_tick"] < t_m:
+        if (r["domain"] == "exa") != clearer or r["t_tick"] < t_m:
             continue
         for a in r.get("arrivals", []):
             arr.setdefault(a["req_id"], (r["epoch"], a))
