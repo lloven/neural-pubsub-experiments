@@ -1,0 +1,118 @@
+"""Extraction helpers of scripts.campaign_analysis on a hand-built run directory."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from scripts import campaign_analysis as ca
+
+T0, WARM = 1000.0, 10.0  # generator start and warm-up: measurement second 0 is t = 1010
+
+
+def _run(tmp_path, *, sovereign=False):
+    d = tmp_path / "run"
+    d.mkdir()
+    (d / "manifest.json").write_text(json.dumps({"epoch_t0": 1000.0, "epoch_s": 1.0, "seed": 1, "arm": "DEP"}))
+    (d / "gen-E1.json").write_text(json.dumps({"origin": "E1", "t0": T0, "warmup": WARM}))
+    reqs = [  # (req_id, offered at, value, route, reject reason, admitted at)
+        ("a", 1005.0, 9.0, "t/E1/E1/cb", None, 1005.1),  # warm-up: never counted
+        ("b", 1011.0, 2.0, "t/E1/E2/cb", None, 1011.2),  # completes in time, non-origin edge
+        ("c", 1012.0, 3.0, "t/E1/E1/eo", None, 1012.1),  # completes after its deadline
+        ("d", 1013.0, 4.0, None, "priced_out", 1013.05),  # rejected
+        ("e", 1020.0, 5.0, "t/E1/E1/cb", None, 1020.3),  # completes in time, after the cut
+    ]
+    with (d / "gen-E1.jsonl").open("w") as f:
+        for rid, t, v, route, why, ta in reqs:
+            f.write(json.dumps({"kind": "request", "req_id": rid, "t_offered": t, "true_value": v,
+                                "route_id": route, "reject_reason": why, "t_admit": ta}) + "\n")
+        f.write(json.dumps({"kind": "event", "req_id": "b"}) + "\n")
+    lines = [
+        {"epoch": 11, "domain": "E1", "t_tick": 1011.0, "stale_peers": [],
+         "arrivals": [{"req_id": r, "deadline_ms": 1000.0, "sovereign": sovereign} for r in "bcd"],
+         "decisions": [{"req_id": "b", "route_id": "t/E1/E2/cb"}, {"req_id": "c", "route_id": "t/E1/E1/eo"},
+                       {"req_id": "d", "route_id": None}],
+         "segments": [{"event": "complete", "req_id": "b", "success": True, "t": 1011.5},
+                      {"event": "complete", "req_id": "c", "success": True, "t": 1014.0}]},
+        {"epoch": 20, "domain": "E1", "t_tick": 1020.0, "stale_peers": ["C"],
+         "arrivals": [{"req_id": "e", "deadline_ms": 2000.0, "sovereign": False}],
+         "decisions": [{"req_id": "e", "route_id": "t/E1/E1/cb"}],
+         "segments": [{"event": "complete", "req_id": "e", "success": True, "t": 1021.0}]},
+    ]
+    (d / "epochs-E1.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+    return d
+
+
+def test_request_table_counts_the_measurement_window_only(tmp_path):
+    rows = ca.request_table(_run(tmp_path))
+    assert [r["req_id"] for r in rows] == ["b", "c", "d", "e"]
+    by = {r["req_id"]: r for r in rows}
+    assert by["b"]["done"] and not by["c"]["done"] and not by["d"]["admitted"] and by["e"]["done"]
+    assert by["b"]["t"] == pytest.approx(1.0) and by["b"]["latency_ms"] == pytest.approx(500.0)
+    assert by["b"]["non_origin_edge"] and not by["e"]["non_origin_edge"]
+    assert by["d"]["decision_ms"] == pytest.approx(50.0)
+
+
+def test_run_outcomes(tmp_path):
+    out = ca.outcomes(ca.request_table(_run(tmp_path)))
+    assert out["offered"] == 4 and out["admitted"] == 3 and out["completed"] == 2
+    assert out["completion"] == pytest.approx(0.5) and out["completion_of_admitted"] == pytest.approx(2 / 3)
+    assert out["realised_welfare"] == pytest.approx(7.0)  # b (2) + e (5)
+    assert out["non_origin_edge_fraction"] == pytest.approx(1 / 3)
+    assert out["admitted_minus_rejected_value"] == pytest.approx((2 + 3 + 5) / 3 - 4)
+
+
+def test_split_at_a_fault(tmp_path):
+    pre, post = ca.split(ca.request_table(_run(tmp_path)), t_cut=1015.0)
+    assert (pre["offered"], pre["completed"], post["offered"], post["completed"]) == (3, 1, 1, 1)
+
+
+def test_bins_and_recovery():
+    rows = [{"t": t, "done": ok} for t, ok in
+            [(1, True), (2, True), (11, True), (12, True), (21, False), (22, False), (31, False), (32, True),
+             (41, True), (42, True)]]
+    b = ca.bins(rows, width=10.0)
+    assert [x["completion"] for x in b] == [1.0, 1.0, 0.0, 0.5, 1.0]
+    # fault at 20, heal at 30: pre-fault level 1.0; the first bin at or above 0.95 from the heal starts at 40
+    assert ca.recovery_s(b, t_fault=20.0, t_heal=30.0) == pytest.approx(10.0)
+    assert ca.recovery_s(b[:4], t_fault=20.0, t_heal=30.0) is None
+
+
+def test_stale_detection(tmp_path):
+    assert ca.first_stale_s(_run(tmp_path), peer="C", t_fault=1015.0, domain="E1") == pytest.approx(5.0)
+
+
+def test_residency_and_cross_edge(tmp_path):
+    v = ca.route_audit(_run(tmp_path, sovereign=True))
+    assert v == {"admitted": 3, "cross_edge": 1, "sovereign_admitted": 2, "residency_violations": 1}
+
+
+def test_segment_shares():
+    # one change at second 10 to rate 2.0; transient 5 s; S is 1 per epoch in the transient, 0 elsewhere
+    ep = [{"t": float(t), "w_f": 10.0, "staleness": 1.0 if 10 <= t < 15 else 0.0} for t in range(20)]
+    sh = ca.segment_shares(ep, changes=[10.0], rate=lambda t: 1.0 if t < 10 else 2.0, transient_s=5.0)
+    assert sh["transient"] == pytest.approx(0.1) and sh["stationary"] == pytest.approx(0.0)
+    assert sh["n_transient"] == 5 and sh["n_stationary"] == 5  # matched rate: seconds 15-19 only
+
+
+def test_epoch_class():
+    from src.market import exact
+    from src.market.routes import Route
+
+    e1 = Route("t", "E1", "E1", "eo", (("E1", "eo"),))
+    c1 = Route("u", "E1", "E1", "cb", (("E1", "cb"), ("C", "all")))
+    bids = [exact.Bid("x", "x", 3.0, (e1,)), exact.Bid("y", "y", 2.0, (e1,)), exact.Bid("z", "z", 1.0, (c1,))]
+    k = ca.epoch_class([("x", "t"), ("y", "t"), ("z", "u")], bids, {("E1", "eo"): 1, ("E1", "cb"): 5,
+                                                                    ("C", "all"): 5})
+    assert k == ("mixed", "edge")
+    k = ca.epoch_class([("x", "t"), ("y", "t")], bids[:2], {("E1", "eo"): 2})
+    assert k == ("single", "none")
+
+
+def test_offered_deadline_wins_over_the_remaining_one(tmp_path):
+    d = _run(tmp_path)
+    lines = [json.loads(x) for x in (d / "epochs-E1.jsonl").read_text().splitlines()]
+    lines[0]["arrivals"][1].update(deadline_ms=100.0, deadline_orig_ms=3000.0)  # c: an EXA clearer's remaining
+    (d / "epochs-E1.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+    assert {r["req_id"]: r["done"] for r in ca.request_table(d)}["c"]
