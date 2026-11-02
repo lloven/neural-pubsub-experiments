@@ -326,7 +326,9 @@ def g_traffic(run_dir, window=None) -> dict:
     its clearing on the wire (epoch k - 1's bids, cleared at tick k). Only epochs every domain ticked are checked,
     the first and last of them excluded: brokers start and stop one after another, so the run's first common tick
     can push to a peer not yet up (start-up) and its last common tick, or any tick after it, can find a peer gone
-    (teardown). Central arms push no Exports: n/a. ``window`` (``fault_window``): inside it a
+    (teardown). With a manifest, only the offered window is checked too, epochs starting from the generators' t0 to
+    their end (t0 + warmup + measurement): an Export serves its epoch's arrivals, none arrive outside it, and the
+    runner launches and stops containers then (a 16-broker compose takes seconds, several epochs). Central arms push no Exports: n/a. ``window`` (``fault_window``): inside it a
     push across a cut pair may fail; every other push of the window still needs its row. A push to a receiver whose
     tick came over Delta/4 after the epoch's first (the push timeout, ``DomainBroker._push_export``) may time out
     unlogged: a stall, warned as in G-d, failed when a receiver stalls on over STALL_SHARE of the checked epochs."""
@@ -356,6 +358,10 @@ def g_traffic(run_dir, window=None) -> dict:
     common = set.intersection(*ticked.values()) if ticked else set()
     common.discard(max(common, default=None))
     common.discard(min(common, default=None))  # start-up: a peer may begin ticking after the others' pushes
+    man = read_manifest(run_dir)
+    if all(man.get(x) is not None for x in ("generator_t0", "warmup_s", "measurement_s", "epoch_t0", "epoch_s")):
+        g0, g1 = man["generator_t0"], man["generator_t0"] + man["warmup_s"] + man["measurement_s"]
+        common = {k for k in common if g0 - 1e-6 <= man["epoch_t0"] + k * man["epoch_s"] <= g1 + 1e-6}
     peers = len(ticked) - 1
     first = defaultdict(lambda: float("inf"))
     for r in recs:

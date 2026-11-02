@@ -82,7 +82,18 @@ def test_a_kill_record_has_no_cut_window_and_passes(partition):
 
 
 def test_traffic_gate_without_the_window_is_the_testbeds_verdict(partition):
-    assert gates.g_traffic(partition)["failures"] == TESTBED_TRAFFIC
+    # less epoch 245's late receiver: after the generators' end (epoch 228), outside the offered window
+    assert gates.g_traffic(partition)["failures"] == TESTBED_TRAFFIC[:4]
+
+
+def test_traffic_gate_checks_the_offered_window_only(partition):
+    """An Export serves the arrivals of its epoch: before the generators' t0 and after their end (t0 + warmup +
+    measurement, epoch 228 here) none arrive, and the runner launches and stops containers then (E-S K4M3 Delta 2:
+    a whole-host stall at epoch 235, 162 of 240 rows, 4 epochs after the generators' end)."""
+    _drop_export(partition, "E1", "E2", 245)
+    _drop_export(partition, "E1", "E2", 186)
+    assert sorted(gates.g_traffic(partition)["failures"]) == sorted(TESTBED_TRAFFIC[:4]
+                                                                    + ["E1 epoch 186: 1 Export rows, 2 peers"])
 
 
 def test_traffic_gate_exempts_the_cut_pair_inside_the_window(partition):
@@ -184,12 +195,16 @@ def test_hba_counter_check_holds_from_consensus_when_the_data_show_it():
         "vacuous: HBA counter cbra_steps on 30 of 70 measured edge tick lines"]  # no consensus: from k0 = 5
 
 
-def test_traffic_gate_skips_the_first_common_tick_where_a_late_peer_is_not_yet_up():
+def test_traffic_gate_skips_the_first_common_tick_where_a_late_peer_is_not_yet_up(tmp_path):
     """kappa k4 on the testbed: C began ticking at epoch 9, after E1's and E2's epoch-9 Exports to it had
     failed; brokers start one after another as they stop one after another, so the first common tick
-    is a boundary like the last."""
+    is a boundary like the last. The fixture's epochs all precede the generators' t0 (epoch 24): with its
+    manifest none is checked, without it the first-common-tick rule alone passes it."""
     run = Path(__file__).parent / "fixtures" / "smoke" / "startup"
-    out = gates.g_traffic(run)
+    assert gates.g_traffic(run) == {"checks": 0, "failures": [], "warnings": []}
+    shutil.copytree(run, tmp_path / "startup")
+    (tmp_path / "startup" / "manifest.json").unlink()
+    out = gates.g_traffic(tmp_path / "startup")
     assert out["failures"] == []
     assert out["checks"] > 0
 
