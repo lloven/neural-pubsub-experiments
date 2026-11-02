@@ -127,6 +127,7 @@ def compose(topo: Topology, delay_ms: dict[str, float], n_w: int, p_star: int, c
             "--seed=${SEED:-1}", "--workload=${WORKLOAD:-W0}", "--lam-star=${LAM_STAR:-}", "--rho=${RHO:-1.0}",
             "--kappa=${KAPPA:-}", "--deadline=${DEADLINE:-tight}", "--warmup=${WARMUP_S:-0}",
             "--duration=${DURATION_S:-}", "--t0=${T0:-}", "--epoch-t0=${EPOCH_T0:-}", "--epoch-s=${EPOCH_S:-2.0}",
+            "--tokens-per-demand=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}",
             "--misreport=${MISREPORT:-none}", "--misreport-fraction=${MISREPORT_FRACTION:-0.2}",
             "--deploy-dir=/app/deploy", f"--out-dir={run_dir}"], {}, depends=(broker[n],), cpuset=cpuset)
     return {"name": "nps-emu", "services": svcs,

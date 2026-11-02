@@ -107,7 +107,10 @@ def test_compose_layout(tmp_path):
         assert f"--broker-url=http://{broker}:8080" in cmd
         assert f"http://inf-{vm}:18080" in json.dumps(svcs[n]["environment"])
     for n in kinds["generator"]:
-        assert "src.workload.edge_generator" in " ".join(svcs[n]["entrypoint"])
+        cmd = " ".join(svcs[n]["entrypoint"])
+        assert "src.workload.edge_generator" in cmd
+        # deadlines and values are in service-seconds at the run's tokens per demand, the workers' own knob
+        assert "--tokens-per-demand=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}" in cmd
     for n in kinds["inference"]:
         assert "scripts.scaleout.sampler" in " ".join(svcs[n]["entrypoint"])
     assert all("emulated" in json.loads(p.read_text()) for p in (out / "capacity").glob("*.json"))
