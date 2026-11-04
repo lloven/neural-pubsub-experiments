@@ -327,16 +327,16 @@ class HbaAllocator:
 
         Distributed (the domain broker): ``me`` is this edge agent and ``view.bids`` its own pods; ``hosts`` maps
         peers to proxies, so the reject reason reads the snapshot counts and AR is ``me``'s own residual."""
-        from src.broker.admission import _route_stages, reserve_route, route_id  # admission imports allocators
+        from src.broker.admission import _route_stages, reserve_route, route_id, uncommit_route  # (cycle)
 
-        vms, refusals = {}, [0]
+        vms, refusals, committed = {}, [0], {}
 
         def serve(req, route):
             frag = req if _is_fragment(req) else None
             got, fail = reserve_route(route, req.req_id, view.epoch, hosts, _route_stages(route, req, frag),
                                       frag.request if frag else req)
             if fail is None:
-                vms[req.req_id] = got
+                vms[req.req_id], committed[req.req_id] = got, route
             else:
                 refusals[0] += 1
             return fail
@@ -354,7 +354,12 @@ class HbaAllocator:
             def room(r):
                 return all(hosts[b[0]].budget_of(b) > 0 for b in r.blocks)
         ts = time.perf_counter()
-        res = self._epoch(view, serve, room, residual_after, me=me, exchange=exchange)
+        try:
+            res = self._epoch(view, serve, room, residual_after, me=me, exchange=exchange)
+        except Exception:  # a failed round (the hormone round follows the pods): the epoch admits none of them
+            for rid, route in committed.items():
+                uncommit_route(route, rid, hosts)
+            raise
         control = time.perf_counter() - ts
         res.refusals, res.stage_vms = refusals[0], vms
         decisions = [Decision(r.req_id, route_id(res.routes[r.req_id]), None, None, None, vms[r.req_id])

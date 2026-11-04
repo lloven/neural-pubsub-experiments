@@ -476,6 +476,12 @@ def reserve_route(route: Route, req_id: str, epoch: int, hosts: Mapping[str, Dom
     return _commit_all(held, stages, req_id)
 
 
+def uncommit_route(route: Route, req_id: str, hosts: Mapping[str, DomainHost]) -> None:
+    """Unwind a committed route at every host on it (its clearing failed after the commit: never launched)."""
+    for d in dict.fromkeys(b[0] for b in route.blocks):
+        hosts[d].uncommit(req_id)
+
+
 def _commit_all(held, stages: Mapping[str, list], req_id: str) -> tuple[dict[str, str] | None, str | None]:
     """Commit every hold once all are alive; a failed Commit unwinds the hosts that committed, aborts the rest."""
     if not all(h.alive(x) for h, x, _ in held):

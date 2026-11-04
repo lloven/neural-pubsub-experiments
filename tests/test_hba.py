@@ -288,3 +288,23 @@ def test_testbed_pools_reach_consensus_inside_the_full_runs_warm_up():
         if alloc.last.cbra_steps == 0:
             break
     assert alloc.last.cbra_steps == 0 and k <= 25, k
+
+
+def test_a_failed_round_unwinds_the_pods_it_committed():
+    """A pod is committed before the epoch's hormone round ("h"); when that round times out the broker rejects the
+    epoch's pods, so their commits must be unwound. They were not: E-S HBA K2M7 Delta 2 committed 15 C1 and 15 C2
+    slots and 2-4 slots per edge in the first timed-out rounds, never launched or released them, every export was 0
+    from then on and the run admitted 0 of 7593."""
+    hosts, view, _ = federation()
+
+    def exchange(key, msg):
+        if key == "h":
+            raise TimeoutError("/hba/round h: no message from ['E2']")
+        return {"E1": msg, "E2": msg}
+
+    alloc = hba.HbaAllocator(TOPO, CAP, consensus_seed=0)
+    with pytest.raises(TimeoutError):
+        alloc.clear(batch(view, [offered("a", sovereign=True)]), hosts, me="E1", exchange=exchange)
+    assert not any("a" in s for h in hosts.values() for s in h.live.values())
+    assert all(h.work.outstanding(v) == 0 for h in hosts.values() for v in h.vms)
+    assert hosts["E1"].budget[("E1", "cb")] == 1

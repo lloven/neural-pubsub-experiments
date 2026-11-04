@@ -205,7 +205,18 @@ class CbbaAllocator:
         ``share(pass, outcomes)`` returns every agent's outcomes ``{req_id: (edge, ok, reason, stage_vms)}``
         so that every agent applies the same exclusions and pre-load to the next pass.
         """
-        from src.broker.admission import _route_stages, reserve_route, route_id  # admission imports allocators
+        from src.broker.admission import uncommit_route  # admission imports allocators
+
+        committed: dict = {}  # req_id -> route this agent committed
+        try:
+            return self._clear(view, hosts, me, exchange, share, committed)
+        except Exception:  # a failed round after this agent's commits: the broker rejects the epoch's tasks
+            for rid, route in committed.items():
+                uncommit_route(route, rid, hosts)
+            raise
+
+    def _clear(self, view, hosts, me, exchange, share, committed) -> CbbaClearing:
+        from src.broker.admission import _route_stages, reserve_route, route_id
 
         pending, exclude, why = list(view.bids), set(), {}
         preload, used = defaultdict(float), Counter()
@@ -229,6 +240,8 @@ class CbbaAllocator:
                 vms, fail = reserve_route(route, req.req_id, view.epoch, hosts, _route_stages(route, req, frag),
                                           frag.request if frag else req)
                 outcome[req.req_id] = (route.edge, fail is None, fail, vms)
+                if fail is None:
+                    committed[req.req_id] = route
             if share is not None:
                 outcome = share(passes, outcome)
             retry = []

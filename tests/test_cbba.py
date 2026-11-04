@@ -285,3 +285,20 @@ def test_fragment_task_bids_on_its_one_route_menu():
     assert alloc.last.winners["p.a"] == "E1"  # only the parent's edge agent holds the fragment's route
     assert hosts["C"].budget[("C", "all")] == c0 - 1 and "p.a" in hosts["C"].live[("C", "all")]
     assert by["b"].route_id == "ran_entangled/E2/E2/eo"
+
+
+def test_a_failed_round_unwinds_the_awards_it_committed():
+    """An agent reserves its awards before sharing the outcomes; when a later round times out the broker rejects the
+    epoch's tasks, so the commits must be unwound (as HBA: tests/test_hba.py)."""
+    hosts, view, _ = federation()
+
+    def share(p, outcome):
+        raise TimeoutError("/cbba/round p1/outcome: no message from ['E2']")
+
+    alloc = cb.CbbaAllocator(TOPO)
+    with pytest.raises(TimeoutError):
+        alloc.clear(batch(view, [offered("a", sovereign=True)]), hosts, me="E1",
+                    exchange=lambda p, r, m: {"E1": m, "E2": m}, share=share)
+    assert not any("a" in s for h in hosts.values() for s in h.live.values())
+    assert all(h.work.outstanding(v) == 0 for h in hosts.values() for v in h.vms)
+    assert hosts["E1"].budget[("E1", "cb")] == 1
