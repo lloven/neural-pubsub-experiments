@@ -519,3 +519,20 @@ def test_stage_wrapper_builds_the_campaign_once_and_forwards_the_driver_argument
     before = (tmp_path / "campaign.csv").stat().st_mtime_ns
     subprocess.run(cmd, cwd=tmp_path, env=env, capture_output=True, text=True)
     assert (tmp_path / "campaign.csv").stat().st_mtime_ns == before  # built only if missing
+
+
+def test_run_completion_counts_against_the_offered_deadline_for_every_arm(tmp_path):
+    """A batched arm (EXA, CBBA, HBA) logs the deadline left at its clearing as ``deadline_ms`` and the offered one
+    as ``deadline_orig_ms``; latency runs from the offer, so completion compares it with the offered deadline, as
+    for DEP (whose logged deadline is the offered one). E-A EXA W4 tight seed-101: 678 of 4526 against the remaining
+    deadline, 2018 against the offered one."""
+    from src.measurement.epoch_log import Arrival, EpochLog, EpochRecord
+
+    (tmp_path / "gen-E1.jsonl").write_text("\n".join(json.dumps(
+        {"kind": "request", "req_id": q, "t_offered": 10.0}) for q in ("exa", "dep")) + "\n")
+    done = [{"event": "complete", "req_id": q, "success": True, "t": 10.8} for q in ("exa", "dep")]
+    log = EpochLog(tmp_path, "E1")
+    log.write(EpochRecord("t", "E1", 5, 10.0, segments=done, arrivals=[
+        Arrival("exa", "exa", "cqi_chain", "E1", 1.0, 300.0, False, [], deadline_orig_ms=1000.0),  # 700 ms waited
+        Arrival("dep", "dep", "cqi_chain", "E1", 1.0, 1000.0, False, [])]))
+    assert ts._run_outcomes(tmp_path, t_measure=0.0)["completed"] == 2

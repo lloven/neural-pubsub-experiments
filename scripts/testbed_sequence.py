@@ -231,7 +231,9 @@ def _run_outcomes(run_dir, t_measure: float) -> dict:
             if r.get("kind") == "request"]
     deadlines, done = {}, {}
     for rec in read_run(run_dir):
-        deadlines.update({a.req_id: a.deadline_ms for a in rec.arrivals})
+        # the offered deadline: a batched arm (EXA, CBBA, HBA) logs the one left at its clearing as deadline_ms
+        deadlines.update({a.req_id: a.deadline_ms if a.deadline_orig_ms is None else a.deadline_orig_ms
+                          for a in rec.arrivals})
         done.update({e["req_id"]: (bool(e["success"]), float(e["t"])) for e in rec.segments
                      if e.get("event") == "complete"})
     return outcomes(reqs, deadlines, done, t_measure)
