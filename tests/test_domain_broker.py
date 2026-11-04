@@ -927,3 +927,15 @@ def test_exa_has_one_clearer_for_every_edge_when_there_are_several_clouds(tmp_pa
     assert DomainBroker(cfg["C1"])._exa_log is not None and DomainBroker(cfg["C2"])._exa_log is None
     r = TestClient(DomainBroker(cfg["C2"]).build_app()).post("/v2/bids", json={"epoch": 0, "domain": "E2", "held": []})
     assert r.status_code == 409
+
+
+def test_exa_clearer_reserves_its_awards_concurrently(monkeypatch):
+    """The clearer's hosts are thread-safe (the locked local host, HTTP peers), so it reserves every award at once
+    (tests/test_exact_arm.py: the serial loop ran past the next tick at 14 edges)."""
+    from src.broker import admission as adm
+
+    async def fake(*a, **kw):
+        return kw
+
+    monkeypatch.setattr(adm, "exact_clear", fake)
+    assert DomainBroker(_cfg("C"))._exact_clear_sync(0, [])["concurrent_reserve"] is True

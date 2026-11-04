@@ -1506,7 +1506,7 @@ class DomainBroker:
         c = self.config
         return asyncio.run(adm.exact_clear(k, held, self._hosts(), self.topology, c.table, self.rtt_pairs_s(),
                                            tokens_per_demand=c.tokens_per_demand, delta_s=c.clock.delta_s,
-                                           now=self.now, excluded=self.stale_peers()))
+                                           now=self.now, excluded=self.stale_peers(), concurrent_reserve=True))
 
     # -------------------------------------------------------------- CBBA (V12 rulings 3-5: consensus over HTTP)
 

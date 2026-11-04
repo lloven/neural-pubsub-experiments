@@ -605,12 +605,16 @@ async def exact_clear(epoch: int, held: list[HeldArrival], hosts: Mapping[str, D
                       table: ServiceTable, rtt_min_s: Mapping[frozenset, float], *, tokens_per_demand: float,
                       delta_s: float, now: Callable[[], float] = time.time, wait_s: float | None = None,
                       poll_s: float = 0.005, gov0: bool = False, fed0: bool = False,
-                      excluded: frozenset = frozenset()) -> ExactClearing:
+                      excluded: frozenset = frozenset(), concurrent_reserve: bool = False) -> ExactClearing:
     """Clear epoch-k bids at tick k + 1 (N-3) on the clearing-time snapshot, then Reserve and Commit under tag k + 1.
 
     A domain whose export misses the wait cap contributes count 0 (its routes are not offered).
     Each menu uses the remaining deadline, batching wait included (F-12); the logged
     arrival carries that remaining deadline, so the menu replays from the record.
+
+    ``concurrent_reserve`` (the domain broker, whose hosts are thread-safe: a locked local host and HTTP peers)
+    reserves every award at once: the awards fit the counts together, and one after another the round trips grow
+    with the number of awards and run past the next tick (``epoch_skew``).
     """
     gov0 = gov0 or any(h.flags.gov0 for h in hosts.values())
     fed0 = fed0 or any(h.flags.fed0 for h in hosts.values())
@@ -637,14 +641,24 @@ async def exact_clear(epoch: int, held: list[HeldArrival], hosts: Mapping[str, D
             why[r.req_id] = "priced_out" if any(room(x) for x in menu) else "capacity"
     alloc = exact.solve_welfare(bids, counts)
     pay = exact.vcg_payments(bids, counts, alloc)
+    async def take(route, bid, req, frag):
+        if route is None:
+            return None, None
+        args = (route, bid.req_id, tag, hosts, _route_stages(route, req, frag), req)
+        return await asyncio.to_thread(reserve_route, *args) if concurrent_reserve else reserve_route(*args)
+
+    routes = [alloc.routes[b.req_id] for b in bids]
+    ages = [view.price_age_ms(r.domains if r else {b[0] for x in bid.routes for b in x.blocks}, now())
+            for r, bid in zip(routes, bids)]
+    if concurrent_reserve:
+        taken = await asyncio.gather(*(take(r, bid, *it) for r, bid, it in zip(routes, bids, items)))
+    else:
+        taken = [await take(r, bid, *it) for r, bid, it in zip(routes, bids, items)]
     decisions, charged = [], {}
-    for (req, frag), bid in zip(items, bids):
-        route = alloc.routes[bid.req_id]
-        age = view.price_age_ms(route.domains if route else {b[0] for r in bid.routes for b in r.blocks}, now())
+    for bid, route, age, (stage_vms, fail) in zip(bids, routes, ages, taken):
         if route is None:
             decisions.append(Decision(bid.req_id, None, None, None, why[bid.req_id], price_age_ms=age))
             continue
-        stage_vms, fail = reserve_route(route, bid.req_id, tag, hosts, _route_stages(route, req, frag), req)
         if fail is not None:
             decisions.append(Decision(bid.req_id, None, None, None, fail, price_age_ms=age))
             continue

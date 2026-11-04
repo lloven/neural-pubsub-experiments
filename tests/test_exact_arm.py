@@ -315,3 +315,42 @@ def test_exa_decisions_log_price_age():
     clock.t += 0.25  # the clearer solves 250 ms after the tick-(k+1) snapshot
     out = _clear(held, hosts, clock, 0, table=table, rtt=rtt)
     assert [d.price_age_ms for d in out.decisions] == pytest.approx([250.0, 250.0])
+
+
+def test_exa_reserves_its_awards_concurrently():
+    """The clearer reserves its awards at once, not one after another: each Reserve is an HTTP round trip
+    (about 95 ms on the E-S host), so at 14 edges the serial loop over 20-38 awards ran 2-3.6 s, past the next tick
+    (Reserves refused epoch_skew: V-1 W_EXA < W*(P) on 13 of 115 epochs at Delta 4, 141 of 230 at Delta 2), and
+    every edge launched its awards only when the loop ended (no completion within the offered deadline)."""
+    import threading
+    import time
+
+    hosts, _, (table, rtt, clock) = federation(epoch=0)
+
+    class Slow:  # a peer over HTTP: one round trip per Reserve, served one at a time
+        def __init__(self, h):
+            self.h, self.lock = h, threading.Lock()
+
+        def __getattr__(self, name):
+            f = getattr(self.h, name)
+            if not callable(f):
+                return f
+
+            def call(*a, **kw):
+                if name == "reserve":
+                    time.sleep(0.1)
+                with self.lock:
+                    return f(*a, **kw)
+            return call
+
+    held = [adm.HeldArrival(offered(f"r{e}{t}", template=t, origin=e), clock.t, 0)
+            for e in ("E1", "E2") for t in ("cqi_chain", "ran_entangled")]
+    for h in hosts.values():
+        h.tick(1)
+    t0 = time.monotonic()
+    out = _clear(held, {d: Slow(h) for d, h in hosts.items()}, clock, 0, table=table, rtt=rtt,
+                 concurrent_reserve=True)
+    took = time.monotonic() - t0
+    assert all(d.route_id is not None for d in out.decisions)  # 6 Reserves: 0.6 s one after another
+    assert took < 0.4
+    assert sum(h.work.outstanding(v) > 0 for h in hosts.values() for v in h.vms) >= 3  # every award committed
