@@ -939,3 +939,41 @@ def test_exa_clearer_reserves_its_awards_concurrently(monkeypatch):
 
     monkeypatch.setattr(adm, "exact_clear", fake)
     assert DomainBroker(_cfg("C"))._exact_clear_sync(0, [])["concurrent_reserve"] is True
+
+
+def test_edge_agents_send_a_round_to_every_other_agent_at_once():
+    """CBBA and HBA rounds (``_exchange``) are all-to-all: an agent sends its message to every other edge at once,
+    not one after another. At 14 edges the serial sends took 13 x ~37 ms per round; HBA's two rounds per epoch
+    (r0, h) then took 1-1.5 s of a 2 s epoch, one late agent held every other at the barrier past the next tick,
+    and E-S HBA K2M7 Delta 2 admitted 0 of 7593 (8720 'capacity' after timed-out rounds, 272 skipped ticks)."""
+    import time
+
+    edges = [f"E{i}" for i in range(1, 7)]
+    topo = routes.Topology(edges={e: routes.EdgeSite(f"vm{i}", "C") for i, e in enumerate(edges, 1)},
+                           clouds={"C": routes.Cloud(("vm9",), "vm9")})
+    cfg = DomainConfig(domain="E1", topology=topo, capacity_s={**CAP, **{f"vm{i}": 1.0 for i in range(1, 10)}},
+                       table=_table(), tokens_per_demand=TPD, peers={d: f"http://{d.lower()}" for d in edges[1:] + ["C"]},
+                       flags=Flags(allocator="hormone"))
+    b = DomainBroker(cfg)
+    sent = []
+
+    async def post(url, path, body, timeout=None):
+        await asyncio.sleep(0.1)  # one round trip
+        sent.append(url)
+        return {}
+
+    b._post = post
+    k = b.config.clock.index(time.time())
+    for d in edges[1:]:
+        b._cbba_in[("/hba/round", k, "h", d)] = d
+
+    async def go():
+        b._bind()
+        t0 = time.monotonic()
+        out = await asyncio.to_thread(b._exchange, "/hba/round", k, "h", "E1")
+        return out, time.monotonic() - t0
+
+    out, took = asyncio.run(go())
+    assert sorted(sent) == sorted(f"http://{d.lower()}" for d in edges[1:])  # edges only, never C
+    assert out == {d: d for d in edges}
+    assert took < 0.3  # 5 sends: 0.5 s one after another

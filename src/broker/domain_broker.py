@@ -531,17 +531,18 @@ class DomainBroker:
 
     def _call_sync(self, url: str, path: str, body: dict) -> dict:
         """Blocking HTTP from a market thread, run on the broker's loop (never call it on the loop thread)."""
+        return self._run_sync(self._post(url, path, body))
+
+    def _run_sync(self, coro):
         loop = self._loop
-        if loop is None:
-            raise RuntimeError("broker loop not bound")
         try:
             running = asyncio.get_running_loop()
         except RuntimeError:
             running = None
-        if running is loop:
-            raise RuntimeError("blocking peer call on the event loop thread")
-        return asyncio.run_coroutine_threadsafe(self._post(url, path, body), loop).result(
-            self.config.http_timeout_s + 1)
+        if loop is None or running is loop:
+            coro.close()
+            raise RuntimeError("broker loop not bound" if loop is None else "blocking peer call on the event loop thread")
+        return asyncio.run_coroutine_threadsafe(coro, loop).result(self.config.http_timeout_s + 1)
 
     def _bind(self) -> None:
         self._loop = asyncio.get_running_loop()
@@ -1579,8 +1580,10 @@ class DomainBroker:
         """Send ``msg`` to every other edge agent and wait for theirs (all-to-all, one message per agent per key)."""
         others = [d for d in self.peers if d in self.topology.edges]
         body = {"epoch": k, "key": key, "agent": self.domain, "msg": msg}
-        for d in others:
-            self._call_sync(self.url_of(d), path, body)
+        async def send():  # at once: one after another, a round costs one round trip per other agent
+            await asyncio.gather(*(self._post(self.url_of(d), path, body) for d in others))
+
+        self._run_sync(send())
         # bounded by epoch k + 1, the clearing epoch: a peer that skipped its tick k + 1 never sends, and waiting
         # longer would make this edge skip the next ticks too (and so on, alternately)
         left = min(self.config.http_timeout_s, self.config.clock.start(k + 2) - self.now())
