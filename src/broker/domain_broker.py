@@ -254,8 +254,8 @@ class DomainConfig:
 
     @property
     def clearer(self) -> str:
-        """C's broker clears EXA: the parent cloud of an edge, a cloud itself."""
-        return self.topology.edges[self.domain].parent if self.role == "edge" else self.domain
+        """One broker clears EXA for every edge: the first cloud (C on the testbed; C1 in a nested shape)."""
+        return next(iter(self.topology.clouds))
 
     @property
     def vms(self) -> tuple[str, ...]:
@@ -456,7 +456,7 @@ class DomainBroker:
         self._dead: set[str] = set()
         self._rr = itertools.count()
         self._log = EpochLog(c.run_dir, c.domain) if c.run_dir is not None else None
-        self._exa_log = EpochLog(c.run_dir, "exa") if c.run_dir is not None and c.role == "cloud" else None
+        self._exa_log = EpochLog(c.run_dir, "exa") if c.run_dir is not None and c.domain == c.clearer else None
         self.traffic = (TrafficLog(c.run_dir, c.domain, "SL2" if c.flags.sl else c.flags.allocator,
                                    epoch_of=c.clock.index, now=now) if c.run_dir is not None else None)
         self._rec: Optional[EpochRecord] = None
@@ -1473,7 +1473,7 @@ class DomainBroker:
 
     async def clear_bids(self, body: Mapping) -> dict:
         """The clearer: collect every edge's epoch-k bids (wait cap min(Delta / 4, 0.5 s)), clear once, answer each."""
-        if self.config.role != "cloud":
+        if self.domain != self.config.clearer:
             raise HTTPException(409, f"{self.domain} is not the clearer")
         self._bind()
         k = body["epoch"]

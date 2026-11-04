@@ -913,3 +913,17 @@ def test_no_route_through_a_peer_whose_export_is_older_than_two_epochs(tmp_path,
 def test_stale_peer_epochs_is_a_config_knob_recorded_by_resolved():
     cfg = _cfg("E1")
     assert cfg.stale_peer_epochs == 2 and cfg.resolved()["stale_peer_epochs"] == 2
+
+
+def test_exa_has_one_clearer_for_every_edge_when_there_are_several_clouds(tmp_path):
+    """EXA is one clearing per epoch over every edge's bids, so a nested shape with K clouds has one clearer, the
+    first cloud, for all edges (E-S K2M7: each edge sent its bids to its own parent, both clouds cleared half the
+    bids after the full wait and wrote two exa lines per epoch). Only the clearer writes the exa log."""
+    topo = routes.Topology(edges={"E1": routes.EdgeSite("vm1", "C1"), "E2": routes.EdgeSite("vm2", "C2")},
+                           clouds={"C1": routes.Cloud(("vm3",), "vm3"), "C2": routes.Cloud(("vm4",), "vm4")})
+    cfg = {d: DomainConfig(domain=d, topology=topo, capacity_s=CAP, table=_table(), tokens_per_demand=TPD,
+                           run_dir=str(tmp_path)) for d in ("E1", "E2", "C1", "C2")}
+    assert {d: c.clearer for d, c in cfg.items()} == dict.fromkeys(cfg, "C1")
+    assert DomainBroker(cfg["C1"])._exa_log is not None and DomainBroker(cfg["C2"])._exa_log is None
+    r = TestClient(DomainBroker(cfg["C2"]).build_app()).post("/v2/bids", json={"epoch": 0, "domain": "E2", "held": []})
+    assert r.status_code == 409
