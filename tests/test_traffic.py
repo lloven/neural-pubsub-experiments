@@ -313,3 +313,29 @@ def test_a_delivered_report_is_not_resent_for_a_non_json_reply():
         return await w._report_result(StageResult("p", "s1", "w", 0.0, 1.0, 1.0), headers={"x-nps-forwarded": "[]"})
 
     assert asyncio.run(go()) is None and calls == ["[]"]
+
+
+def test_a_push_that_times_out_unreplied_leaves_its_request_row(tmp_path):
+    """E-S DEP K2M7 Delta 2 seed 105: C1's epoch-227 Export to E5 was sent but drew no reply within the Delta/4 push
+    timeout, so it left no row and failed G-traffic as a push never sent. A read timeout means the request went out
+    whole: its row is written, with no reply row. A connect error sent nothing and leaves no row."""
+    async def go(exc):
+        fed = Fed(tmp_path)
+        b = fed.brokers["E1"]
+
+        def app(request):
+            raise exc("no reply", request=request)
+
+        b.client = httpx.AsyncClient(transport=httpx.MockTransport(app))
+        await b._push_export(URL["C"], {"domain_id": "E1", "epoch": 4})
+        await fed.close()
+
+    asyncio.run(go(httpx.ReadTimeout))
+    rows = _rows(tmp_path)
+    assert [(x["sender"], x["receiver"], x["kind"], x["dir"], x["tag"]) for x in rows] == [
+        ("E1", "C", "/v2/export", "req", "4")]
+    assert int(rows[0]["bytes"]) > 0
+    for p in tmp_path.glob("traffic-*.csv"):
+        p.unlink()
+    asyncio.run(go(httpx.ConnectError))
+    assert _rows(tmp_path) == []

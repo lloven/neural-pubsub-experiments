@@ -100,6 +100,10 @@ class TrafficLog:
         self.record(sender, receiver, req.url.path, measure(req.content), measure(response.content),
                     body=_json(req.content))
 
+    def unreplied(self, request, sender: str, receiver: str) -> None:
+        """An outbound call sent whole that drew no reply (a read timeout): its request row only."""
+        self.record(sender, receiver, request.url.path, measure(request.content), None, body=_json(request.content))
+
     def inbound(self, path: str, body_bytes: bytes, reply_bytes: bytes, sender: str, receiver: str,
                 forwarded: bytes = b"") -> None:
         """An inbound call; a direct-plane stage report's ``x-nps-forwarded`` header also yields the worker's

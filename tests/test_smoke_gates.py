@@ -263,3 +263,20 @@ def test_replay_failures_are_exempt_only_while_peers_may_still_hold_the_killed_b
     assert [r.failures for r in rs] == [["V-1 x", "V-6 y", "V-2 z"], ["V-2 z"], ["V-2 z"],
                                         ["V-1 x", "V-6 y", "V-2 z"]]
     assert ts.exempt_kill_replay(rs, None, epoch_t0=1000.0, epoch_s=1.5, stale_epochs=2) == 0
+
+
+def test_a_push_sent_but_unreplied_within_the_push_timeout_is_a_stall_of_its_sender(monkeypatch, tmp_path):
+    """E-S DEP K2M7 Delta 2 seed 105: C1 pushed its epoch-227 Export to 15 peers at once and E5's reply came after
+    the Delta/4 push timeout (C1's loop, not E5's tick, was late). The request row with no reply row is a stall of
+    the sender, warned and capped by STALL_SHARE like a late receiver; a push with no request row still fails."""
+    run = tmp_path / "stall"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "smoke" / "stall", run)
+    with (run / "traffic-C.csv").open("a") as f:  # C's epoch-135 push to E2: sent, no reply
+        f.write("1793117105.6,135,135,exact,C,E2,/v2/export,control,req,991,7,39,,\n")
+    timed_out = "C epoch 135: Export to E2 sent, no reply within the push timeout 0.375 s"
+    late = "E1 epoch 135: no Export row to E2, which ticked 0.576 s late (push timeout 0.375 s)"
+    out = gates.g_traffic(run)
+    assert out["checks"] == 21 and sorted(out["failures"]) == sorted([timed_out, late]) and out["warnings"] == []
+    monkeypatch.setattr(gates, "STALL_SHARE", 0.2)
+    out = gates.g_traffic(run)
+    assert out["failures"] == [] and sorted(out["warnings"]) == sorted([timed_out, late])

@@ -502,8 +502,13 @@ class DomainBroker:
         t.add_done_callback(self._tasks.discard)
 
     async def _post(self, url: str, path: str, body: dict, timeout: float | None = None) -> dict:
-        r = await self.client.post(f"{url.rstrip('/')}{path}", json=body,
-                                   timeout=timeout or self.config.http_timeout_s)
+        try:
+            r = await self.client.post(f"{url.rstrip('/')}{path}", json=body,
+                                       timeout=timeout or self.config.http_timeout_s)
+        except httpx.ReadTimeout as exc:  # the request went out whole, no reply came: on the log without one
+            if self.traffic is not None:
+                self.traffic.unreplied(exc.request, self.domain, self._domain_at(exc.request.url))
+            raise
         self._observe(r)
         r.raise_for_status()
         return r.json()

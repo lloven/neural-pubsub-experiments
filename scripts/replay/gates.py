@@ -331,7 +331,9 @@ def g_traffic(run_dir, window=None) -> dict:
     runner launches and stops containers then (a 16-broker compose takes seconds, several epochs). Central arms push no Exports: n/a. ``window`` (``fault_window``): inside it a
     push across a cut pair may fail; every other push of the window still needs its row. A push to a receiver whose
     tick came over Delta/4 after the epoch's first (the push timeout, ``DomainBroker._push_export``) may time out
-    unlogged: a stall, warned as in G-d, failed when a receiver stalls on over STALL_SHARE of the checked epochs."""
+    unlogged: a stall, warned as in G-d, failed when a receiver stalls on over STALL_SHARE of the checked epochs. A
+    push sent whole whose reply came past the timeout (a request row, no reply row) is a stall of its sender, warned
+    and capped the same way."""
     import re
 
     from src.broker.b1_v2 import MODES
@@ -341,10 +343,12 @@ def g_traffic(run_dir, window=None) -> dict:
     recs = [r for r in read_run(run_dir) if r.domain != "exa"]
     if not paths or any(r.control.get("arm") in MODES for r in recs):
         return "n/a (no traffic log, or a centralised arm)"
-    exports, rounds, to = Counter(), Counter(), defaultdict(Counter)
+    exports, rounds, to, replied = Counter(), Counter(), defaultdict(Counter), defaultdict(Counter)
     for p in paths:
         with p.open(newline="") as f:
             for x in csv.DictReader(f):
+                if x["kind"] == "/v2/export" and x["dir"] == "resp" and x["tag"] != "":
+                    replied[(x["receiver"], int(x["tag"]))][x["sender"]] += 1
                 if x["dir"] != "req" or x["tag"] == "":
                     continue
                 if x["kind"] == "/v2/export":
@@ -376,8 +380,10 @@ def g_traffic(run_dir, window=None) -> dict:
                 if to[(r.domain, r.epoch)][d] != 1:
                     fail.append(f"{r.domain} epoch {r.epoch}: {to[(r.domain, r.epoch)][d]} Export rows to {d} "
                                 f"(cut pairs exempt)")
-        elif exports[(r.domain, r.epoch)] != peers:
+        elif exports[(r.domain, r.epoch)] != peers or replied[(r.domain, r.epoch)] != to[(r.domain, r.epoch)]:
             missing = [d for d in sorted(set(ticked) - {r.domain}) if to[(r.domain, r.epoch)][d] == 0]
+            unreplied = [d for d in sorted(to[(r.domain, r.epoch)])
+                         if replied[(r.domain, r.epoch)][d] < to[(r.domain, r.epoch)][d]]
             timeout = r.epoch_s / 4
             if exports[(r.domain, r.epoch)] + len(missing) == peers and all(
                     late.get((d, r.epoch), 0) > timeout for d in missing):
@@ -385,6 +391,10 @@ def g_traffic(run_dir, window=None) -> dict:
                     stalled[(d, r.epoch)] = late[(d, r.epoch)]
                     warn.append(f"{r.domain} epoch {r.epoch}: no Export row to {d}, which ticked "
                                 f"{late[(d, r.epoch)]:.3f} s late (push timeout {timeout:g} s)")
+                for d in unreplied:  # sent whole, the reply past the timeout: the sender's loop stalled
+                    stalled[(r.domain, r.epoch)] = timeout
+                    warn.append(f"{r.domain} epoch {r.epoch}: Export to {d} sent, no reply within the push "
+                                f"timeout {timeout:g} s")
             else:
                 fail.append(f"{r.domain} epoch {r.epoch}: {exports[(r.domain, r.epoch)]} Export rows, {peers} peers")
         if r.control.get("arm") == "cbba" and "messages" in r.control:
