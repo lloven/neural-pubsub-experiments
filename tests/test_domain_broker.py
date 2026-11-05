@@ -1017,3 +1017,59 @@ def test_a_timed_out_round_is_logged_as_an_overrun(allocator, arm, key):
     b._rec = b.domain_host.tick(4)
     asyncio.run(getattr(b, "_hba_epoch" if arm == "hormone" else "_cbba_epoch")(3))
     assert b._rec.control == {"arm": arm, "overrun": True, "round": key, "missing": ["E2"], "rejected": 0}
+
+
+def _late_bid_broker(monkeypatch, gate=None):
+    from types import SimpleNamespace
+
+    b, calls = DomainBroker(_cfg("C")), []
+
+    def clear(k, held):
+        calls.append((k, len(held)))
+        if gate is not None:
+            gate.wait(5)
+        return SimpleNamespace(decisions=[])
+
+    monkeypatch.setattr(b, "_exact_clear_sync", clear)
+    return b, calls
+
+
+def _bids(domain, *rids):
+    from src.broker.domain_broker import enc_item
+    from tests.test_route_admission import offered as req
+    return {"epoch": 0, "domain": domain, "held": [{**enc_item(req(r, origin=domain)), "t_arrival": 0.0} for r in rids]}
+
+
+REJECTED = {"decisions": [{"req_id": "r1", "route_id": None, "reject_reason": "capacity"}]}
+
+
+def test_exa_bids_after_the_clearing_are_rejected_not_cleared_again(monkeypatch):
+    """N-3 is one clearing per epoch: bids that reach the clearer after it are rejected as lost bids are (E-S EXA
+    K2M7 Delta 2: a late batch got a clearing of its own, a second exa line for the epoch, and the replay stopped)."""
+    b, calls = _late_bid_broker(monkeypatch)
+
+    async def go():
+        await asyncio.gather(*(b.clear_bids(_bids(d)) for d in ("E1", "E2")))
+        return await b.clear_bids(_bids("E2", "r1"))
+
+    assert asyncio.run(go()) == REJECTED and calls == [(0, 0)]
+
+
+def test_exa_bids_during_the_clearing_are_rejected_not_left_unanswered(monkeypatch):
+    """Bids arriving after the clearer took the epoch's bids, before it answered, waited on a clearing without them
+    and got no decision: their requests were never resolved."""
+    import threading
+
+    gate = threading.Event()
+    b, calls = _late_bid_broker(monkeypatch, gate)
+
+    async def go():
+        on_time = [asyncio.ensure_future(b.clear_bids(_bids(d))) for d in ("E1", "E2")]
+        while not calls:
+            await asyncio.sleep(0.001)
+        late = await asyncio.wait_for(b.clear_bids(_bids("E2", "r1")), 2)
+        gate.set()
+        await asyncio.gather(*on_time)
+        return late
+
+    assert asyncio.run(go()) == REJECTED and calls == [(0, 0)]

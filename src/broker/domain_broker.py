@@ -1492,9 +1492,12 @@ class DomainBroker:
         self._bind()
         k = body["epoch"]
         held = [adm.HeldArrival(dec_item(x), x["t_arrival"], k) for x in body["held"]]
+        if k in self._clearing and k not in self._bids:  # N-3, one clearing per epoch: these missed it, as lost bids
+            return {"decisions": [{"req_id": _req(h.request).req_id, "route_id": None, "reject_reason": "capacity"}
+                                  for h in held]}
         self._bids[k][body["domain"]] = held
         fut = self._clearing.get(k)
-        if fut is None or fut.done():  # ponytail: bids after the clearing get a clearing of their own
+        if fut is None:
             fut = self._clearing[k] = asyncio.get_running_loop().create_future()
             self._spawn(self._clear(k, fut))
         clr = await fut
