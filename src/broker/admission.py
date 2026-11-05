@@ -681,6 +681,9 @@ async def exact_clear(epoch: int, held: list[HeldArrival], hosts: Mapping[str, D
     got = await asyncio.to_thread(reserve_routes, jobs, hosts, tag, concurrent=True) if concurrent_reserve \
         else reserve_routes(jobs, hosts, tag)
     if (exc := next((x for x in got if isinstance(x, Exception)), None)) is not None:
+        for (route, rid, _, _), x in zip(jobs, got):  # the clearing fails: no award stays committed, unlaunched
+            if not isinstance(x, Exception) and x[1] is None:
+                uncommit_route(route, rid, hosts)
         raise exc
     got = iter(got)
     taken = [next(got) if r else (None, None) for r in routes]

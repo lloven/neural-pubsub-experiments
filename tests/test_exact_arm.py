@@ -354,3 +354,33 @@ def test_exa_reserves_its_awards_concurrently():
     assert all(d.route_id is not None for d in out.decisions)  # 6 Reserves: 0.6 s one after another
     assert took < 0.4
     assert sum(h.work.outstanding(v) > 0 for h in hosts.values() for v in h.vms) >= 3  # every award committed
+
+
+@pytest.mark.parametrize("concurrent", [False, True])
+def test_a_reserve_that_raises_unwinds_the_awards_committed_beside_it(concurrent):
+    """A lost peer's Reserve raises mid-clearing: the clearing fails and every award it had committed is unwound
+    at every host on its route (as CBBA and HBA: fa175e1, 61cd4bd), never left committed and unlaunched."""
+    hosts, _, (table, rtt, clock) = federation(epoch=0, cap={"vm1": 3.0, "vm2": 3.0, "vm3": 10.0, "vm4": 10.0})
+
+    class Lost:
+        def __init__(self, h):
+            self.h = h
+
+        def __getattr__(self, name):
+            if name == "reserve":
+                def boom(*a, **kw):
+                    raise TimeoutError("C reserve lost")
+                return boom
+            return getattr(self.h, name)
+
+    held = [adm.HeldArrival(offered("b", template="ran_entangled", origin="E2"), clock.t, 0),  # edge-only, E1/eo
+            adm.HeldArrival(offered("a", origin="E1"), clock.t, 0)]  # E1/cb + C: C's Reserve is lost
+    for h in hosts.values():
+        h.tick(1)
+    wrapped = {d: Lost(h) if d == "C" else h for d, h in hosts.items()}
+    with pytest.raises(TimeoutError):
+        _clear(held, wrapped, clock, 0, table=table, rtt=rtt, concurrent_reserve=concurrent)
+    assert not any(s for h in hosts.values() for s in h.live.values())
+    assert all(h.work.outstanding(v) == 0 for h in hosts.values() for v in h.vms)
+    clock.t += hosts["E1"].ttl_s + 0.001  # a's E1 hold, taken before C's Reserve raised, lapses at its ttl
+    assert all(h.budget_of(b) == h.counts[b] for h in hosts.values() for b in h.blocks)  # every unit back
