@@ -108,6 +108,30 @@ def test_completion_does_not_raise_current_epoch_budget():
     assert d3.route_id == "cqi_chain/E1/E1/cb"
 
 
+def test_uncommit_after_the_tick_does_not_raise_the_new_budget():
+    """E-S HBA K2M7 Delta 2 seed-101: an HBA round that timed out at start(k + 2) unwound its tag-(k + 1) commits
+    after the hosts had ticked k + 2; uncommit put the units back into the epoch-(k + 2) budget, whose export had
+    already excluded that work, so the epoch admitted above its exported count (52 of 53 V-6 blocks). An unwind
+    after the tick frees O_v for the next export only, as a release (F-1); within its own epoch it restores."""
+    hosts, view, _ = federation(cap={v: 2 * c for v, c in CAP.items()})
+    _, d = hosts["E1"].admit(offered("r1"), view, hosts)
+    assert d.route_id == "cqi_chain/E1/E1/cb"
+    for h in hosts.values():
+        h.tick(1)
+    budget = {n: dict(h.budget) for n, h in hosts.items()}
+    left = {n: dict(h._left) for n, h in hosts.items()}
+    assert budget == {n: h.counts for n, h in hosts.items()}
+    for h in hosts.values():
+        h.uncommit("r1")
+    assert {n: dict(h.budget) for n, h in hosts.items()} == budget  # the epoch-1 export stands
+    assert {n: dict(h._left) for n, h in hosts.items()} == left
+    assert all("r1" not in s for h in hosts.values() for s in h.live.values())  # O_v freed (next export)
+    _, d3 = hosts["E1"].admit(offered("r3"), view := adm.epoch_view(hosts, TOPO, _table(), RTT, TPD), hosts)
+    for h in hosts.values():  # within its own epoch an unwind still restores the units
+        h.uncommit("r3")
+    assert d3.route_id is not None and {n: dict(h.budget) for n, h in hosts.items()} == budget
+
+
 def test_abort_of_uncommitted_hold_restores_budget():
     clock = Clock()
     hosts, view, _ = federation(clock=clock)

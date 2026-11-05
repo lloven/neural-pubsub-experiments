@@ -208,6 +208,7 @@ class DomainHost:
         self.residual_at_tick: dict[str, float] = {}  # SL: C_v - O_v at the tick (exported)
         self.budget_s: dict[str, float] = {}  # SL: the epoch's thread-seconds budget per VM
         self._left: dict[str, float] = {}  # block arms: tick residual C_v - O_v(k) minus the epoch's commits (F-1)
+        self._committed_in: dict[str, int] = {}  # req_id -> the epoch whose budget its commit spent
         self._s: dict = {}
 
     # ------------------------------------------------------------------ tick
@@ -365,6 +366,7 @@ class DomainHost:
             self.live[h.block].add(h.req_id)
             placed = self._assign(stages)
         self.work.commit(h.req_id, placed)
+        self._committed_in[h.req_id] = self.epoch
         self._event("commit", h.req_id, stages={sid: [vm, sec] for sid, (vm, sec) in placed.items()})
         return {sid: vm for sid, (vm, _) in placed.items()}
 
@@ -384,16 +386,18 @@ class DomainHost:
         return out
 
     def uncommit(self, req_id: str) -> None:
-        """Unwind a commit whose route failed to commit elsewhere: as if it had been aborted (budget back)."""
-        # ponytail: restores into the current budget even after a tick (that export already excluded the work).
-        for v, sec in (self.work._open.get(req_id) or {}).values():
-            if v in self.budget_s:
-                self.budget_s[v] += sec
-            if v in self._left:
-                self._left[v] += sec
-        for b, s in self.live.items():
-            if req_id in s and not self.flags.led0:
-                self.budget[b] += 1
+        """Unwind a commit whose route or clearing failed after it: within the commit's own epoch as if it had been
+        aborted (budget back); after a tick only as a release, since that tick's export already excluded the work and
+        the freed O_v returns at the next one (F-1)."""
+        if self._committed_in.get(req_id) == self.epoch:
+            for v, sec in (self.work._open.get(req_id) or {}).values():
+                if v in self.budget_s:
+                    self.budget_s[v] += sec
+                if v in self._left:
+                    self._left[v] += sec
+            for b, s in self.live.items():
+                if req_id in s and not self.flags.led0:
+                    self.budget[b] += 1
         if req_id in self.work._open:
             self._event("uncommit", req_id, stages={sid: [v, sec] for sid, (v, sec) in self.work._open[req_id].items()})
         self.release(req_id)
@@ -405,6 +409,7 @@ class DomainHost:
         if self.work._open.get(req_id):
             self._event("release", req_id)
         self.work.release(req_id)
+        self._committed_in.pop(req_id, None)
         for s in self.live.values():
             s.discard(req_id)
 
