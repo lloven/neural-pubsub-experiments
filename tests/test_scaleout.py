@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from itertools import product
 
 import numpy as np
@@ -104,8 +105,9 @@ def test_compose_layout(tmp_path):
         vm = svcs[n]["labels"]["nps.vm"]
         cmd = " ".join(svcs[n]["entrypoint"])
         broker = next(b for b in kinds["broker"] if svcs[b]["labels"]["nps.vm"] == vm)
-        assert f"--broker-url=http://{broker}:8080" in cmd
-        assert f"http://inf-{vm}:18080" in json.dumps(svcs[n]["environment"])
+        ip = lambda svc: svcs[svc]["networks"]["emu"]["ipv4_address"]
+        assert f"--broker-url=http://{ip(broker)}:8080" in cmd and f"--callback-url=http://{ip(n)}:8081" in cmd
+        assert f"http://{ip('inf-' + vm)}:18080" in json.dumps(svcs[n]["environment"])
     for n in kinds["generator"]:
         cmd = " ".join(svcs[n]["entrypoint"])
         assert "src.workload.edge_generator" in cmd
@@ -114,6 +116,9 @@ def test_compose_layout(tmp_path):
     for n in kinds["inference"]:
         assert "scripts.scaleout.sampler" in " ".join(svcs[n]["entrypoint"])
     assert all("emulated" in json.loads(p.read_text()) for p in (out / "capacity").glob("*.json"))
+    # no service resolves a name: under 16 brokers Docker's embedded DNS fails lookups (EAI_AGAIN) mid-run
+    hosts = {h for s in svcs.values() for h in re.findall(r"(?:http://|=vm\d+=)([^:/\s\"]+)", json.dumps(s))}
+    assert hosts and all(re.fullmatch(r"10\.77\.\d+\.\d+", h) for h in hosts), hosts
     # compose interpolates every service, profiles included: the generators' required knobs must not fail `up`
     assert "${" in (out / "docker-compose.yaml").read_text() and ":?}" not in (out / "docker-compose.yaml").read_text()
 

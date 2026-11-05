@@ -98,7 +98,9 @@ def _service(role: str, vm: str, host: int, delay_ms: float, cmd: list[str], env
 def compose(topo: Topology, delay_ms: dict[str, float], n_w: int, p_star: int, cpuset: str | None = None) -> dict:
     node_vm = {n: e.vm for n, e in topo.edges.items()} | {n: c.broker_vm for n, c in topo.clouds.items()}
     broker = {n: f"b-{n.lower()}" for n in node_vm}
-    address = [f"{vm}={broker[n]}" for n, vm in node_vm.items()]
+    # every URL names a container's fixed address: under 16 brokers Docker's embedded DNS fails lookups mid-run
+    ip = lambda vm, host: f"10.77.{_vm_index(vm)}.{host}"
+    address = [f"{vm}={ip(vm, 2)}" for vm in node_vm.values()]
     run_dir = "/results/scaleout/${RUN_ID:-emu}"
     arm_env = {k: f"${{{k}:-}}" for k in PASS_ENV}
     svcs = {}
@@ -115,15 +117,15 @@ def compose(topo: Topology, delay_ms: dict[str, float], n_w: int, p_star: int, c
             w = f"w-{vm}-{j}"
             svcs[w] = _service("worker", vm, 10 + j, d, [
                 "-m", "src.worker", f"--node-id={w}", f"--domain=d{_vm_index(vm)}", "--slice=URLLC",
-                f"--broker-url=http://{broker[n]}:8080", "--port=8081", f"--callback-url=http://{w}:8081"], {
+                f"--broker-url=http://{ip(vm, 2)}:8080", "--port=8081", f"--callback-url=http://{ip(vm, 10 + j)}:8081"], {
                 "WORKER_COMPUTE_BACKEND": "endpoint", "WORKER_INFERENCE_API": "decide",
-                "WORKER_INFERENCE_ENDPOINT": f"http://inf-{vm}:18080",
+                "WORKER_INFERENCE_ENDPOINT": f"http://{ip(vm, 3)}:18080",
                 "WORKER_INFERENCE_MODEL_MAP": "deploy/models.yaml",
                 "WORKER_INFERENCE_SERVICE_CURVE": f"deploy/capacity/{vm}.json", **arm_env},
                 depends=(broker[n], f"inf-{vm}"), cpuset=cpuset)
     for n, e in topo.edges.items():
         svcs[f"g-{n.lower()}"] = _service("generator", e.vm, 5, delay_ms[n], [
-            "-m", "src.workload.edge_generator", f"--origin={n}", f"--broker-url=http://{broker[n]}:8080",
+            "-m", "src.workload.edge_generator", f"--origin={n}", f"--broker-url=http://{ip(e.vm, 2)}:8080",
             "--seed=${SEED:-1}", "--workload=${WORKLOAD:-W0}", "--lam-star=${LAM_STAR:-}", "--rho=${RHO:-1.0}",
             "--kappa=${KAPPA:-}", "--deadline=${DEADLINE:-tight}", "--warmup=${WARMUP_S:-0}",
             "--duration=${DURATION_S:-}", "--t0=${T0:-}", "--epoch-t0=${EPOCH_T0:-}", "--epoch-s=${EPOCH_S:-2.0}",
