@@ -280,3 +280,27 @@ def test_a_push_sent_but_unreplied_within_the_push_timeout_is_a_stall_of_its_sen
     monkeypatch.setattr(gates, "STALL_SHARE", 0.2)
     out = gates.g_traffic(run)
     assert out["failures"] == [] and sorted(out["warnings"]) == sorted([timed_out, late])
+
+
+def _ctl_lines(ctl_by_epoch):
+    from types import SimpleNamespace
+    return [SimpleNamespace(domain=d, epoch=k, control=dict(c)) for k, c in ctl_by_epoch.items() for d in ("E1", "E2")]
+
+
+OVER = {"arm": "hormone", "overrun": True, "round": "h", "missing": ["E2"], "rejected": 3}
+
+
+def test_an_overrun_round_counts_as_exercised_and_is_reported():
+    """PI ruling (E-S HBA K2M7 Delta 2): HBA stays Algorithm 2; a round that overran its epoch is its measured scaling
+    limit, so a line that logged the overrun is exercised (not vacuous), and the run reports the overrun share and
+    the pods it rejected. A line with neither counter nor overrun is still idle."""
+    row = {"admitted": 5, "offered": 9, "epochs": 30, "k0": 5}
+    kw = dict(arm="HBA", rho=1.3, expected_epochs=30, edges=EDGES)
+    over = _ctl_lines({**{k: {"arm": "hormone", "cbra_steps": 0} for k in range(0, 10)}, **{k: OVER for k in range(10, 40)}})
+    assert ts.non_vacuity(row, {}, over, **kw) == []
+    assert ts.arm_overruns(over, EDGES, k0=5) == {"overrun_lines": 60, "overrun_share": 60 / 70, "overrun_rejected": 180}
+    idle = _ctl_lines({**{k: {"arm": "hormone", "cbra_steps": 0} for k in range(0, 10)}, **{k: {} for k in range(10, 40)}})
+    assert ts.non_vacuity(row, {}, idle, **kw) == ["vacuous: HBA counter cbra_steps on 20 of 80 measured edge tick lines"]  # from consensus (0)
+    assert ts.arm_overruns(idle, EDGES, k0=5)["overrun_share"] == 0.0
+    failed = _ctl_lines({k: {"arm": "hormone", "overrun": False} for k in range(40)})  # not an overrun: idle
+    assert ts.non_vacuity(row, {}, failed, **kw) == ["vacuous: HBA counter cbra_steps on 0 of 70 measured edge tick lines"]

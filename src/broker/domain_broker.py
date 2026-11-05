@@ -279,6 +279,14 @@ class DomainConfig:
 # ------------------------------------------------------------------ hosts as the market code sees them
 
 
+class RoundTimeout(TimeoutError):
+    """An all-to-all CBBA or HBA round that missed its epoch bound: which round, and who had not sent."""
+
+    def __init__(self, path: str, k: int, key: str, missing: list) -> None:
+        super().__init__(f"{path} {k}/{key}: no message from {missing}")
+        self.key, self.missing = key, list(missing)
+
+
 class LockedHost:
     """The local ``DomainHost`` with every method call under one lock (threads and HTTP handlers share it)."""
 
@@ -1535,8 +1543,15 @@ class DomainBroker:
                           refusals=clr.refusals)
         except (TimeoutError, httpx.HTTPError) as exc:
             log.warning("%s: CBBA for epoch %d failed: %s", self.domain, k, exc)
+            self._overrun("cbba", exc, len(held))
             view, alloc, decided = self.view(epoch=k + 1), self._cbba_allocator(), {}
         self._log_batched(held, own, view, alloc, decided)
+
+    def _overrun(self, arm: str, exc: Exception, rejected: int) -> None:
+        """A round that missed its epoch bound is the arm's measured scaling limit (PI ruling, E-S HBA K2M7): the
+        tick line says so, unlike control {} (never attempted). An HTTP error is a failure, not an overrun."""
+        if self._rec is not None and isinstance(exc, RoundTimeout):
+            self._rec.control.update(arm=arm, overrun=True, round=exc.key, missing=exc.missing, rejected=rejected)
 
     def _control(self, arm: str, clr, **kw) -> None:
         if self._rec is not None:
@@ -1599,7 +1614,7 @@ class DomainBroker:
                 left = end - time.monotonic()
                 if left <= 0:
                     missing = [d for d in others if (path, k, key, d) not in self._cbba_in]
-                    raise TimeoutError(f"{path} {k}/{key}: no message from {missing}")
+                    raise RoundTimeout(path, k, key, missing)
                 self._cbba_cv.wait(left)
             out = {d: self._cbba_in.pop((path, k, key, d)) for d in others}
         out[self.domain] = msg
@@ -1632,6 +1647,7 @@ class DomainBroker:
             self._control("hormone", clr, cbra_steps=clr.cbra_steps, cc=clr.cc, refusals=clr.refusals)
         except (TimeoutError, httpx.HTTPError) as exc:
             log.warning("%s: HBA for epoch %d failed: %s", self.domain, k, exc)
+            self._overrun("hormone", exc, len(held))
             decided = {}
         self._log_batched(held, own, view, alloc, decided)
 
@@ -1880,7 +1896,7 @@ def main(argv=None, env: Mapping[str, str] = os.environ) -> None:
                 timeout_keep_alive=SERVER_KEEP_ALIVE_S)
 
 
-__all__ = ["DomainBroker", "DomainConfig", "PeerHost", "LockedHost", "vm_of_label", "domain_of_vm", "route_of",
+__all__ = ["DomainBroker", "DomainConfig", "PeerHost", "LockedHost", "RoundTimeout", "vm_of_label", "domain_of_vm", "route_of",
            "enc_request", "dec_request", "enc_item", "dec_item", "enc_route", "dec_route", "dec_event"]
 
 

@@ -311,6 +311,15 @@ def hba_consensus_epoch(recs, edges):
     return min((r.epoch for r in recs if r.domain in edges and r.control.get("cbra_steps") == 0), default=None)
 
 
+def arm_overruns(recs, edges, *, k0: int) -> dict:
+    """CBBA or HBA rounds that missed their epoch bound on the measured edge tick lines (PI ruling, E-S HBA K2M7):
+    reported as the arm's scaling limit, with the pods those overruns rejected."""
+    lines = [r for r in recs if r.domain in edges and r.epoch >= k0]
+    over = [r for r in lines if r.control.get("overrun") is True]
+    return {"overrun_lines": len(over), "overrun_share": len(over) / len(lines) if lines else 0.0,
+            "overrun_rejected": sum(r.control.get("rejected", 0) for r in over)}
+
+
 def non_vacuity(row, rep, recs, *, arm, rho, expected_epochs, edges, r5=None) -> list[str]:
     fail = []
     if rho >= VACUITY_RHO and not row["admitted"]:
@@ -327,7 +336,7 @@ def non_vacuity(row, rep, recs, *, arm, rho, expected_epochs, edges, r5=None) ->
         # HBA: from consensus when the data show it (the warm-up may end before it), else from the warm-up end
         k = hba_consensus_epoch(recs, edges) if arm == "HBA" else None
         lines = [r for r in recs if r.domain in edges and r.epoch >= (row["k0"] if k is None else k)]
-        have = sum(key in r.control for r in lines)
+        have = sum(key in r.control or r.control.get("overrun") is True for r in lines)  # cleared, or overran
         if not lines or have < VACUITY_SHARE * len(lines):
             fail.append(f"vacuous: {arm} counter {key} on {have} of {len(lines)} measured edge tick lines")
     if arm == "EXA" and not (r5 or {}).get("exa_epochs"):
@@ -410,6 +419,8 @@ def gate_run(run_dir) -> dict:
             out.setdefault("pre_warnings", []).append(
                 f"HBA pools reached consensus {'never' if k_c is None else f'at epoch {k_c}'}, after the warm-up "
                 f"(k0 {k0})")
+    if arm in ARM_COUNTER:
+        row.update(arm_overruns(recs, set(topo.edges), k0=k0))
     fail += non_vacuity(row, rep, recs, arm=arm, rho=max((g["rho"] for g in gens), default=0.0),
                         expected_epochs=expected_epochs(man, t_measure, kill, {g["origin"] for g in gens}), edges=set(topo.edges), r5=out.get("r5"))
     if arm not in CENTRAL.values():

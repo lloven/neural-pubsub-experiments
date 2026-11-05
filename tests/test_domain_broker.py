@@ -995,3 +995,25 @@ def test_edge_agents_send_a_round_to_every_other_agent_at_once():
     assert sorted(sent) == sorted(f"http://{d.lower()}" for d in edges[1:])  # edges only, never C
     assert out == {d: d for d in edges}
     assert took < 0.3  # 5 sends: 0.5 s one after another
+
+
+@pytest.mark.parametrize("allocator,arm,key", [("hormone", "hormone", "h"), ("cbba", "cbba", "p1/outcome")])
+def test_a_timed_out_round_is_logged_as_an_overrun(allocator, arm, key):
+    """PI ruling (E-S HBA K2M7 Delta 2): a round that misses its epoch bound is HBA's (or CBBA's) measured scaling
+    limit, so the tick line records it (which round, who was missing, the pods it rejected); control {} stays
+    'never attempted'."""
+
+    from src.broker import domain_broker as db
+
+    b = DomainBroker(DomainConfig(domain="E1", topology=TOPO, capacity_s=CAP, table=_table(), tokens_per_demand=TPD,
+                                  flags=Flags(allocator=allocator)))
+
+    def late(path, k, key_, msg):
+        if key_ == key or arm == "cbba":
+            raise db.RoundTimeout(path, k, key, ["E2"])
+        return {"E1": msg, "E2": msg}
+
+    b._exchange = late
+    b._rec = b.domain_host.tick(4)
+    asyncio.run(getattr(b, "_hba_epoch" if arm == "hormone" else "_cbba_epoch")(3))
+    assert b._rec.control == {"arm": arm, "overrun": True, "round": key, "missing": ["E2"], "rejected": 0}
