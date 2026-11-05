@@ -165,15 +165,24 @@ def test_g_c_flags_committed_work_above_capacity(tmp_path):
     assert any("epoch 0 vm3 O_v plus admitted" in x for x in f), f
 
 
-@pytest.mark.parametrize("deadline_ms,fails", [(3000.0, False), (1000.0, True)])
-def test_g_c_segment_open_at_teardown(tmp_path, deadline_ms, fails):
-    """A segment writes its stage rows when it ends: one still running at the host's last tick, within its
-    deadline, was cut by the teardown (E-S r002152, admitted 3.5 s before the end); one past its deadline is
-    stranded (the pre-dc8c337 dead-worker class) and still fails."""
+@pytest.mark.parametrize("deadline_ms,orig_ms,quiet_tail,fails", [
+    (3000.0, None, False, False),  # within its deadline at the host's last tick: cut by the teardown
+    (1000.0, None, True, True),    # past its deadline and no event at the host for an epoch: stranded
+    (1000.0, None, False, False),  # past its deadline but its stages completing in the last epoch: late, cut
+    (500.0, 3000.0, True, False),  # a batched arm logs the deadline left at clearing; the offered one counts
+])
+def test_g_c_segment_open_at_teardown(tmp_path, deadline_ms, orig_ms, quiet_tail, fails):
+    """A segment writes its stage rows when it ends: one still running at the host's last tick was cut by the
+    teardown (E-S r002152, admitted 3.5 s before the end) while within its offered deadline, or while still
+    progressing (E-S EXA K1M2 Delta 2 seed-101: r002149, 0.74 s past its 2.15 s deadline after a 1.1 s batching wait,
+    four stages completed in the last epoch, its last one queued on vm2 with 3 calls in flight at teardown). A
+    segment past its deadline with no event in the host's last epoch is stranded (the pre-dc8c337 dead-worker class)
+    and still fails. EXA logs deadline_ms as the deadline left at its clearing (deadline_orig_ms the offered one)."""
     from src.pipeline.dag import Stage
 
     st = [Stage(s, "predict", 1.0, 0.0, metadata={"domain": "C"}) for s in ("s1", "s2")]
-    arr = Arrival("r1", "r1", "cqi_chain", "E1", 1.0, deadline_ms, False, [], t_arrival=0.5, stages=tuple(st))
+    arr = Arrival("r1", "r1", "cqi_chain", "E1", 1.0, deadline_ms, False, [], deadline_orig_ms=orig_ms,
+                  t_arrival=0.5, stages=tuple(st))
     key = export.stage_key(st[0], TPD)
     base = dict(run_id="t", domain="C", capacity_s={"vm3": 10.0}, service_s={"vm3": {key: 0.5}})
     log = EpochLog(tmp_path, "C")
@@ -182,6 +191,8 @@ def test_g_c_segment_open_at_teardown(tmp_path, deadline_ms, fails):
         {"op": "commit", "req_id": "r1", "t": 0.6, "stages": {"s1": ["vm3", 0.5], "s2": ["vm3", 0.5]}}]))
     log.write(EpochRecord(epoch=2, t_tick=2.0, outstanding_s={"vm3": 0.5}, **base, ledger=[
         {"op": "complete", "req_id": "r1", "stage_id": "s1", "t": 1.5}]))
+    if quiet_tail:
+        log.write(EpochRecord(epoch=3, t_tick=3.0, outstanding_s={"vm3": 0.5}, **base))
     f = [x for x in gates.g_c(tmp_path, TPD)["failures"] if "no stage row" in x]
     assert bool(f) == fails, f
 

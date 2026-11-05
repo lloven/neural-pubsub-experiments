@@ -205,7 +205,9 @@ def g_c(run_dir, tpd: float) -> dict:
     LED0 (RESERVATION_LEDGER off) over-commits by design: there the per-epoch overflows are counted (over_commit),
     the bookkeeping checks still fail. A segment writes its stage rows when it ends, so a completion with no stage
     row is cut by the teardown, not lost, when its segment is still open at the host's last tick and the pipeline's
-    deadline had not passed by then (``in_flight_at_end``); a segment open past its deadline is stranded and fails."""
+    offered deadline had not passed by then, or the pipeline had an event at the host in that last epoch (late under
+    load, still progressing) (``in_flight_at_end``); a segment open past its deadline with no event in the host's last
+    epoch is stranded and fails."""
     fpath = Path(run_dir) / "flags.json"
     flags = json.loads(fpath.read_text()) if fpath.exists() else {}
     continuous = flags.get("capacity_semantics") == "continuous"
@@ -218,7 +220,8 @@ def g_c(run_dir, tpd: float) -> dict:
     for r in recs:
         for a in r.arrivals:
             if a.t_arrival is not None:
-                due[a.req_id] = max(due.get(a.req_id, 0.0), a.t_arrival + a.deadline_ms / 1000)
+                offered = a.deadline_ms if a.deadline_orig_ms is None else a.deadline_orig_ms  # batched: left at clearing
+                due[a.req_id] = max(due.get(a.req_id, 0.0), a.t_arrival + offered / 1000)
         for d in r.decisions:
             if d.route_id is not None:
                 vms_of.setdefault(d.req_id, {}).update(d.stage_vms)
@@ -282,8 +285,9 @@ def g_c(run_dir, tpd: float) -> dict:
                     fail.append(f"G-c {dom} epoch {line.epoch} {v} O_v {logged:.6g} != recomputed {got:.6g}")
             prev = line
         end = prev.t_tick if prev is not None else None
+        busy = {e["req_id"] for e in prev.ledger} if prev is not None else set()  # progressed in the last epoch
         for rid, msgs in no_row.items():
-            if end is not None and any(k[0] == rid for k in open_) and due.get(rid, -1.0) > end:
+            if end is not None and any(k[0] == rid for k in open_) and (due.get(rid, -1.0) > end or rid in busy):
                 in_flight += 1
             else:
                 fail.extend(msgs)
