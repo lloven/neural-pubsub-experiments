@@ -941,6 +941,24 @@ def test_exa_clearer_reserves_its_awards_concurrently(monkeypatch):
     assert DomainBroker(_cfg("C"))._exact_clear_sync(0, [])["concurrent_reserve"] is True
 
 
+def test_cbba_agent_reserves_its_awards_concurrently(monkeypatch):
+    """As the EXA clearer: the agent's hosts are thread-safe, so it reserves a pass's awards at once
+    (tests/test_cbba.py: the outcome is the serial one while the cloud has room)."""
+    from src.market import cbba
+
+    seen = {}
+
+    def fake(self, view, hosts, **kw):
+        seen.update(kw)
+        return cbba.CbbaClearing([], 0, 0, 0, True, 0.0, 0)
+
+    monkeypatch.setattr(cbba.CbbaAllocator, "clear", fake)
+    b = DomainBroker(_cfg("E1"))
+    monkeypatch.setattr(b, "_cbba_exchange", lambda k, key, msg: {"E1": msg})
+    b._cbba_sync(0, [])
+    assert seen["concurrent_reserve"] is True
+
+
 def test_edge_agents_send_a_round_to_every_other_agent_at_once():
     """CBBA and HBA rounds (``_exchange``) are all-to-all: an agent sends its message to every other edge at once,
     not one after another. At 14 edges the serial sends took 13 x ~37 ms per round; HBA's two rounds per epoch

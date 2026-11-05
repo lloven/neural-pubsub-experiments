@@ -197,26 +197,30 @@ class CbbaAllocator:
     def _route(self, view, request, edge) -> Route | None:
         return None if edge is None else next(r for r in self.menu(view, request) if r.edge == edge)
 
-    def clear(self, view: EpochView, hosts, *, me=None, exchange=None, share=None) -> CbbaClearing:
+    def clear(self, view: EpochView, hosts, *, me=None, exchange=None, share=None,
+              concurrent_reserve: bool = False) -> CbbaClearing:
         """Consensus, then Reserve and Commit each award through ``reserve_route`` under the view's tag.
 
         Distributed (the domain broker): ``me`` is this edge agent, ``exchange(pass, round, msg)`` carries
         the consensus messages, and ``me`` reserves only the awards of requests that originate at it;
         ``share(pass, outcomes)`` returns every agent's outcomes ``{req_id: (edge, ok, reason, stage_vms)}``
         so that every agent applies the same exclusions and pre-load to the next pass.
+
+        ``concurrent_reserve`` (the broker, whose hosts are thread-safe) reserves a pass's awards at once: the
+        consensus keeps them within the edges' counts, so only a full cloud orders them (which award it refuses).
         """
         from src.broker.admission import uncommit_route  # admission imports allocators
 
         committed: dict = {}  # req_id -> route this agent committed
         try:
-            return self._clear(view, hosts, me, exchange, share, committed)
+            return self._clear(view, hosts, me, exchange, share, committed, concurrent_reserve)
         except Exception:  # a failed round after this agent's commits: the broker rejects the epoch's tasks
             for rid, route in committed.items():
                 uncommit_route(route, rid, hosts)
             raise
 
-    def _clear(self, view, hosts, me, exchange, share, committed) -> CbbaClearing:
-        from src.broker.admission import _route_stages, reserve_route, route_id
+    def _clear(self, view, hosts, me, exchange, share, committed, concurrent=False) -> CbbaClearing:
+        from src.broker.admission import _route_stages, reserve_routes, route_id
 
         pending, exclude, why = list(view.bids), set(), {}
         preload, used = defaultdict(float), Counter()
@@ -231,17 +235,22 @@ class CbbaAllocator:
                            max_rounds=self.max_rounds - rounds, me=me, exchange=ex)
             control += time.perf_counter() - ts
             rounds, messages, converged = rounds + res.rounds, messages + res.messages, converged and res.converged
-            outcome = {}
+            outcome, jobs = {}, []
             for req in pending:
                 route = self._route(view, req, res.winners[req.req_id])
                 if route is None or (me is not None and req.origin != me):
                     continue
                 frag = req if _is_fragment(req) else None
-                vms, fail = reserve_route(route, req.req_id, view.epoch, hosts, _route_stages(route, req, frag),
-                                          frag.request if frag else req)
-                outcome[req.req_id] = (route.edge, fail is None, fail, vms)
-                if fail is None:
-                    committed[req.req_id] = route
+                jobs.append((route, req.req_id, _route_stages(route, req, frag), frag.request if frag else req))
+            got = reserve_routes(jobs, hosts, view.epoch, concurrent=concurrent)
+            for (route, rid, _, _), x in zip(jobs, got):
+                if not isinstance(x, Exception):
+                    vms, fail = x
+                    outcome[rid] = (route.edge, fail is None, fail, vms)
+                    if fail is None:
+                        committed[rid] = route
+            if (exc := next((x for x in got if isinstance(x, Exception)), None)) is not None:
+                raise exc  # clear unwinds every commit, those beside it included
             if share is not None:
                 outcome = share(passes, outcome)
             retry = []

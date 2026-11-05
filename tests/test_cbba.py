@@ -302,3 +302,67 @@ def test_a_failed_round_unwinds_the_awards_it_committed():
     assert not any("a" in s for h in hosts.values() for s in h.live.values())
     assert all(h.work.outstanding(v) == 0 for h in hosts.values() for v in h.vms)
     assert hosts["E1"].budget[("E1", "cb")] == 1
+
+
+class _Slow:
+    """A peer over HTTP: each Reserve costs a round trip; calls are served one at a time (thread-safe)."""
+
+    def __init__(self, h, rtt_s=0.1):
+        import threading
+
+        self.h, self.rtt_s, self.lock = h, rtt_s, threading.Lock()
+
+    def __getattr__(self, name):
+        import time
+
+        f = getattr(self.h, name)
+        if not callable(f):
+            return f
+
+        def call(*a, **kw):
+            if name == "reserve":
+                time.sleep(self.rtt_s)
+            with self.lock:
+                return f(*a, **kw)
+        return call
+
+
+def test_awards_are_reserved_concurrently_with_the_serial_outcome():
+    """The broker's hosts are thread-safe, so an agent reserves its awards at once (as EXA, 6dadc6c): one after
+    another, every Reserve is an HTTP round trip and the loop grows with the awards. The consensus assignment is
+    conflict-free within the edges' counts, so with room at the cloud the outcome is the serial one."""
+    import time
+
+    reqs = [offered(f"r{e}{t}", template=t, origin=e, value=5.0) for e in ("E1", "E2")
+            for t in ("cqi_chain", "ran_entangled")]
+    out = {}
+    for conc in (False, True):
+        hosts, view, _ = federation(cap=BIG)
+        t0 = time.monotonic()
+        clr = cb.CbbaAllocator(TOPO).clear(batch(view, reqs), {d: _Slow(h) for d, h in hosts.items()},
+                                           concurrent_reserve=conc)
+        out[conc] = (time.monotonic() - t0, [(d.req_id, d.route_id, d.reject_reason) for d in clr.decisions],
+                     {d: {b: sorted(s) for b, s in h.live.items()} for d, h in hosts.items()})
+        assert not any(h._holds for h in hosts.values())
+    assert out[True][1:] == out[False][1:] and all(r is not None for _, r, _ in out[True][1])
+    assert out[False][0] > 0.6 and out[True][0] < 0.4  # 4 awards x 2 Reserves at 0.1 s each, one after another
+
+
+def test_a_concurrent_award_that_raises_leaves_no_commit():
+    """A Reserve that raises (a lost peer) fails the clearing; the awards committed beside it are unwound."""
+    hosts, view, _ = federation(cap=BIG)
+
+    class Lost(_Slow):
+        def __getattr__(self, name):
+            if name == "reserve":
+                def boom(*a, **kw):
+                    raise TimeoutError("E2 reserve lost")
+                return boom
+            return super().__getattr__(name)
+
+    wrapped = {d: (Lost(h, 0) if d == "E2" else _Slow(h, 0.05)) for d, h in hosts.items()}
+    reqs = [offered("a", value=5.0), offered("b", template="ran_entangled", origin="E2", value=3.0)]
+    with pytest.raises(TimeoutError):
+        cb.CbbaAllocator(TOPO).clear(batch(view, reqs), wrapped, concurrent_reserve=True)
+    assert not any(s for h in hosts.values() for s in h.live.values())
+    assert all(h.work.outstanding(v) == 0 for h in hosts.values() for v in h.vms)

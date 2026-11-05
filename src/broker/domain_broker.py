@@ -1574,7 +1574,8 @@ class DomainBroker:
             return {q: tuple(v) for xs in got.values() for q, v in xs.items()}
 
         clr = alloc.clear(view, self._hosts(), me=self.domain, share=share,
-                          exchange=lambda p, r, m: self._cbba_exchange(k, f"p{p}/r{r}", list(m)))
+                          exchange=lambda p, r, m: self._cbba_exchange(k, f"p{p}/r{r}", list(m)),
+                          concurrent_reserve=True)  # thread-safe hosts (as the EXA clearer)
         return dataclasses.replace(clr, decisions=[d for d, q in zip(clr.decisions, reqs) if q.origin == self.domain]), \
             view, alloc
 

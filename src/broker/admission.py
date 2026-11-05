@@ -47,6 +47,7 @@ import dataclasses
 import itertools
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Callable, Mapping
 
@@ -481,6 +482,27 @@ def reserve_route(route: Route, req_id: str, epoch: int, hosts: Mapping[str, Dom
     return _commit_all(held, stages, req_id)
 
 
+def reserve_routes(jobs, hosts: Mapping[str, DomainHost], epoch: int, *, concurrent: bool = False) -> list:
+    """``reserve_route`` for each job ``(route, req_id, stages, request)``, in order. ``concurrent`` (thread-safe hosts:
+    the broker's locked local host and HTTP peers) runs every job at once: one after another, each Reserve is a round
+    trip and the loop grows with the awards. A job that raises yields its exception, returned only after every job
+    ended (serially: the first one ends the loop), so the caller can unwind the jobs that committed before it raises."""
+    def one(job):
+        try:
+            return reserve_route(job[0], job[1], epoch, hosts, job[2], job[3])
+        except Exception as exc:  # noqa: BLE001 (handed back: the caller unwinds, then raises)
+            return exc
+    if concurrent and len(jobs) > 1:
+        with ThreadPoolExecutor(min(32, len(jobs))) as pool:
+            return list(pool.map(one, jobs))
+    out = []
+    for job in jobs:
+        out.append(one(job))
+        if isinstance(out[-1], Exception):
+            break
+    return out
+
+
 def uncommit_route(route: Route, req_id: str, hosts: Mapping[str, DomainHost]) -> None:
     """Unwind a committed route at every host on it (its clearing failed after the commit: never launched)."""
     for d in dict.fromkeys(b[0] for b in route.blocks):
@@ -652,19 +674,16 @@ async def exact_clear(epoch: int, held: list[HeldArrival], hosts: Mapping[str, D
             why[r.req_id] = "priced_out" if any(room(x) for x in menu) else "capacity"
     alloc = exact.solve_welfare(bids, counts)
     pay = exact.vcg_payments(bids, counts, alloc)
-    async def take(route, bid, req, frag):
-        if route is None:
-            return None, None
-        args = (route, bid.req_id, tag, hosts, _route_stages(route, req, frag), req)
-        return await asyncio.to_thread(reserve_route, *args) if concurrent_reserve else reserve_route(*args)
-
     routes = [alloc.routes[b.req_id] for b in bids]
     ages = [view.price_age_ms(r.domains if r else {b[0] for x in bid.routes for b in x.blocks}, now())
             for r, bid in zip(routes, bids)]
-    if concurrent_reserve:
-        taken = await asyncio.gather(*(take(r, bid, *it) for r, bid, it in zip(routes, bids, items)))
-    else:
-        taken = [await take(r, bid, *it) for r, bid, it in zip(routes, bids, items)]
+    jobs = [(r, bid.req_id, _route_stages(r, req, frag), req) for r, bid, (req, frag) in zip(routes, bids, items) if r]
+    got = await asyncio.to_thread(reserve_routes, jobs, hosts, tag, concurrent=True) if concurrent_reserve \
+        else reserve_routes(jobs, hosts, tag)
+    if (exc := next((x for x in got if isinstance(x, Exception)), None)) is not None:
+        raise exc
+    got = iter(got)
+    taken = [next(got) if r else (None, None) for r in routes]
     decisions, charged = [], {}
     for bid, route, age, (stage_vms, fail) in zip(bids, routes, ages, taken):
         if route is None:
