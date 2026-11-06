@@ -196,19 +196,24 @@ def bench_extrapolation(tpd: float, deploy=DEPLOY) -> tuple[int, int]:
 # ---------------------------------------------------------------------------- per-run quantities
 
 
-def outcomes(requests, deadlines_ms, completes, t_measure: float) -> dict:
+def outcomes(requests, deadlines_ms, completes, t_measure: float, values=None) -> dict:
     """Requests offered in the measurement window: completion = completed successfully within the deadline over
-    offered (08 section 5); mean latency of the successful completions; the priced-out share (G-4)."""
+    offered (08 section 5); mean latency of the successful completions; the priced-out share (G-4); with
+    ``values`` (req_id -> logged value), W_delivered, the value of those completed within the deadline."""
     reqs = [r for r in requests if r["t_offered"] >= t_measure]
-    lat, ok = [], 0
+    lat, ok, delivered = [], 0, 0.0
     for r in reqs:
         success, t = completes.get(r["req_id"], (False, None))
         if success:
             ms = (t - r["t_offered"]) * 1000
             lat.append(ms)
-            ok += ms <= deadlines_ms.get(r["req_id"], math.inf)
+            on_time = ms <= deadlines_ms.get(r["req_id"], math.inf)
+            ok += on_time
+            if on_time and values is not None:
+                delivered += values[r["req_id"]]
     n = len(reqs)
     return {"offered": n, "completed": ok, "completion": ok / n if n else None,
+            **({"w_delivered": delivered} if values is not None else {}),
             "latency_ms_mean": statistics.fmean(lat) if lat else None,
             "priced_out_share": sum(r.get("reject_reason") == "priced_out" for r in reqs) / n if n else None}
 
@@ -229,14 +234,15 @@ def _run_outcomes(run_dir, t_measure: float) -> dict:
 
     reqs = [r for p in sorted(Path(run_dir).glob("gen-*.jsonl")) for r in map(json.loads, p.read_text().splitlines())
             if r.get("kind") == "request"]
-    deadlines, done = {}, {}
+    deadlines, done, values = {}, {}, {}
     for rec in read_run(run_dir):
         # the offered deadline: a batched arm (EXA, CBBA, HBA) logs the one left at its clearing as deadline_ms
         deadlines.update({a.req_id: a.deadline_ms if a.deadline_orig_ms is None else a.deadline_orig_ms
                           for a in rec.arrivals})
+        values.update({a.req_id: a.value for a in rec.arrivals})
         done.update({e["req_id"]: (bool(e["success"]), float(e["t"])) for e in rec.segments
                      if e.get("event") == "complete"})
-    return outcomes(reqs, deadlines, done, t_measure)
+    return outcomes(reqs, deadlines, done, t_measure, values)
 
 
 def broker_kill(run_dir):
@@ -344,6 +350,18 @@ def non_vacuity(row, rep, recs, *, arm, rho, expected_epochs, edges, r5=None) ->
     return fail
 
 
+WELFARE = ("w_f", "w_f_offered", "w_dep", "exposure", "rule", "staleness")
+
+
+def run_welfare(results, k0: int) -> dict:
+    """The replay's welfare terms summed over the measured epochs; None where an epoch has none (not applicable)."""
+    out = {}
+    for k in WELFARE:
+        xs = [getattr(r, k) for r in results if r.epoch >= k0]
+        out[k] = sum(xs) if xs and None not in xs else None
+    return out
+
+
 def gate_run(run_dir) -> dict:
     """Every gate of one run and the quantities the stages decide on; written to ``<run_dir>/gates.json``.
     Needs numpy and scipy (the replay): run it in the platform image (``gate_cmd``)."""
@@ -398,16 +416,14 @@ def gate_run(run_dir) -> dict:
     fail += [f for v in rep.values() if isinstance(v, dict) for f in v.get("failures", [])]
     stalls = [w for v in rep.values() if isinstance(v, dict) for w in v.get("warnings", [])]
     k0 = row["k0"]
-    measured = [r for r in results if r.epoch >= k0]
-    welfare = {}
-    for k in ("w_f", "w_dep", "exposure", "rule", "staleness"):
-        xs = [getattr(r, k) for r in measured]
-        welfare[k] = sum(xs) if xs and None not in xs else None
+    run_out = _run_outcomes(run_dir, t_measure)
+    welfare = {**run_welfare(results, k0), "w_delivered": run_out.pop("w_delivered")}
     out = {"run_id": man.get("run_id", run_dir.name), "arm": arm, "seed": man.get("seed"), "status": man.get("status"),
            "minutes": (man["t_end"] - man["t_start"]) / 60 if "t_end" in man else None,
            "tokens_per_demand": man.get("tokens_per_demand"), "epoch_s": man["epoch_s"], "replay_s": replay_s,
            "summary": row, "report": {k: v for k, v in rep.items() if k != "traffic" or isinstance(v, str)},
-           "welfare": welfare, "w_f_brackets": totals.get("w_f_brackets"), **_run_outcomes(run_dir, t_measure)}
+           "welfare": welfare, "w_f_brackets": totals.get("w_f_brackets"),
+           "w_f_offered_brackets": totals.get("w_f_offered_brackets"), **run_out}
     out["e1_saturated_share"] = None if emulated else e1_saturated_share(recs, k0)  # a testbed pilot check
     if arm == "EXA":
         r5 = gates.r5(run_dir)

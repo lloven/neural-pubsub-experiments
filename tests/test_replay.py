@@ -300,10 +300,11 @@ def test_sl2_run_replays_wstar_f_and_marks_p_not_applicable(tmp_path):
     results, totals = replay.replay_run(tmp_path, tokens_per_demand=TPD)
     assert results and all(r.arm == "SL2" and r.outside_proved_region is True and r.failures == [] for r in results)
     for r in results:
-        assert r.w_f is not None and r.w_f >= 0 and r.w_dep >= 0
+        assert r.w_f is not None and r.w_f >= 0 and r.w_dep >= 0 and r.w_f_offered >= r.w_f - 1e-9
         assert (r.w_p, r.w_p_exact, r.w_post) == (None, None, None)
         assert (r.exposure, r.inner, r.certification, r.rule, r.staleness) == (None,) * 5
     assert totals["w_f"] > 0 and totals["w_dep"] > 0 and totals["outside_proved_region"] is True
+    assert totals["w_f_offered"] >= totals["w_f"]
     assert totals["w_f_minus_w_dep"] == pytest.approx(totals["w_f"] - totals["w_dep"])
     for k in ("w_p", "w_p_exact", "w_post", "exposure", "inner", "certification", "rule", "staleness"):
         assert totals[k] == "n/a", k
@@ -325,3 +326,40 @@ def test_sl2_epoch_with_a_skipped_domain_line_replays_on_the_domains_that_ticked
     results, _ = replay.replay_run(tmp_path, tokens_per_demand=TPD)
     r = next(r for r in results if r.epoch == k)
     assert r.w_f is not None and r.w_f >= r.w_dep >= 0
+
+
+# ------------------------------------------------ W*(F) at the offered deadline, on C_v
+
+
+def test_w_f_offered_equals_w_f_on_an_epoch_with_no_wait_and_no_inflight_load(tmp_path):
+    """DEP logs the offered deadline and the first tick carries no in-flight load: rebuilding the menus at the
+    offered deadline on the full capacity C_v gives the logged region, so W*(F) offered is W*(F)."""
+    for seed in (0, 3):
+        logged_run(tmp_path / str(seed), cap=CAP, epochs=1, seed=seed)
+        (ep,) = replay.load_epochs(tmp_path / str(seed))
+        assert all(h.residuals_s == h.capacity_s for h in ep.hosts.values())
+        r = replay.replay_epoch(ep, TPD, topology=TOPO)
+        assert r.w_f > 0 and r.w_f_offered == pytest.approx(r.w_f), seed
+
+
+def test_w_f_offered_recovers_the_routes_a_batching_wait_cut_from_the_logged_menus(tmp_path):
+    """A batched arm logs the deadline left at its clearing, and the menu built on it: a wait that cuts every route
+    zeroes W*(F), while W*(F) offered, on the offered deadline (``deadline_orig_ms``), keeps their value."""
+    logged_run(tmp_path, cap=CAP, epochs=1)
+    (ep,) = replay.load_epochs(tmp_path)
+    before = replay.replay_epoch(ep, TPD, topology=TOPO)
+    waited = dataclasses.replace(ep, hosts={d: dataclasses.replace(h, arrivals=[
+        dataclasses.replace(a, deadline_orig_ms=a.deadline_ms, deadline_ms=1.0, menu=[]) for a in h.arrivals])
+        for d, h in ep.hosts.items()})
+    r = replay.replay_epoch(waited, TPD, topology=TOPO)
+    assert r.w_f == 0.0 and r.w_f_offered >= r.w_f
+    assert r.w_f_offered == pytest.approx(before.w_f_offered) and r.w_f_offered > 0
+
+
+def test_w_f_offered_is_on_c_v_not_the_tick_residual(tmp_path):
+    """In-flight load cuts W*(F) (C_v - O_v) but not W*(F) offered, the arm-independent benchmark."""
+    logged_run(tmp_path, cap=CAP, completions=False)
+    results, totals = replay.replay_run(tmp_path, tokens_per_demand=TPD, topology=TOPO)
+    assert all(r.w_f_offered >= r.w_f - 1e-9 for r in results) and any(r.w_f_offered > r.w_f + 1e-9 for r in results)
+    assert totals["w_f_offered"] == pytest.approx(sum(r.w_f_offered for r in results))
+    assert totals["w_f_offered_brackets"] == 0

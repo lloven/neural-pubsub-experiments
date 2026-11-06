@@ -536,3 +536,32 @@ def test_run_completion_counts_against_the_offered_deadline_for_every_arm(tmp_pa
         Arrival("exa", "exa", "cqi_chain", "E1", 1.0, 300.0, False, [], deadline_orig_ms=1000.0),  # 700 ms waited
         Arrival("dep", "dep", "cqi_chain", "E1", 1.0, 1000.0, False, [])]))
     assert ts._run_outcomes(tmp_path, t_measure=0.0)["completed"] == 2
+
+
+def test_w_delivered_is_the_value_completed_within_the_offered_deadline(tmp_path):
+    """W_dep counts every admitted request; W_delivered only those of the measured population that completed within
+    their offered deadline: an on-time completion counts, a late one and a rejection do not."""
+    from scripts.replay import hindsight, replay
+    from src.measurement.epoch_log import Arrival, Decision, EpochLog, EpochRecord
+
+    (tmp_path / "gen-E1.jsonl").write_text("\n".join(json.dumps(
+        {"kind": "request", "req_id": q, "t_offered": 10.0}) for q in ("ontime", "late", "rejected")) + "\n")
+    done = [{"event": "complete", "req_id": "ontime", "success": True, "t": 10.8},
+            {"event": "complete", "req_id": "late", "success": True, "t": 11.5}]
+    EpochLog(tmp_path, "E1").write(EpochRecord("t", "E1", 5, 10.0, segments=done, arrivals=[
+        Arrival(q, q, "cqi_chain", "E1", v, 1000.0, False, []) for q, v in (("ontime", 2.0), ("late", 3.0),
+                                                                             ("rejected", 5.0))],
+        decisions=[Decision("ontime", "cqi_chain/E1/E1/cb", 0.1, None, None),
+                   Decision("late", "cqi_chain/E1/E1/cb", 0.1, None, None),
+                   Decision("rejected", None, None, None, "capacity")]))
+    o = ts._run_outcomes(tmp_path, t_measure=0.0)
+    assert o["completed"] == 1 and o["w_delivered"] == pytest.approx(2.0)
+    assert hindsight.w_dep(replay.load_epochs(tmp_path)) == pytest.approx(5.0)
+
+
+def test_gate_welfare_carries_w_f_offered_over_the_measured_epochs():
+    r = lambda k, **kw: SimpleNamespace(epoch=k, **{"w_f": 10.0, "w_f_offered": 12.0, "w_dep": 8.0, "exposure": 1.0,
+                                                    "rule": 0.5, "staleness": 0.5, **kw})
+    w = ts.run_welfare([r(0, w_f_offered=99.0), r(1), r(2)], k0=1)
+    assert w == {"w_f": 20.0, "w_f_offered": 24.0, "w_dep": 16.0, "exposure": 2.0, "rule": 1.0, "staleness": 1.0}
+    assert ts.run_welfare([r(1, w_f_offered=None)], k0=1)["w_f_offered"] is None

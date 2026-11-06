@@ -38,9 +38,11 @@ def test_centralised_epochs_take_the_route_level_path(tmp_path, mode):
     for k in ("w_p", "w_p_exact", "w_post", "exposure", "inner", "certification", "rule", "staleness"):
         assert totals[k] == "n/a", k
     if mode == "b1_continuous":
-        assert totals["w_f"] == totals["w_f_minus_w_dep"] == "n/a" and all(r.w_f is None for r in results)
+        assert totals["w_f"] == totals["w_f_minus_w_dep"] == totals["w_f_offered"] == "n/a"
+        assert all(r.w_f is None and r.w_f_offered is None for r in results)
     else:
-        assert all(r.w_f >= r.w_dep - 1e-9 for r in results)
+        assert all(r.w_f >= r.w_dep - 1e-9 and r.w_f_offered >= r.w_dep - 1e-9 for r in results)
+        assert totals["w_f_offered"] == pytest.approx(sum(r.w_f_offered for r in results))
         assert totals["w_f_minus_w_dep"] == pytest.approx(totals["w_f"] - totals["w_dep"])
 
 
