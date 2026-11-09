@@ -613,9 +613,9 @@ def e_c(runs, root: Path, out: Path) -> dict:
             primary.append(paired(by_seed(rows, "realised_welfare", arm="DEP", rho=rho),
                                   by_seed(rows, "realised_welfare", arm=x, rho=rho),
                                   f"realised welfare, DEP minus {x}, rho {rho:g}"))
-            secondary.append(paired(by_seed(rows, "w_delivered_offered_share", arm="DEP", rho=rho),
-                                    by_seed(rows, "w_delivered_offered_share", arm=x, rho=rho),
-                                    f"w_delivered_offered_share, DEP minus {x}, rho {rho:g}"))
+            a, b = (by_seed(rows, "w_delivered_offered_share", arm=y, rho=rho) for y in ("DEP", x))
+            if len(set(a) & set(b)) >= 2:  # the centralised B1C has no epoch log, so no W*(F) offered
+                secondary.append(paired(a, b, f"w_delivered_offered_share, DEP minus {x}, rho {rho:g}"))
             for a in ("DEP", "B1"):
                 for m in ("completion", "latency_ms_mean", "decision_ms_mean", "messages_per_request"):
                     secondary.append(paired(by_seed(rows, m, arm=a, rho=rho), by_seed(rows, m, arm=x, rho=rho),
@@ -761,7 +761,7 @@ def fragment_stats(run_dir) -> tuple[dict, dict]:
             if e.get("event") == "complete"}
     arr, clearer = {}, any(r["domain"] == "exa" for r in lines)  # EXA: the clearer's line holds the bids
     for r in lines:
-        if (r["domain"] == "exa") != clearer or r["t_tick"] < t_m:
+        if (r["domain"] == "exa") != clearer or r["t_tick"] is None or r["t_tick"] < t_m:
             continue
         for a in r.get("arrivals", []):
             arr.setdefault(a["req_id"], (r["epoch"], a))

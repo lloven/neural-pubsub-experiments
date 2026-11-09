@@ -135,3 +135,11 @@ def test_run_summary_divides_admitted_and_delivered_welfare_by_the_offered_deadl
     assert row["w_dep_offered_share"] == pytest.approx(0.6)
     assert row["w_delivered_offered_share"] == pytest.approx(0.4)
     assert row["w_f_offered_brackets"] == 3
+
+
+def test_fragment_stats_skips_a_clearing_logged_before_the_first_tick(tmp_path):
+    d = _run(tmp_path)
+    with (d / "epochs-E1.jsonl").open("a") as f:  # an empty warm-up clearing: no tick time yet
+        f.write(json.dumps({"epoch": 9, "domain": "E1", "t_tick": None, "arrivals": []}) + "\n")
+    frag, first = ca.fragment_stats(d)
+    assert frag["fragments"] == 0
