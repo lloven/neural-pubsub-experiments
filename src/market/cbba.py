@@ -195,7 +195,9 @@ class CbbaAllocator:
         return {r.req_id: self._route(view, r, res.winners[r.req_id]) for r in view.bids}
 
     def _route(self, view, request, edge) -> Route | None:
-        return None if edge is None else next(r for r in self.menu(view, request) if r.edge == edge)
+        """``edge``'s route on this agent's menu; None if it has none (another agent, on its own snapshot, may win a
+        task through a route this agent's menu lacks)."""
+        return None if edge is None else next((r for r in self.menu(view, request) if r.edge == edge), None)
 
     def clear(self, view: EpochView, hosts, *, me=None, exchange=None, share=None,
               concurrent_reserve: bool = False) -> CbbaClearing:
@@ -259,13 +261,13 @@ class CbbaAllocator:
                     continue
                 edge, ok, fail, vms = outcome[req.req_id]
                 route = self._route(view, req, edge)
-                if ok:
+                if ok and route is not None:  # None: another agent's award off this agent's menu (its own books)
                     decided[req.req_id] = Decision(req.req_id, route_id(route), None, None, None, vms)
                     used[route.blocks[0]] += 1
                     preload[route.edge] += self.edge_s(view, route.edge, req)
-                else:
+                elif not ok:
                     refusals += 1
-                    exclude.add((req.req_id, route.edge))
+                    exclude.add((req.req_id, edge))
                     why[req.req_id] = fail
                     retry.append(req)
             pending = retry

@@ -1073,3 +1073,36 @@ def test_exa_bids_during_the_clearing_are_rejected_not_left_unanswered(monkeypat
         return late
 
     assert asyncio.run(go()) == REJECTED and calls == [(0, 0)]
+
+
+def test_a_market_thread_that_raises_stop_iteration_does_not_hang_its_await():
+    """asyncio cannot set StopIteration on a future: a to_thread call raising it logs a TypeError in a loop callback
+    and its await never returns (E-C CBBA W0 rho 0.8 tight seed-110: E1's tick hung in the epoch-520 clearing and
+    never ticked again). Every executor call of the broker surfaces it as a RuntimeError."""
+    b = DomainBroker(_cfg("E1"))
+
+    def stop():
+        raise StopIteration
+
+    async def go():
+        for call in (b._thread, b._host_call):
+            with pytest.raises(RuntimeError):
+                await asyncio.wait_for(call(stop), 2)
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("allocator", ["cbba", "hormone"])
+def test_a_clearing_that_raises_rejects_its_tasks_and_the_tick_goes_on(allocator):
+    """A clearing that fails with an unexpected error rejects the epoch's held tasks as an HTTP error does (control
+    stays {}, a failure, not an overrun); before, the error left the tick and ended the broker's run loop."""
+    b = DomainBroker(DomainConfig(domain="E1", topology=TOPO, capacity_s=CAP, table=_table(), tokens_per_demand=TPD,
+                                  flags=Flags(allocator=allocator)))
+
+    def broken(path, k, key, msg):
+        raise RuntimeError("bug in the clearing")
+
+    b._exchange = broken
+    b._rec = b.domain_host.tick(4)
+    asyncio.run(getattr(b, "_hba_epoch" if allocator == "hormone" else "_cbba_epoch")(3))
+    assert b._rec.control == {}

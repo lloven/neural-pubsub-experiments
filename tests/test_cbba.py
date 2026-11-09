@@ -366,3 +366,29 @@ def test_a_concurrent_award_that_raises_leaves_no_commit():
         cb.CbbaAllocator(TOPO).clear(batch(view, reqs), wrapped, concurrent_reserve=True)
     assert not any(s for h in hosts.values() for s in h.live.values())
     assert all(h.work.outstanding(v) == 0 for h in hosts.values() for v in h.vms)
+
+
+@pytest.mark.parametrize("b_ok", [True, False])
+def test_an_award_off_this_agents_menu_neither_raises_nor_is_reserved(b_ok):
+    """Each agent filters menus on its own snapshot (its own RTT estimates, its own stale peers), so another agent can
+    win a task through a route this agent's menu lacks. E-C CBBA W0 rho 0.8 tight seed-110: E1's _route raised
+    StopIteration on such an award after pass 1's consensus, asyncio cannot set StopIteration on the to_thread
+    future, the await never returned and E1 never ticked again. Here E1's view excludes E2 (as a stale peer): E2
+    claims b (its own) and c (E1's); E1 reserves only a, rejects c (its menu has no E2 route) and applies E2's
+    outcome for b, an admission or a refusal."""
+    import dataclasses
+
+    hosts, view, _ = federation()
+    reqs = [offered("a", value=5.0), offered("b", origin="E2", sovereign=True), offered("c", value=5.0)]
+    view = dataclasses.replace(batch(view, reqs), excluded=frozenset({"E2"}))
+
+    def e2(m):  # E2 claims b and c among the pass's tasks
+        ts = [t for t in ("b", "c") if t in m[0]]
+        return {t: 100.0 * (t in ts) for t in m[0]}, {t: "E2" if t in ts else None for t in m[0]}, ts
+
+    clr = cb.CbbaAllocator(TOPO).clear(view, hosts, me="E1", exchange=lambda p, r, m: {"E1": m, "E2": e2(m)},
+                                       share=lambda p, out: {**out, "b": ("E2", b_ok, None if b_ok else "capacity", {})})
+    by = {d.req_id: d for d in clr.decisions}
+    assert by["a"].route_id == "cqi_chain/E1/E1/cb"
+    assert by["c"].route_id is None and by["c"].reject_reason == "capacity"
+    assert not any(r in s for h in hosts.values() for s in h.live.values() for r in ("b", "c"))

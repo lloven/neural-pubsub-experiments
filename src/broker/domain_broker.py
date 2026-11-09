@@ -287,6 +287,15 @@ class RoundTimeout(TimeoutError):
         self.key, self.missing = key, list(missing)
 
 
+def _no_stop_iteration(fn, *a, **kw):
+    """``fn(*a, **kw)`` for an executor: asyncio cannot set StopIteration on a future (it logs a TypeError in a loop
+    callback and the await never returns), so it is raised as a RuntimeError."""
+    try:
+        return fn(*a, **kw)
+    except StopIteration as exc:
+        raise RuntimeError(f"{getattr(fn, '__qualname__', fn)} raised StopIteration") from exc
+
+
 class LockedHost:
     """The local ``DomainHost`` with every method call under one lock (threads and HTTP handlers share it)."""
 
@@ -562,14 +571,15 @@ class DomainBroker:
 
     async def _thread(self, fn, *a, **kw):
         self._bind()
-        return await asyncio.to_thread(fn, *a, **kw)
+        return await asyncio.to_thread(_no_stop_iteration, fn, *a, **kw)
 
     async def _host_call(self, fn, *a, **kw):
         """A host-side two-phase call served for a peer's admission. It never waits on a peer, so it runs on its
         own pool: on the admissions' pool, two edges buying each other's blocks under burst load would each hold
         every thread waiting for the other's Reserve and deadlock until the HTTP timeout."""
         self._bind()
-        return await asyncio.get_running_loop().run_in_executor(self._host_pool, lambda: fn(*a, **kw))
+        return await asyncio.get_running_loop().run_in_executor(
+            self._host_pool, lambda: _no_stop_iteration(fn, *a, **kw))
 
     def _hosts(self) -> dict:
         return {self.domain: self.host, **self.peers}
@@ -606,7 +616,7 @@ class DomainBroker:
         self._fragments = [x for x in self._fragments if x[0] > k]
         self._bind()
         rec = await asyncio.get_running_loop().run_in_executor(
-            self._tick_pool, self.host.tick, k, self.split_weights(k), due)
+            self._tick_pool, _no_stop_iteration, self.host.tick, k, self.split_weights(k), due)
         rtt_min, rtt_ewma = self.rtt.snapshot()
         skipped = [] if self._last_tick is None else list(range(self._last_tick + 1, k))
         self._last_tick = k
@@ -1544,8 +1554,9 @@ class DomainBroker:
             decided = {d.req_id: d for d in clr.decisions}
             self._control("cbba", clr, rounds=clr.rounds, passes=clr.passes, converged=clr.converged,
                           refusals=clr.refusals)
-        except (TimeoutError, httpx.HTTPError) as exc:
-            log.warning("%s: CBBA for epoch %d failed: %s", self.domain, k, exc)
+        except Exception as exc:  # noqa: BLE001 (any failure rejects the epoch's tasks; the tick goes on)
+            log.warning("%s: CBBA for epoch %d failed: %r", self.domain, k, exc,
+                        exc_info=not isinstance(exc, (TimeoutError, httpx.HTTPError)))
             self._overrun("cbba", exc, len(held))
             view, alloc, decided = self.view(epoch=k + 1), self._cbba_allocator(), {}
         self._log_batched(held, own, view, alloc, decided)
@@ -1648,8 +1659,9 @@ class DomainBroker:
                                      exchange=lambda key, m: self._exchange("/hba/round", k, key, m))
             decided = {d.req_id: d for d in clr.decisions}
             self._control("hormone", clr, cbra_steps=clr.cbra_steps, cc=clr.cc, refusals=clr.refusals)
-        except (TimeoutError, httpx.HTTPError) as exc:
-            log.warning("%s: HBA for epoch %d failed: %s", self.domain, k, exc)
+        except Exception as exc:  # noqa: BLE001 (any failure rejects the epoch's tasks; the tick goes on)
+            log.warning("%s: HBA for epoch %d failed: %r", self.domain, k, exc,
+                        exc_info=not isinstance(exc, (TimeoutError, httpx.HTTPError)))
             self._overrun("hormone", exc, len(held))
             decided = {}
         self._log_batched(held, own, view, alloc, decided)
