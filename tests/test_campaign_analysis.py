@@ -121,3 +121,17 @@ def test_offered_deadline_wins_over_the_remaining_one(tmp_path):
 def test_other_edge_on_both_route_formats():
     assert ca.other_edge("t/E1/E2/cb", "E1") and not ca.other_edge("t/E1/E1/cb", "E1")
     assert ca.other_edge("sl/t/E1/E1+E2+C", "E1") and not ca.other_edge("sl/t/E1/E1+C", "E1")
+
+
+def test_run_summary_divides_admitted_and_delivered_welfare_by_the_offered_deadline_benchmark(tmp_path):
+    d = _run(tmp_path)
+    (d / "gates.json").write_text(json.dumps({
+        "ok": True, "summary": {}, "report": {}, "w_f_offered_brackets": 3,
+        "welfare": {"w_f": 8.0, "w_f_offered": 10.0, "w_dep": 6.0, "w_delivered": 4.0,
+                    "exposure": 1.0, "rule": 0.5, "staleness": 0.5}}))
+    plan = {k: "x" for k in ca.PLAN_FIELDS}
+    row = ca.run_summary(plan, d)
+    assert row["w_dep_share"] == pytest.approx(0.75)  # against W*(F), kept for comparison
+    assert row["w_dep_offered_share"] == pytest.approx(0.6)
+    assert row["w_delivered_offered_share"] == pytest.approx(0.4)
+    assert row["w_f_offered_brackets"] == 3

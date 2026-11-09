@@ -362,6 +362,11 @@ def run_summary(plan: Mapping, run_dir) -> dict:
                w_f=w.get("w_f"), w_dep=w.get("w_dep"), **{t: w.get(t) for t in TERMS})
     for t in ("w_dep",) + TERMS:
         row[f"{t}_share"] = w[t] / w["w_f"] if w.get(t) is not None and w.get("w_f") else None
+    # the common benchmark across arms: menus on the offered deadline (an upper bound in epochs with brackets)
+    row.update(w_f_offered=w.get("w_f_offered"), w_delivered=w.get("w_delivered"),
+               w_f_offered_brackets=g.get("w_f_offered_brackets"))
+    for t in ("w_dep", "w_delivered"):
+        row[f"{t}_offered_share"] = w[t] / w["w_f_offered"] if w.get(t) is not None and w.get("w_f_offered") else None
     row.update(v1=s.get("V-1"), v6=s.get("V-6"), replay_exempt=s.get("replay_exempt"),
                over_commit=(rep.get("G-c") or {}).get("over_commit"),
                prices_move=(g.get("prices") or {}).get("prices_move"),
@@ -473,7 +478,8 @@ def cell_stats(runs: Sequence[Mapping], metrics: Sequence[str], keys: Sequence[s
 
 OUTCOME = ("completion", "completion_of_admitted", "admitted_fraction", "realised_welfare", "latency_ms_mean",
            "latency_ms_p95", "decision_ms_mean", "priced_out_share", "non_origin_edge_fraction")
-DECOMP = ("w_f", "w_dep", "w_dep_share", "exposure_share", "rule_share", "staleness_share")
+OFFERED = ("w_f_offered", "w_dep_offered_share", "w_delivered_offered_share", "w_f_offered_brackets")
+DECOMP = ("w_f", "w_dep", "w_dep_share", "exposure_share", "rule_share", "staleness_share") + OFFERED
 #: W1, W2 and W4 changes (measurement seconds) and offered rate as a multiple of lambda* (08b section 1.2).
 SCHEDULES = {"W1": ([200.0, 400.0], lambda t: 0.6 if t < 200 or t >= 400 else 1.4),
              "W2": ([300.0], lambda t: 1.1), "W4": ([300.0], lambda t: 1.1)}
@@ -533,7 +539,8 @@ def e_a(runs, root: Path, out: Path) -> dict:
     for w, rho in (("W0", 0.8), ("W0", 1.3), ("W1", 1.0), ("W2", 1.1), ("W4", 1.1)):
         for dl in ("tight", "relaxed"):
             kw = dict(workload=w, rho=rho, deadline=dl)
-            for a, b, m in (("DEP", "EXA", "w_dep"), ("DEP", "EXA", "realised_welfare"),
+            for a, b, m in (("DEP", "EXA", "w_dep"), ("DEP", "EXA", "w_dep_offered_share"),
+                            ("DEP", "EXA", "w_delivered_offered_share"), ("DEP", "EXA", "realised_welfare"),
                             ("DEP", "B1", "realised_welfare"), ("DEP", "B1", "completion"),
                             ("DEP", "B1", "latency_ms_mean"), ("EXA", "B1", "realised_welfare"),
                             ("DEP", "EXA", "decision_ms_mean")):
@@ -555,7 +562,8 @@ def e_b(runs, root: Path, out: Path) -> dict:
     write_csv(out / "E-B_runs.csv", rows)
     metrics = ("w_dep", "realised_welfare", "completion", "completion_of_admitted", "latency_ms_mean",
                "priced_out_share", "non_origin_edge_fraction", "over_commit", "v1", "v6", "residency_violations",
-               "sovereign_admitted", "cross_edge", "messages_per_request", "bytes_per_request", "realised_welfare_high")
+               "sovereign_admitted", "cross_edge", "messages_per_request", "bytes_per_request", "realised_welfare_high"
+               ) + OFFERED
     cells = cell_stats(rows, metrics, ("arm", "workload", "rho"))
     write_csv(out / "E-B_cells.csv", cells)
     primary = []
@@ -596,7 +604,7 @@ def e_c(runs, root: Path, out: Path) -> dict:
         r.update(traffic_per_request(root / "v2" / r["dir"], r["offered"]))
     write_csv(out / "E-C_runs.csv", rows)
     metrics = OUTCOME + ("w_dep", "messages_per_request", "bytes_per_request", "rounds_per_epoch",
-                         "residency_violations")
+                         "residency_violations") + OFFERED
     cells = cell_stats(rows, metrics, ("arm", "rho"))
     write_csv(out / "E-C_cells.csv", cells)
     primary, secondary = [], []
@@ -605,6 +613,9 @@ def e_c(runs, root: Path, out: Path) -> dict:
             primary.append(paired(by_seed(rows, "realised_welfare", arm="DEP", rho=rho),
                                   by_seed(rows, "realised_welfare", arm=x, rho=rho),
                                   f"realised welfare, DEP minus {x}, rho {rho:g}"))
+            secondary.append(paired(by_seed(rows, "w_delivered_offered_share", arm="DEP", rho=rho),
+                                    by_seed(rows, "w_delivered_offered_share", arm=x, rho=rho),
+                                    f"w_delivered_offered_share, DEP minus {x}, rho {rho:g}"))
             for a in ("DEP", "B1"):
                 for m in ("completion", "latency_ms_mean", "decision_ms_mean", "messages_per_request"):
                     secondary.append(paired(by_seed(rows, m, arm=a, rho=rho), by_seed(rows, m, arm=x, rho=rho),
