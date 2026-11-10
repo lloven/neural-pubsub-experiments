@@ -15,7 +15,7 @@ hosts the in-process market components behind HTTP:
   clearer is a peer), tagged with k.
 - ``POST /v2/submit``: the generators' ingress, a request (template, origin,
   value, deadline, sovereign tag) or a W5 event (revoke or append) on an
-  admitted request. Posted arms (DEP, MKT0 and the switches) decide at arrival;
+  admitted request. Posted arms (DEP, MKT0, DEPF and the switches) decide at arrival;
   EXA and CBBA hold epoch-k arrivals and decide at tick k + 1 under tag k + 1.
 - Broker-to-broker: ``/v2/reserve``, ``/v2/alive``, ``/v2/commit``, ``/v2/abort``
   (the atomic two-phase route reservation, coordinated by the origin edge),

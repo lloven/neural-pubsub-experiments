@@ -8,7 +8,7 @@ import pytest
 from scripts import multi_vm_runner as m
 from tests.capacity_fixture import write_capacity_files
 
-V2_ARMS = ("DEP", "EXA", "CBBA", "HBA", "SL2", "MKT0", "FED0", "LED0", "GOV0", "PX0")
+V2_ARMS = ("DEP", "EXA", "CBBA", "HBA", "SL2", "MKT0", "DEPF", "FED0", "LED0", "GOV0", "PX0")
 W = {"LAM_STAR": "6", "KAPPA": "1.0"}
 
 
@@ -30,7 +30,8 @@ def test_config_map_has_every_v2_arm_on_the_domain_broker(name):
     assert cfg["arm"] in m.ARMS
     assert m.ARMS[cfg["arm"]] == {"DEP": {}, "EXA": {"ALLOCATOR": "exact"}, "CBBA": {"ALLOCATOR": "cbba"},
                                   "HBA": {"ALLOCATOR": "hormone"}, "SL2": {"ARM": "SL2"},
-                                  "MKT0": {"ALLOCATOR": "capacity_first_fit"}, "FED0": {"FEDERATION": "off"},
+                                  "MKT0": {"ALLOCATOR": "capacity_first_fit"},
+                                  "DEPF": {"ALLOCATOR": "posted_first_fit"}, "FED0": {"FEDERATION": "off"},
                                   "LED0": {"RESERVATION_LEDGER": "off"}, "GOV0": {"GOVERNANCE": "off"},
                                   "PX0": {"PRICES": "fixed"}}[name]
 

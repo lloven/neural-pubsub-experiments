@@ -119,6 +119,43 @@ def test_mkt0_definition_matches_15():
     assert hosts["E1"].admit(offered("r4", deadline_ms=1.0), view_of(hosts), hosts)[1].reject_reason == "deadline"
 
 
+
+
+DEPF, MKT0 = Flags(allocator="posted_first_fit"), Flags(allocator="capacity_first_fit")
+
+
+def decide(flags, r, cap=None, prices=None):
+    hosts = hosts_with(flags, cap=cap)
+    view = view_of(hosts)
+    view.prices.update(prices or {})
+    return hosts[r.origin].admit(r, view, hosts)[1]
+
+
+def test_depf_routes_as_mkt0_and_admits_as_dep():
+    # DEPF: MKT0's route choice (origin edge first among routes with room), then DEP's value test on that route.
+    assert Flags.from_env({"ALLOCATOR": "posted_first_fit"}).depf and not DEPF.mkt0 and not MKT0.depf
+    p = dict(view_of(hosts_with()).prices)
+    p[("E1", "cb")] = p[("E2", "cb")] + 1.0  # posted routes E1's request via E2
+    own, other = p[("E1", "cb")] + p[("C", "all")], p[("E2", "cb")] + p[("C", "all")]
+    assert decide(Flags(), offered("r0"), prices=p).route_id == "cqi_chain/E1/E2/cb"
+    d = decide(DEPF, offered("r1"), prices=p)
+    assert d.route_id == "cqi_chain/E1/E1/cb" and d.price_paid == pytest.approx(own)
+    # The value covers the cheaper other-edge route but not the origin route: priced out, no fall-through.
+    assert decide(Flags(), offered("r2", value=other + 0.5), prices=p).route_id == "cqi_chain/E1/E2/cb"
+    d = decide(DEPF, offered("r3", value=other + 0.5), prices=p)
+    assert d.route_id is None and d.reject_reason == "priced_out"
+    # The origin edge is out of budget: the other edge's route, at its posted price.
+    d = decide(DEPF, offered("r4"), cap={**CAP, "vm1": 0.0})
+    assert d.route_id == "cqi_chain/E1/E2/cb" and d.price_paid is not None
+
+
+def test_depf_no_room_reasons_match_mkt0():
+    cases = [({**CAP, "vm1": 0.0, "vm2": 0.0}, offered("c")),  # no route fits
+             (CAP, offered("d", deadline_ms=1.0)),  # empty menu
+             ({**CAP, "vm1": 0.0}, offered("s", sovereign=True))]  # the cap removed the only route with room
+    got = [(decide(DEPF, r, cap=c).reject_reason, decide(MKT0, r, cap=c).reject_reason) for c, r in cases]
+    assert got == [("capacity",) * 2, ("deadline",) * 2, ("sovereignty",) * 2]
+
 def test_led0_definition_matches_15():
     cap = {**CAP, "vm2": 0.0}  # E1's own edge is the only route; it exports one cloud-bound slot
     for flags in (Flags(), Flags(reservation_ledger="off")):
@@ -222,6 +259,7 @@ def test_each_flag_changes_only_its_component():
         base[r.origin].admit(r, view_of(base), base)
     ref = _components(Flags(), base)
     own = {Flags(allocator="capacity_first_fit"): {"rule"},
+           Flags(allocator="posted_first_fit"): {"rule"},
            Flags(federation="off"): {"menus", "view_prices"},
            Flags(reservation_ledger="off"): {"ledger"},
            Flags(governance="off"): {"menus"},

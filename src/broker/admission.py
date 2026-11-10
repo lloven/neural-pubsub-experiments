@@ -31,7 +31,8 @@ stage leaves O_v at once, the slot stays held, the epoch budget does not move,
 and the release is logged on the next tick's line.
 
 Ablation switches (V10; 15 section 3.3) come from the host's ``Flags``: MKT0
-picks with ``CapacityFirstFitAllocator`` and charges no price; FED0 offers the
+picks with ``CapacityFirstFitAllocator`` and charges no price; DEPF picks MKT0's
+route with ``PostedFirstFitAllocator`` and value-tests and charges it as DEP; FED0 offers the
 origin route only and the ingress prices C at C's logged reserve; LED0 admits
 against the tick-k count with no hold and no decrement; GOV0 drops the caps
 from the menus and the hosts' re-check at Reserve (``would_be_violations``
@@ -59,6 +60,7 @@ from src.market.allocators import (  # noqa: F401 (re-export)
     CapacityFirstFitAllocator,
     EpochView,
     PostedAllocator,
+    PostedFirstFitAllocator,
 )
 from src.market.export import (
     CommittedWork,
@@ -437,7 +439,8 @@ class DomainHost:
               fed0: bool = False, allocator=None) -> tuple[Arrival, Decision]:
         """Posted admission of one arrival (a request or a ``Fragment``) at its origin edge, under the view's tag."""
         gov0, fed0 = gov0 or self.flags.gov0, fed0 or self.flags.fed0
-        allocator = allocator or (CapacityFirstFitAllocator() if self.flags.mkt0 else PostedAllocator())
+        allocator = allocator or (CapacityFirstFitAllocator() if self.flags.mkt0
+                                  else PostedFirstFitAllocator() if self.flags.depf else PostedAllocator())
         request, frag = _unwrap(request, view.epoch)
         if request.origin != self.domain:
             raise ValueError(f"{request.req_id} originates at {request.origin}, not {self.domain}")

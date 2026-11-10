@@ -1221,6 +1221,7 @@ ARMS: dict[str, dict[str, str]] = {
     "CBBA": {"ALLOCATOR": "cbba"},
     "HBA": {"ALLOCATOR": "hormone"},
     "MKT0": {"ALLOCATOR": "capacity_first_fit"},
+    "DEPF": {"ALLOCATOR": "posted_first_fit"},  # MKT0's route choice, DEP's value test (development seeds)
     "FED0": {"FEDERATION": "off"},
     "LED0": {"RESERVATION_LEDGER": "off"},
     "GOV0": {"GOVERNANCE": "off"},
@@ -1629,7 +1630,7 @@ CONFIG_MAP = {
     # --- v2 arms on the DomainBroker (V4c): brokers E1, E2, C; one generator per edge ---
     **{name: {"placement": "v2", "governance": "all", "v2": True, "arm": arm}
        for name, arm in (("DEP", "DEP"), ("EXA", "EXA"), ("CBBA", "CBBA"), ("HBA", "HBA"),
-                         ("SL2", "SL2"), ("MKT0", "MKT0"), ("FED0", "FED0"), ("LED0", "LED0"),
+                         ("SL2", "SL2"), ("MKT0", "MKT0"), ("DEPF", "DEPF"), ("FED0", "FED0"), ("LED0", "LED0"),
                          ("GOV0", "GOV0"), ("PX0", "PX0"))},
     # --- Market/allocation strategies ---
     "oracle-global":   {"placement": "oracle",        "governance": "all"},
@@ -1652,7 +1653,8 @@ CONFIG_MAP = {
 
 MATRIX_SUBDIR = "v2"
 #: Matrix arm -> CONFIG_MAP name.
-MATRIX_CONFIG = {**{a: a for a in ("DEP", "EXA", "CBBA", "HBA", "SL2", "MKT0", "FED0", "LED0", "GOV0", "PX0")},
+MATRIX_CONFIG = {**{a: a for a in ("DEP", "EXA", "CBBA", "HBA", "SL2", "MKT0", "DEPF", "FED0", "LED0", "GOV0",
+                                         "PX0")},
                  "B1": "B1-v2", "RR": "rr-global", "B1C": "B1-continuous"}
 #: Matrix arms on vm1's v1 broker (oracle mode), fed by the v2 edge generators (gate V-9).
 CENTRALISED = ("B1", "RR", "B1C")

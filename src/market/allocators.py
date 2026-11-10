@@ -124,3 +124,17 @@ class CapacityFirstFitAllocator:
         room = lambda r: all(view.counts.get(b, 0) > 0 for b in r.blocks)
         feasible = sorted((r for r in menu if room(r)), key=lambda r: r.edge != request.origin)
         return (feasible[0], None) if feasible else (None, _no_room(menu, uncapped, room))
+
+
+class PostedFirstFitAllocator(CapacityFirstFitAllocator):
+    """DEPF: MKT0's route (origin edge first among routes with room, else menu order), then DEP's value
+    test on that route only; prices are charged. Separates route choice by price from admission by price."""
+
+    priced = True
+
+    def choose(self, request, menu: list[Route], view: EpochView,
+               uncapped: list[Route] = ()) -> tuple[Route | None, str | None]:
+        route, why = super().choose(request, menu, view, uncapped)
+        if route is not None and route_price(route, view.prices) > request.value:
+            return None, "priced_out"
+        return route, why

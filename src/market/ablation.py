@@ -3,6 +3,7 @@
 | Arm  | Flag                       | Behaviour (where)                                                  |
 |------|----------------------------|--------------------------------------------------------------------|
 | MKT0 | ``ALLOCATOR=capacity_first_fit`` | ``CapacityFirstFitAllocator`` (allocators)                   |
+| DEPF | ``ALLOCATOR=posted_first_fit`` | ``PostedFirstFitAllocator``: MKT0's route, DEP's value test (allocators) |
 | FED0 | ``FEDERATION=off``         | origin-route menus; C at its logged reserve price (admission)      |
 | LED0 | ``RESERVATION_LEDGER=off`` | no hold, no within-epoch decrement (``DomainHost.reserve``)        |
 | GOV0 | ``GOVERNANCE=off``         | caps off the menus; would-be violations counted (admission)        |
@@ -27,7 +28,7 @@ from dataclasses import dataclass, fields
 from typing import Mapping
 
 _VALUES = {
-    "allocator": ("posted", "exact", "capacity_first_fit", "cbba", "hormone"),
+    "allocator": ("posted", "exact", "capacity_first_fit", "posted_first_fit", "cbba", "hormone"),
     "federation": ("on", "off"),
     "reservation_ledger": ("on", "off"),
     "governance": ("on", "off"),
@@ -68,6 +69,7 @@ class Flags:
         return {f.name.upper(): getattr(self, f.name) for f in fields(self)}
 
     mkt0 = property(lambda self: self.allocator == "capacity_first_fit")
+    depf = property(lambda self: self.allocator == "posted_first_fit")
     fed0 = property(lambda self: self.federation == "off")
     led0 = property(lambda self: self.reservation_ledger == "off")
     gov0 = property(lambda self: self.governance == "off")
