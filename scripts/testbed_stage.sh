@@ -4,7 +4,9 @@
 # STAGE, in order: smoke, knee (and knee@DELTA, the one fixed-point rerun at the derived Delta, B1 only), kappa, tuning, pilot,
 # campaign (the right-sized testbed rows at --epoch-s, kappa.yaml and tuned.yaml, seeded order; also writes campaign.order.yaml),
 # scaleout (the E-S rows, each on its host VM, at their own Delta, kappa.yaml and tuned.yaml, each shape at rho x its
-# lambda*_shape per edge from deploy/scaleout_lambda.yaml; also writes scaleout.order.yaml).
+# lambda*_shape per edge from deploy/scaleout_lambda.yaml; also writes scaleout.order.yaml), strengthen (development
+# seeds, full length: DEP, MKT0 and DEPF at W0 rho 1.3, and over a kappa sweep at rho 1.5, at --epoch-s, kappa.yaml and
+# tuned.yaml).
 # Writes the stage's rows to $NPS_STAGE_DIR/STAGE.csv unless that file exists (default results/stages); the kappa
 # rows run at the driver's --epoch-s over $NPS_KAPPA_GRID (default 4 6 8 12 16 24); the tuning and pilot rows carry
 # the driver's explicit --kappa, else that of $NPS_KAPPA (default deploy/kappa.yaml, refused if missing), and the pilot's the tuned values of
@@ -40,7 +42,7 @@ case $stage in
     knee@*) matrix=(--stage knee --knee-delta "${stage#*@}") ;;
     kappa) matrix=(--stage kappa --epoch-s "$(argval --epoch-s "$@")" ${NPS_KAPPA_GRID:+--kappa-grid $NPS_KAPPA_GRID}) ;;
     scaleout) matrix=(--stage scaleout --tuned "${NPS_TUNED:-$root/deploy/tuned.yaml}" "${kappa_file[@]}") ;;
-    pilot|campaign) matrix=(--stage "$stage" --epoch-s "$(argval --epoch-s "$@")" --tuned "${NPS_TUNED:-$root/deploy/tuned.yaml}" "${kappa_file[@]}") ;;
+    pilot|campaign|strengthen) matrix=(--stage "$stage" --epoch-s "$(argval --epoch-s "$@")" --tuned "${NPS_TUNED:-$root/deploy/tuned.yaml}" "${kappa_file[@]}") ;;
     *) matrix=(--stage "$stage") ;;
 esac
 if [ ! -f "$csv" ]; then

@@ -3,6 +3,8 @@ development seeds only, each runnable by the runner as specified, each emitted a
 
 from __future__ import annotations
 
+from itertools import product
+
 import pytest
 
 from scripts import experiment_matrix_v2 as mx
@@ -176,6 +178,58 @@ def test_campaign_refuses_development_and_tuning_seeds():
         with pytest.raises(ValueError, match="seed"):
             mx.check_campaign_seeds(ok[:3] + [{**ok[3], "seed": seed}])
 
+
+
+# ------------------------------------------------------------------ strengthen (development seeds, full length)
+
+
+def test_strengthen_is_the_route_split_and_the_kappa_sweep_on_development_seeds():
+    rows = mx.build_stage("strengthen", delta=1.5, kappa=4.0)
+    assert len(rows) == 9 + 27 and len({r["run_id"] for r in rows}) == len(rows)
+    assert {r["seed"] for r in rows} == set(mx.DEVELOPMENT_SEEDS) and {r["seed_role"] for r in rows} == {"development"}
+    assert {(r["experiment"], r["ledger_rows"], r["delta"], r["deadline"], r["workload"]) for r in rows} == {
+        ("STR", "", 1.5, "tight", "W0")}
+    assert {(r["minutes"], r["warmup_s"], r["measurement_s"]) for r in rows} == {(mx.RUN_MIN, 240, 600)}
+    split, sweep = [r for r in rows if r["rho"] == 1.3], [r for r in rows if r["rho"] == 1.5]
+    assert sorted((r["arm"], r["seed"]) for r in split) == sorted(product(("DEP", "MKT0", "DEPF"), (1, 2, 3)))
+    assert {r["kappa"] for r in split} == {4.0}  # the campaign's kappa
+    assert sorted((r["arm"], r["kappa"], r["seed"]) for r in sweep) == sorted(
+        product(("DEP", "MKT0", "DEPF"), (1.0, 2.0, 4.0), (1, 2, 3)))
+    ids = {r["run_id"] for r in rows}
+    assert {"STR_DEPF_W0-rho1.3_tight_seed-1", "STR_DEP_W0-rho1.5_tight_k2_seed-1",
+            "STR_MKT0_W0-rho1.5_tight_k4_seed-3"} <= ids
+    assert all("route split" in r["hypothesis"] for r in split) and all("kappa sweep" in r["hypothesis"] for r in sweep)
+    assert all(m.matrix_refusal(r) is None for r in rows)
+    assert m.ARMS["DEPF"] == {"ALLOCATOR": "posted_first_fit"} and m.MATRIX_CONFIG["DEPF"] == "DEPF"
+    from src.market.ablation import Flags
+    assert Flags.from_env(m.ARMS["DEPF"]).depf
+
+
+def test_strengthen_needs_the_campaign_kappa_and_refuses_evaluation_and_tuning_seeds():
+    with pytest.raises(ValueError, match="kappa"):
+        mx.build_stage("strengthen", delta=1.5)
+    ok = mx.build_stage("strengthen", delta=1.5, kappa=4.0)
+    mx.check_development_seeds(ok)
+    for seed in (mx.EVALUATION_SEEDS[0], mx.EVALUATION_SEEDS[-1], *mx.TUNING_SEEDS):
+        with pytest.raises(ValueError, match="seed"):
+            mx.check_development_seeds(ok[:3] + [{**ok[3], "seed": seed}])
+
+
+def test_cli_builds_strengthen_at_the_drivers_delta_keeping_the_sweeps_own_kappas(tmp_path):
+    (tmp_path / "k.yaml").write_text("kappa: 4.0\n")
+    out = tmp_path / "strengthen.csv"
+    args = ["--stage", "strengthen", "--kappa-file", str(tmp_path / "k.yaml"), "--out", str(out)]
+    with pytest.raises(SystemExit):
+        mx.main(args)  # Delta is the operator's, never defaulted
+    mx.main(args + ["--epoch-s", "1.5"])
+    assert mx.read_matrix(out) == mx.build_stage("strengthen", delta=1.5, kappa=4.0)
+    assert sorted({r["kappa"] for r in mx.read_matrix(out)}) == [1.0, 2.0, 4.0]
+
+
+def test_apply_kappa_keeps_a_rows_own_kappa():
+    rows = mx.build_stage("strengthen", delta=1.5, kappa=4.0)
+    assert mx.apply_kappa(rows, 6.0) == rows
+    assert {r["kappa"] for r in mx.apply_kappa(mx.build_stage("pilot"), 6.0)} == {6.0}
 
 def test_tuned_values_fill_only_what_a_row_does_not_set():
     rows = mx.build_campaign(delta=1.5)

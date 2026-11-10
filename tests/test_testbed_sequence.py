@@ -479,6 +479,38 @@ def test_campaign_rows_must_be_tuned_evaluation_rows_at_the_drivers_delta():
         ts.check_stage_rows("campaign", tuned[:1] + [{**tuned[1], "seed": 2}], epoch_s=1.5)
 
 
+
+def test_strengthen_rows_must_be_tuned_development_rows_at_the_drivers_delta():
+    rows = mx.build_stage("strengthen", delta=1.5, kappa=4.0)
+    with pytest.raises(SystemExit, match="tuned"):
+        ts.check_stage_rows("strengthen", rows, epoch_s=1.5)
+    tuned = mx.apply_tuned(rows, {"posted_cap": 20.0, "posted_onset": 0.0, "cbba_parallelism": 64.0})
+    ts.check_stage_rows("strengthen", tuned, epoch_s=1.5)
+    with pytest.raises(SystemExit, match="Delta"):
+        ts.check_stage_rows("strengthen", tuned, epoch_s=2.0)
+    for seed in (101, 11):
+        with pytest.raises(SystemExit, match="seed"):
+            ts.check_stage_rows("strengthen", tuned[:1] + [{**tuned[1], "seed": seed}], epoch_s=1.5)
+
+
+def test_stage_wrapper_builds_strengthen_with_kappa_yaml_tuned_and_the_drivers_delta(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    (tmp_path / "tuned.yaml").write_text("posted_cap: 20.0\nposted_onset: 0.0\ncbba_parallelism: 64.0\n")
+    (tmp_path / "kappa.yaml").write_text("kappa: 4.0\n")
+    env = {**os.environ, "PYTHON": sys.executable, "NPS_LOG_DIR": str(tmp_path), "NPS_STAGE_DIR": str(tmp_path),
+           "NPS_TUNED": str(tmp_path / "tuned.yaml"), "NPS_KAPPA": str(tmp_path / "kappa.yaml")}
+    cmd = ["bash", str(ts.ROOT / "scripts" / "testbed_stage.sh"), "strengthen", "--select",
+           "run_id == 'STR_DEPF_W0-rho1.3_tight_seed-1'",
+           "--lam-star", "6.98", "--epoch-s", "1.5", "--tokens-per-demand", "3615", "--dry-run"]
+    out = subprocess.run(cmd, cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
+    rows = mx.read_matrix(tmp_path / "strengthen.csv")
+    assert len(rows) == 36 and {(r["delta"], r["cap"], r["parallelism"]) for r in rows} == {(1.5, 20.0, 64.0)}
+    assert sorted({r["kappa"] for r in rows}) == [1.0, 2.0, 4.0] and "1/1 start" in out.stdout
+
 def test_campaign_analysis_counts_completed_and_passing_runs_per_cell_and_hours_left(tmp_path):
     rows = [r for r in mx.build_campaign(delta=1.5) if r["experiment"] == "E-A" and r["arm"] == "DEP"
             and r["workload"] == "W0" and r["rho"] == 1.3]

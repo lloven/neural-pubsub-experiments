@@ -14,6 +14,8 @@ SL2 on W0 only and outside the proved region; HBA also in the scale-out; E-S ove
     python -m scripts.experiment_matrix_v2 --stage kappa --epoch-s 1.5 --out kappa.csv   # --kappa-grid 4 6 8 12 16 24
     python -m scripts.experiment_matrix_v2 --stage campaign --epoch-s 1.5 --tuned deploy/tuned.yaml \\
         --kappa-file deploy/kappa.yaml --out campaign.csv     # also writes campaign.order.yaml
+    python -m scripts.experiment_matrix_v2 --stage strengthen --epoch-s 1.5 --tuned deploy/tuned.yaml \\
+        --kappa-file deploy/kappa.yaml --out strengthen.csv
 """
 
 from __future__ import annotations
@@ -261,6 +263,14 @@ KAPPA_TARGET = 0.02
 KAPPA_RHO = 0.8
 
 
+#: Strengthening rows (development seeds, full length): DEPF (DEP's value test on MKT0's route) against DEP and MKT0
+#: at W0 rho 1.3 splits route choice by price from admission by price; the same arms at rho 1.5 over a kappa sweep
+#: that includes the campaign's kappa (every other row carries that one).
+STRENGTHEN_ARMS = ("DEP", "MKT0", "DEPF")
+STRENGTHEN_KAPPAS = (1.0, 2.0)  # plus the campaign's
+STRENGTHEN_SPLIT_RHO, STRENGTHEN_SWEEP_RHO = 1.3, 1.5
+
+
 def _timed(row: dict, warmup_s: int, measurement_s: int, tag: str) -> dict:
     """A smoke row at its own length; the tag keeps quick and extended run ids apart."""
     parts = row["run_id"].split("_")
@@ -268,9 +278,24 @@ def _timed(row: dict, warmup_s: int, measurement_s: int, tag: str) -> dict:
                      "measurement_s": measurement_s, "minutes": round((warmup_s + measurement_s) / 60 + 0.4, 4)})
 
 
-def build_stage(stage: str, delta: float = TESTBED_DELTA, kappas=KAPPA_GRID) -> list[dict]:
-    """The rows of one pre-campaign stage (smoke, knee, kappa or pilot), development seeds only. ``delta`` (knee, kappa and pilot): the stage's Delta, with its own run ids (the knee rerun at a Delta other than 2 s is B1 only); ``kappas`` (kappa only): the grid, one row per value."""
+def build_stage(stage: str, delta: float = TESTBED_DELTA, kappas=KAPPA_GRID, kappa: float | None = None) -> list[dict]:
+    """The rows of one pre-campaign stage (smoke, knee, kappa, pilot or strengthen), development seeds only. ``delta`` (knee, kappa, pilot and strengthen): the stage's Delta, with its own run ids (the knee rerun at a Delta other than 2 s is B1 only); ``kappas`` (kappa only): the grid, one row per value; ``kappa`` (strengthen only, required): the campaign's kappa."""
     dev = {"seed_role": "development", "ledger": ""}
+    if stage == "strengthen":
+        if kappa is None:
+            raise ValueError("the strengthen stage needs the campaign's kappa")
+        common = {"delta": delta, **dev}
+        rows = [_row("STR", arm, seed, rho=STRENGTHEN_SPLIT_RHO, kappa=float(kappa), hypothesis="route split: DEP "
+                     "admission by price with MKT0's route choice (DEPF) against DEP and MKT0", **common)
+                for arm, seed in product(STRENGTHEN_ARMS, DEVELOPMENT_SEEDS)]
+        sweep = sorted({*STRENGTHEN_KAPPAS, float(kappa)})
+        rows += [{**_row("STR", arm, seed, rho=STRENGTHEN_SWEEP_RHO, kappa=k, hypothesis=f"kappa sweep at rho "
+                         f"{STRENGTHEN_SWEEP_RHO:g}: does any kappa make priced admission beat capacity-only admission",
+                         **common),
+                  "run_id": f"STR_{arm}_W0-rho{STRENGTHEN_SWEEP_RHO:g}_tight_k{k:g}_seed-{seed}"}
+                 for arm, k, seed in product(STRENGTHEN_ARMS, sweep, DEVELOPMENT_SEEDS)]
+        check_development_seeds(rows)
+        return rows
     if stage == "kappa":
         seed = DEVELOPMENT_SEEDS[0]
         return [{**_row("KAPPA", "DEP", seed, rho=KAPPA_RHO, short=True, delta=delta, kappa=float(k),
@@ -304,6 +329,12 @@ def check_campaign_seeds(rows) -> None:
     bad = sorted({r["seed"] for r in rows} & set(DEVELOPMENT_SEEDS + TUNING_SEEDS))
     if bad:
         raise ValueError(f"campaign rows on development or tuning seeds {bad}: refused")
+
+
+def check_development_seeds(rows) -> None:
+    bad = sorted({r["seed"] for r in rows} & set(EVALUATION_SEEDS + TUNING_SEEDS))
+    if bad:
+        raise ValueError(f"development rows on evaluation or tuning seeds {bad}: refused")
 
 
 def build_campaign(delta: float, order_seed: int = CAMPAIGN_ORDER_SEED) -> list[dict]:
@@ -354,8 +385,9 @@ def load_kappa(path) -> float:
 
 
 def apply_kappa(rows: list[dict], kappa: float) -> list[dict]:
-    """Every row carries *kappa* (run ids unchanged); the runner uses a row's own kappa over its --kappa."""
-    return [{**r, "kappa": float(kappa)} for r in rows]
+    """Every row without its own kappa carries *kappa* (run ids unchanged); the runner uses a row's own kappa over
+    its --kappa."""
+    return [r if r["kappa"] is not None else {**r, "kappa": float(kappa)} for r in rows]
 
 
 def summary(rows: list[dict]) -> dict:
@@ -403,22 +435,22 @@ def main(argv=None) -> None:
     ap.add_argument("--variant", default="right-sized", choices=["right-sized", "full", "minimal-smoke"])
     ap.add_argument("--tuning", action="store_true", help="emit only the tuning cells (refuses evaluation seeds)")
     ap.add_argument("--seeds", type=int, nargs="+", default=None, help="tuning seeds (default TUNING_SEEDS)")
-    ap.add_argument("--stage", choices=["smoke", "knee", "kappa", "pilot", "campaign", "scaleout"],
+    ap.add_argument("--stage", choices=["smoke", "knee", "kappa", "pilot", "campaign", "scaleout", "strengthen"],
                     help="emit one stage's rows")
     ap.add_argument("--knee-delta", type=float, default=TESTBED_DELTA, help="knee rows at this Delta (fixed-point rerun)")
     ap.add_argument("--epoch-s", type=float, default=None, help="the Delta the rows run at: required for the kappa stage; the label of the tuning and pilot rows")
     ap.add_argument("--kappa-grid", type=float, nargs="+", default=list(KAPPA_GRID), help="kappa stage: the grid")
     ap.add_argument("--kappa", type=float, default=None,
-                    help="tuning, pilot and campaign rows: this kappa, not --kappa-file's")
+                    help="tuning, pilot, campaign and strengthen rows: this kappa, not --kappa-file's")
     ap.add_argument("--kappa-file", type=Path, default=Path(__file__).resolve().parents[1] / "deploy" / "kappa.yaml",
-                    help="tuning, pilot and campaign rows: deploy/kappa.yaml from analyze --stage kappa")
+                    help="tuning, pilot, campaign and strengthen rows: deploy/kappa.yaml from analyze --stage kappa")
     ap.add_argument("--tuned", type=Path, default=None, help="deploy/tuned.yaml: fill the tuned values into the rows")
     ap.add_argument("--order-seed", type=int, default=CAMPAIGN_ORDER_SEED, help="campaign: the run-order seed")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args(argv)
     if a.seeds and not a.tuning:
         ap.error("--seeds applies to --tuning only; evaluation seeds are fixed")
-    calibrated = a.tuning or a.stage in ("pilot", "campaign", "scaleout") or (not a.stage and a.variant != "minimal-smoke")  # campaign rows too
+    calibrated = a.tuning or a.stage in ("pilot", "campaign", "scaleout", "strengthen") or (not a.stage and a.variant != "minimal-smoke")  # campaign rows too
     if a.kappa is not None and not calibrated:
         ap.error("--kappa applies to the tuning, pilot and campaign rows only")
     kappa = None
@@ -430,12 +462,12 @@ def main(argv=None) -> None:
         else:
             ap.error(f"{a.kappa_file} missing: run and analyze the kappa stage, or pass --kappa explicitly")
     if a.stage:
-        if a.stage in ("kappa", "campaign") and a.epoch_s is None:
+        if a.stage in ("kappa", "campaign", "strengthen") and a.epoch_s is None:
             ap.error(f"--stage {a.stage} needs --epoch-s (the Delta the stage runs at)")
         if a.stage in ("campaign", "scaleout") and not a.tuned:
             ap.error(f"--stage {a.stage} needs --tuned (deploy/tuned.yaml)")
         kw = {"knee": {"delta": a.knee_delta}, "kappa": {"delta": a.epoch_s, "kappas": tuple(a.kappa_grid)},
-              "pilot": {"delta": a.epoch_s or TESTBED_DELTA}}
+              "pilot": {"delta": a.epoch_s or TESTBED_DELTA}, "strengthen": {"delta": a.epoch_s, "kappa": kappa}}
         if a.stage == "scaleout":
             from scripts.scaleout import stage as es
             rows = es.build(a.order_seed)
