@@ -193,11 +193,13 @@ def summarize(run_dir, metrics: dict, *, t_measure: float, epoch_t0: float, epoc
 
 
 #: Arms whose design breaks a gate's premise: there the gate counts the arm's effect (reported, not a failure).
-MEASURED_GATES = {"LED0": ("V-1", "V-6")}  # no hold, no within-epoch decrement: over-commitment is LED0's finding
+#: With the reservation ledger off (LED0, DEPF-LED0) there is no hold and no within-epoch decrement: V-1 and V-6 count
+#: the over-commitment, which is the arm's finding. Read from the flags as the replay does; the arm name for rows without.
+MEASURED_GATES = {"LED0": ("V-1", "V-6")}
 
 
-def gates_ok(row: dict) -> bool:
-    skip = MEASURED_GATES.get(row["arm"], ())
+def gates_ok(row: dict, flags: dict | None = None) -> bool:
+    skip = MEASURED_GATES["LED0"] if (flags or {}).get("RESERVATION_LEDGER") == "off" else MEASURED_GATES.get(row["arm"], ())
     return row["inference_gate"] == "pass" and all(row[g] in (0, "n/a") for g in ("V-1", "V-2", "V-6") if g not in skip)
 
 

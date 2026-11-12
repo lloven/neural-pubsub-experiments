@@ -408,7 +408,7 @@ def gate_run(run_dir) -> dict:
         row["V-2"] = "n/a"
     if not replay_applies(arm):  # not replayed: its measured epochs are its tick lines' (as the local smoke)
         row.update({"V-1": "n/a", "V-2": "n/a", "V-6": "n/a", "epochs": measured_epochs(recs, row["k0"])})
-    if not gates_ok(row):
+    if not gates_ok(row, flags):
         fail.append("replay or inference gate: " + ", ".join(f"{g} {row[g]}" for g in ("V-1", "V-2", "V-6")
                                                              if row[g] not in (0, "n/a")) + f" {row['inference_gate']}")
     fail += fault_failures(flags, run_dir)

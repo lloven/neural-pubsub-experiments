@@ -165,6 +165,14 @@ def test_led0_overcommitment_is_its_measurement_not_a_smoke_failure():
     assert not ls.gates_ok({**row, "arm": "LED0", "V-2": 1}) and not ls.gates_ok({**row, "arm": "LED0", "inference_gate": "FAIL x"})
 
 
+def test_ledger_off_is_read_from_the_flags_so_a_composed_ablation_arm_is_measured_too():
+    """DEPF-LED0 (DEPF with the ledger off) over-commits like LED0; the replay keys it on RESERVATION_LEDGER, so do the gates."""
+    row = {"V-1": 296, "V-2": 0, "V-6": 307, "inference_gate": "pass", "arm": "DEPF-LED0"}
+    assert ls.gates_ok(row, {"RESERVATION_LEDGER": "off"})
+    assert not ls.gates_ok(row, {"RESERVATION_LEDGER": "on"}) and not ls.gates_ok(row)
+    assert not ls.gates_ok({**row, "V-2": 1}, {"RESERVATION_LEDGER": "off"})
+
+
 @pytest.mark.parametrize("arm,mode", [("B1", "b1_v2"), ("RR", "rr_global")])
 def test_centralised_arms_are_vm1s_v1_broker_fed_by_both_generators(tmp_path, arm, mode):
     """B1-v2 and rr-global (V-9): one v1 broker on vm1 (oracle mode, every worker registers there) logging its
