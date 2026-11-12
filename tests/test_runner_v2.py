@@ -528,3 +528,41 @@ def test_the_fault_fires_fault_at_s_into_the_measurement_window_and_is_recorded(
     assert fired and fired[0] >= t0 + 0.2 + 0.25 - 0.01
     rec = json.loads((tmp_path / "v2" / "r" / "faults.json").read_text())
     assert rec["t_window"] == t0 + 0.2 and rec["fault_at_s"] == 0.25 and rec["fault_s"] == 0.5
+
+
+#: The E-B ablations composed on DEPF: ALLOCATOR=posted_first_fit plus one switch, and the component it moves.
+DEPF_ABLATIONS = {"DEPF-GOV0": ({"GOVERNANCE": "off"}, "gov0", {"menus"}),
+                  "DEPF-PX0": ({"PRICES": "fixed"}, "px0", {"prices", "view_prices"}),
+                  "DEPF-LED0": ({"RESERVATION_LEDGER": "off"}, "led0", {"ledger"}),
+                  "DEPF-FED0": ({"FEDERATION": "off"}, "fed0", {"menus", "view_prices"})}
+
+
+@pytest.mark.parametrize("arm", sorted(DEPF_ABLATIONS))
+def test_depf_ablation_arms_reach_the_broker_with_both_the_allocator_and_the_switch(arm, tmp_path, monkeypatch, n_w):
+    from src.market.ablation import Flags
+    from src.market.allocators import PostedFirstFitAllocator
+    from tests.test_ablation_switches import _components, hosts_with, offered, view_of
+    from tests.test_route_admission import CAP
+
+    switch, prop, moved = DEPF_ABLATIONS[arm]
+    assert m.ARMS[arm] == {"ALLOCATOR": "posted_first_fit", **switch} and m.MATRIX_CONFIG[arm] == arm
+    assert m.CONFIG_MAP[arm] == {"placement": "v2", "governance": "all", "v2": True, "arm": arm}
+    flags_json, env = _flags_of_run(tmp_path, monkeypatch, None, arm=arm)  # runner -> every broker's env, flags.json
+    for k, v in m.ARMS[arm].items():
+        assert flags_json[k] == env[k] == v, k
+    flags = Flags.from_env(env)  # what the DomainBroker's DomainConfig reads from that env
+    assert flags.depf and getattr(flags, prop) and not flags.mkt0
+    assert [p for p in ("fed0", "led0", "gov0", "px0") if getattr(flags, p)] == [prop]
+    used = []
+    choose = PostedFirstFitAllocator.choose
+    monkeypatch.setattr(PostedFirstFitAllocator, "choose",
+                        lambda self, *a, **k: used.append(type(self)) or choose(self, *a, **k))
+    base = hosts_with(cap={**CAP, "vm3": 3.0, "vm4": 3.0})
+    for r in (offered("w1"), offered("w2", origin="E2")):  # never released: congestion at tick 1
+        base[r.origin].admit(r, view_of(base), base)
+    used.clear()
+    ref = _components(Flags(allocator="posted_first_fit"), base)  # DEPF alone
+    got = _components(flags, base)
+    assert used and set(used) == {PostedFirstFitAllocator}  # the allocator: DEPF's on every admission
+    changed = {k for k in ref if got[k] != ref[k]}
+    assert moved <= changed <= moved | {"rule"}, changed  # the switch: its own component on top of DEPF
