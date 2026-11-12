@@ -19,6 +19,14 @@ Writes, into ``--out``:
   ``netem delay r_v`` (NET_ADMIN, iproute2 in the platform image), traffic inside a domain is not delayed.
   The worktree's ``src`` and ``scripts`` are mounted read-only, so no image rebuild is needed.
 
+With ``--split-rtt-ms b`` the same deploy directory serves two hosts (``scripts.scaleout.stage``, two-host split):
+each service is labelled ``nps.part`` (``stage.split_parts``: a cloud and its edges on one host) and each host
+starts its own part. The network keeps its subnet and every fixed address; its bridge gets a fixed name, so the
+stage can join the two hosts' bridges into one layer-2 segment with a VXLAN link, and an MTU that fits the encapsulation.
+The gateway is ``10.77.0.${NPS_GW}``, one per host, outside every node's /24. Toward a /24 on the other host a
+container delays by r_v - b/2 instead of r_v (its own band, 1:2), so with the measured base RTT b of the wire the
+round trip stays r_u + r_v, the value wan.yaml records; every other rule is the single-host one.
+
 The generators' ``LAM_STAR`` is the total offered rate; scale it with the number of edges to hold per-edge load.
 
     python -m scripts.scaleout.gen_topology --clouds 2 --edges-per-cloud 3 --bench deploy/local/capacity/vm1.json \
@@ -67,22 +75,36 @@ def _vm_index(vm: str) -> int:
     return int(vm[2:])
 
 
-def _netem(i: int, delay_ms: float) -> str:
-    """prio root, own /24 to the undelayed band 1:1, the rest of 10.77/16 to ``netem delay`` in band 1:3."""
+def _netem(i: int, delay_ms: float, cross: tuple[float, list[int]] | None = None) -> str:
+    """prio root, own /24 to the undelayed band 1:1, the rest of 10.77/16 to ``netem delay`` in band 1:3; with
+    *cross* (delay, other host's node indices), those /24s to ``netem delay`` in band 1:2."""
     dev = "eth0"
-    return (f"tc qdisc add dev {dev} root handle 1: prio bands 3 priomap {' '.join(['0'] * 16)} && "
-            f"tc qdisc add dev {dev} parent 1:3 handle 30: netem delay {delay_ms:g}ms && "
-            f"tc filter add dev {dev} parent 1: protocol ip prio 1 u32 match ip dst 10.77.{i}.0/24 flowid 1:1 && "
-            f"tc filter add dev {dev} parent 1: protocol ip prio 2 u32 match ip dst 10.77.0.0/16 flowid 1:3")
+    s = (f"tc qdisc add dev {dev} root handle 1: prio bands 3 priomap {' '.join(['0'] * 16)} && "
+         f"tc qdisc add dev {dev} parent 1:3 handle 30: netem delay {delay_ms:g}ms && "
+         f"tc filter add dev {dev} parent 1: protocol ip prio 1 u32 match ip dst 10.77.{i}.0/24 flowid 1:1 && "
+         f"tc filter add dev {dev} parent 1: protocol ip prio 2 u32 match ip dst 10.77.0.0/16 flowid 1:3")
+    if cross:
+        s += f" && tc qdisc add dev {dev} parent 1:2 handle 20: netem delay {cross[0]:g}ms" + "".join(
+            f" && tc filter add dev {dev} parent 1: protocol ip prio 1 u32 match ip dst 10.77.{j}.0/24 flowid 1:2"
+            for j in cross[1])
+    return s
 
 
-def _service(role: str, vm: str, host: int, delay_ms: float, cmd: list[str], env: dict, depends=(), cpuset=None) -> dict:
+def _service(role: str, vm: str, host: int, delay_ms: float, cmd: list[str], env: dict, depends=(), cpuset=None,
+             split=None) -> dict:
     i = _vm_index(vm)
-    s = {"image": "neural-pubsub:latest", "labels": {"nps.role": role, "nps.vm": vm}, "cap_add": ["NET_ADMIN"],
+    labels = {"nps.role": role, "nps.vm": vm}
+    cross = None
+    if split:  # (base RTT b, [part of each VM's nodes]): toward the other host, r_v - b/2
+        base, parts = split
+        p = next(n for n, vms in enumerate(parts) if vm in vms)
+        labels["nps.part"] = str(p)
+        cross = (round(delay_ms - base / 2, 6), [_vm_index(v) for q, vms in enumerate(parts) if q != p for v in vms])
+    s = {"image": "neural-pubsub:latest", "labels": labels, "cap_add": ["NET_ADMIN"],
          "volumes": [f"{REPO / 'src'}:/app/src:ro", f"{REPO / 'scripts'}:/app/scripts:ro", "./:/app/deploy:ro",
                      f"{REPO / 'results'}:/results"],
          "networks": {"emu": {"ipv4_address": f"10.77.{i}.{host}"}},
-         "entrypoint": ["sh", "-c", f"{_netem(i, delay_ms)} && exec python3 " + " ".join(cmd)],
+         "entrypoint": ["sh", "-c", f"{_netem(i, delay_ms, cross)} && exec python3 " + " ".join(cmd)],
          "environment": {"PYTHONUNBUFFERED": "1", "EPOCH_S": "${EPOCH_S:-2.0}", "EPOCH_T0": "${EPOCH_T0:-0.0}",
                          "WORKER_INFERENCE_TOKENS_PER_DEMAND": "${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}",
                          "WORKER_LIGHT_MS_PER_DEMAND": "${WORKER_LIGHT_MS_PER_DEMAND:-100.0}", **env}}
@@ -95,8 +117,19 @@ def _service(role: str, vm: str, host: int, delay_ms: float, cmd: list[str], env
     return s
 
 
-def compose(topo: Topology, delay_ms: dict[str, float], n_w: int, p_star: int, cpuset: str | None = None) -> dict:
+def compose(topo: Topology, delay_ms: dict[str, float], n_w: int, p_star: int, cpuset: str | None = None,
+            split_rtt_ms: float | None = None) -> dict:
     node_vm = {n: e.vm for n, e in topo.edges.items()} | {n: c.broker_vm for n, c in topo.clouds.items()}
+    split, net = None, {"ipam": {"config": [{"subnet": "10.77.0.0/16"}]}}
+    if split_rtt_ms is not None:
+        from scripts.scaleout.stage import SPLIT_BRIDGE, SPLIT_MTU, split_parts
+
+        if split_rtt_ms / 2 > min(delay_ms.values()):
+            raise ValueError(f"base RTT {split_rtt_ms:g} ms: half of it exceeds the smallest one-way delay")
+        split = (split_rtt_ms, split_parts(len(topo.clouds), len(topo.edges) // len(topo.clouds)))
+        net = {"driver_opts": {"com.docker.network.bridge.name": SPLIT_BRIDGE,
+                               "com.docker.network.driver.mtu": str(SPLIT_MTU)},
+               "ipam": {"config": [{"subnet": "10.77.0.0/16", "gateway": "10.77.0.${NPS_GW:-1}"}]}}
     broker = {n: f"b-{n.lower()}" for n in node_vm}
     # every URL names a container's fixed address: under 16 brokers Docker's embedded DNS fails lookups mid-run
     ip = lambda vm, host: f"10.77.{_vm_index(vm)}.{host}"
@@ -108,11 +141,11 @@ def compose(topo: Topology, delay_ms: dict[str, float], n_w: int, p_star: int, c
         d = delay_ms[n]
         svcs[f"inf-{vm}"] = _service("inference", vm, 3, d, [
             "-m", "scripts.scaleout.sampler", f"--bench=deploy/capacity/{vm}.json", "--models=deploy/models.yaml",
-            f"--p={p_star}", "--host=0.0.0.0", "--port=18080"], {}, cpuset=cpuset)
+            f"--p={p_star}", "--host=0.0.0.0", "--port=18080"], {}, cpuset=cpuset, split=split)
         svcs[broker[n]] = _service("broker", vm, 2, d, [
             "-m", "src.broker.domain_broker", f"--vm={vm}", "--port=8080", "--address", *address,
             "--topology=deploy/topology.yaml", "--capacity-dir=deploy/capacity", "--models=deploy/models.yaml",
-            f"--run-dir={run_dir}", "--run-id=${RUN_ID:-emu}"], arm_env, cpuset=cpuset)
+            f"--run-dir={run_dir}", "--run-id=${RUN_ID:-emu}"], arm_env, cpuset=cpuset, split=split)
         for j in range(n_w):
             w = f"w-{vm}-{j}"
             svcs[w] = _service("worker", vm, 10 + j, d, [
@@ -122,7 +155,7 @@ def compose(topo: Topology, delay_ms: dict[str, float], n_w: int, p_star: int, c
                 "WORKER_INFERENCE_ENDPOINT": f"http://{ip(vm, 3)}:18080",
                 "WORKER_INFERENCE_MODEL_MAP": "deploy/models.yaml",
                 "WORKER_INFERENCE_SERVICE_CURVE": f"deploy/capacity/{vm}.json", **arm_env},
-                depends=(broker[n], f"inf-{vm}"), cpuset=cpuset)
+                depends=(broker[n], f"inf-{vm}"), cpuset=cpuset, split=split)
     for n, e in topo.edges.items():
         svcs[f"g-{n.lower()}"] = _service("generator", e.vm, 5, delay_ms[n], [
             "-m", "src.workload.edge_generator", f"--origin={n}", f"--broker-url=http://{ip(e.vm, 2)}:8080",
@@ -131,13 +164,12 @@ def compose(topo: Topology, delay_ms: dict[str, float], n_w: int, p_star: int, c
             "--duration=${DURATION_S:-}", "--t0=${T0:-}", "--epoch-t0=${EPOCH_T0:-}", "--epoch-s=${EPOCH_S:-2.0}",
             "--tokens-per-demand=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}",
             "--misreport=${MISREPORT:-none}", "--misreport-fraction=${MISREPORT_FRACTION:-0.2}",
-            "--deploy-dir=/app/deploy", f"--out-dir={run_dir}"], {}, depends=(broker[n],), cpuset=cpuset)
-    return {"name": "nps-emu", "services": svcs,
-            "networks": {"emu": {"ipam": {"config": [{"subnet": "10.77.0.0/16"}]}}}}
+            "--deploy-dir=/app/deploy", f"--out-dir={run_dir}"], {}, depends=(broker[n],), cpuset=cpuset, split=split)
+    return {"name": "nps-emu", "services": svcs, "networks": {"emu": net}}
 
 
 def generate(out, *, clouds: int, edges_per_cloud: int, bench, models, edge_delay_ms: float = 15.0,
-             cloud_delay_ms: float = 5.0, templates=tuple(TEMPLATES), cpuset: str | None = None) -> Topology:
+             cloud_delay_ms: float = 5.0, templates=tuple(TEMPLATES), cpuset: str | None = None, split_rtt_ms: float | None = None) -> Topology:
     out = Path(out)
     topo = nested_topology(clouds, edges_per_cloud)
     counts = export_counts(topo, templates)
@@ -158,7 +190,7 @@ def generate(out, *, clouds: int, edges_per_cloud: int, bench, models, edge_dela
     m = yaml.safe_load(Path(models).read_text())
     m["emulated"] = "pins only: the sampled-sleep servers load no model file"
     (out / "models.yaml").write_text(yaml.safe_dump(m, sort_keys=False))
-    c = compose(topo, delay, int(bench_doc.get("n_w", 1)), int(bench_doc["p_star"]), cpuset)
+    c = compose(topo, delay, int(bench_doc.get("n_w", 1)), int(bench_doc["p_star"]), cpuset, split_rtt_ms)
     (out / "docker-compose.yaml").write_text(head + yaml.safe_dump(c, sort_keys=False))
     return topo
 
@@ -172,11 +204,14 @@ def main(argv=None) -> None:
     ap.add_argument("--edge-delay-ms", type=float, default=15.0)
     ap.add_argument("--cloud-delay-ms", type=float, default=5.0)
     ap.add_argument("--cpuset", default=None, help="pin every container to these cores (a testbed VM: 1-<n-1>)")
+    ap.add_argument("--split-rtt-ms", type=float, default=None,
+                    help="two hosts (stage.split_parts) with this measured base RTT between them")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args(argv)
     try:
         topo = generate(a.out, clouds=a.clouds, edges_per_cloud=a.edges_per_cloud, bench=a.bench, models=a.models,
-                        edge_delay_ms=a.edge_delay_ms, cloud_delay_ms=a.cloud_delay_ms, cpuset=a.cpuset)
+                        edge_delay_ms=a.edge_delay_ms, cloud_delay_ms=a.cloud_delay_ms, cpuset=a.cpuset,
+                        split_rtt_ms=a.split_rtt_ms)
     except ValueError as e:
         ap.error(str(e))
     print(f"{len(topo.clouds) + len(topo.edges)} brokers -> {a.out}")

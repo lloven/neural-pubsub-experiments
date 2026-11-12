@@ -58,6 +58,9 @@ CORE_PER_NODE = 0.03        # assumed: the sampled-sleep server's HTTP and the p
 CORE_HEADROOM = 0.8         # the estimate must stay within 80% of the emulation cores
 STARVED = 0.8               # measured busy share of the emulation cores above this fails the run
 FED_TIMEOUT_S = 180
+#: Two-host split: the hosts' emulation bridges, joined by one VXLAN link, form one layer-2 segment 10.77.0.0/16; the
+#: containers' MTU leaves room for the 50-byte VXLAN header under a 1450-byte (OpenStack tenant) host MTU.
+SPLIT_BRIDGE, SPLIT_VXLAN, SPLIT_MTU, SPLIT_VNI, SPLIT_PORT = "nps-emu0", "nps-vx0", 1400, 77, 4789
 #: One line of compact JSON from a container's own endpoint (no published ports on the emulation network).
 _METRICS = "import json,urllib.request as u;print(json.dumps(json.loads(u.urlopen('http://127.0.0.1:{p}{path}',timeout=10).read())))"
 
@@ -120,6 +123,17 @@ def fits(k: int, mm: int, delta: float, edge_rate: float, host: str, n_w: int | 
     n_w = bench_n_w() if n_w is None else n_w
     return (cores_needed(k, mm, delta, edge_rate) <= CORE_HEADROOM * emulation_cores(host)
             and memory_gb(k, mm, n_w) <= HOSTS[host][1] - GB_RESERVED)
+
+
+def split_parts(k: int, mm: int) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The emulated VMs of each host of a split run: the first ceil(K/2) clouds with their edges, then the rest
+    (``gen_topology.nested_topology``'s numbering: cloud c on vm c, cloud c's edges on vm K + (c-1) M + 1..M)."""
+    def subtree(c: int) -> list[str]:
+        return [f"vm{c}"] + [f"vm{k + (c - 1) * mm + j}" for j in range(1, mm + 1)]
+
+    half = -(-k // 2)
+    return (tuple(v for c in range(1, half + 1) for v in subtree(c)),
+            tuple(v for c in range(half + 1, k + 1) for v in subtree(c)))
 
 
 # ---------------------------------------------------------------------------- per-shape load
