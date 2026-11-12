@@ -93,7 +93,7 @@ def check_stage_rows(stage: str, rows, epoch_s: float) -> None:
             raise SystemExit(str(e)) from None
     if stage == "scaleout":  # Delta is each row's own (the sweep); its host VM is in venue
         from scripts.scaleout.stage import HOSTS
-        if any(r["experiment"] != "E-S" or r["venue"] not in HOSTS for r in rows):
+        if any(r["experiment"] != "E-S" or not set(r["venue"].split("+")) <= set(HOSTS) for r in rows):
             raise SystemExit("scaleout rows must be E-S rows with their host VM in venue (build with --stage scaleout)")
 
 

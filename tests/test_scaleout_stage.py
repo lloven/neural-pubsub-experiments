@@ -19,6 +19,10 @@ from scripts.scaleout import gen_topology as gt
 from scripts.scaleout import stage as st
 
 TPD = 3615.0
+PAIR = "vm2+vm3"
+#: sha256 of the (run_id, venue) sequence of every row the split leaves on one host, as built before the split
+#: existed: their hosts and run order are unchanged.
+SINGLE_HOST_DIGEST = "70846fc58eedbe4bf50d2ba2c38c6c0c8c00ad8c1d83d4e83210eacc92b0ab62"
 
 
 @pytest.fixture(scope="module")
@@ -98,19 +102,56 @@ def test_driver_refuses_a_lambda_table_at_other_tokens_per_demand(rows, tmp_path
 def test_all_es_rows_each_on_one_host_with_shapes_whole_on_vm1(rows):
     es = [r for r in mx.build("right-sized") if r["experiment"] == "E-S"]
     assert len(rows) == len(es) == 840 and {r["run_id"] for r in rows} == {r["run_id"] for r in es}
-    assert {r["venue"] for r in rows} == set(st.HOSTS)
+    assert {r["venue"] for r in rows} == set(st.HOSTS) | {PAIR}
     on = {h: {(r["clouds"], r["edges_per_cloud"]) for r in rows if r["venue"] == h} for h in st.HOSTS}
     assert all(st.fits(k, mm, 0.5, 1.3 * st.lam_star(k, mm), "vm1") for k, mm in on["vm1"])
     assert not on["vm1"] & (on["vm2"] | on["vm3"] | on["vm4"])  # a shape on vm1 is on vm1 only
-    n = Counter(r["venue"] for r in rows)
-    assert max(n[h] for h in ("vm2", "vm3", "vm4")) - min(n[h] for h in ("vm2", "vm3", "vm4")) <= 1
+    n = Counter(r["venue"] for r in rows)  # the single-host deal (balanced) is unchanged: SINGLE_HOST_DIGEST
     assert n["vm1"] * mx.SHORT_MIN <= sum(r["minutes"] for r in rows) / len(st.HOSTS) + 1e-9
 
 
-def test_wall_clock_is_the_longest_queue(rows):
+def test_wall_clock_is_the_longest_chain_of_queues(rows):
+    """Single-host queues run in parallel; the pair's queue starts when both its hosts' own queues are done."""
     hours = st.queue_hours(rows)
     assert sum(hours.values()) == pytest.approx(840 * mx.SHORT_MIN / 60)
-    assert st.wall_clock_hours(rows) == max(hours.values()) == pytest.approx(240 * mx.SHORT_MIN / 60)
+    n = Counter(r["venue"] for r in rows)
+    assert (n["vm2"], n["vm3"], n["vm4"], n[PAIR]) == (208, 208, 224, 80)
+    assert st.wall_clock_hours(rows) == pytest.approx(max(hours["vm4"], max(hours["vm2"], hours["vm3"]) + hours[PAIR]))
+    assert st.wall_clock_hours(rows) == pytest.approx(288 * mx.SHORT_MIN / 60)
+    assert st.wall_clock_hours([r for r in rows if r["venue"] == PAIR]) == pytest.approx(80 * mx.SHORT_MIN / 60)
+
+
+def _b(r) -> int:
+    return r["clouds"] * (r["edges_per_cloud"] + 1)
+
+
+def test_split_rule_takes_exactly_the_16_broker_delta_1_rows(rows):
+    """A row is split when one 8-core host's Export burst at an epoch boundary, B (B - 1) pushes at
+    CORE_S_PER_EXPORT on its 7 emulation cores, outlasts the push timeout Delta / 4; split, each host carries half."""
+    split = [r for r in rows if st.needs_split(r["clouds"], r["edges_per_cloud"], r["delta"])]
+    assert {(_b(r), r["delta"]) for r in split} == {(16, 1.0)} and len(split) == 80
+    assert Counter(r["arm"] for r in split) == {"DEP": 20, "EXA": 20, "HBA": 20, "DEPF": 20}
+    assert all(r["venue"] == PAIR for r in split) and all(r["venue"] != PAIR for r in rows if r not in split)
+    assert st.export_burst_s(16, 7) == pytest.approx(0.0085 * 240 / 7) and st.export_burst_s(16, 7) > 1.0 / 4
+    assert st.export_burst_s(16, 7, parts=2) == pytest.approx(0.0085 * 120 / 7)
+    assert st.export_burst_s(16, 7, parts=2) < 1.0 / 4
+    assert all(st.export_burst_s(_b(r), 7) <= r["delta"] / 4 for r in rows if r not in split)
+
+
+def test_split_leaves_every_other_row_on_its_host_in_its_order(rows):
+    import hashlib
+
+    single = [(r["run_id"], r["venue"]) for r in rows if r["venue"] != PAIR]
+    assert hashlib.sha256(repr(single).encode()).hexdigest() == SINGLE_HOST_DIGEST
+    seeds = [r["seed"] for r in rows if r["venue"] == PAIR]
+    assert seeds == sorted(seeds)  # the pair's queue: seed blocks ascending too
+
+
+def test_a_pair_venue_fits_on_half_its_load_per_host():
+    lam = 1.3 * st.lam_star(2, 7)
+    assert st.cpuset(PAIR) == "1-7" and st.members(PAIR) == ["vm2", "vm3"] and st.members("vm4") == ["vm4"]
+    whole = st.cores_needed(2, 7, 1.0, lam)
+    assert st.fits(2, 7, 1.0, lam, PAIR) and whole / 2 <= st.CORE_HEADROOM * 7
 
 
 def test_scaleout_rows_are_evaluation_seeds_and_dev_or_tuning_seeds_are_refused(rows):
@@ -123,6 +164,9 @@ def test_scaleout_rows_are_evaluation_seeds_and_dev_or_tuning_seeds_are_refused(
         ts.check_stage_rows("scaleout", rows, epoch_s=None)
     with pytest.raises(SystemExit, match="host"):
         ts.check_stage_rows("scaleout", [{**tuned[0], "venue": "local"}], epoch_s=None)
+    ts.check_stage_rows("scaleout", [{**tuned[0], "venue": PAIR}], epoch_s=None)
+    with pytest.raises(SystemExit, match="host"):
+        ts.check_stage_rows("scaleout", [{**tuned[0], "venue": "vm2+local"}], epoch_s=None)
 
 
 def test_run_order_is_seeded_blocked_by_seed_per_host_and_reproducible(rows):
@@ -144,12 +188,14 @@ def test_matrix_cli_writes_the_stage_csv_and_its_order_file(tmp_path):
              "--kappa-file", str(tmp_path / "kappa.yaml"), "--out", str(out)])
     back = mx.read_matrix(out)
     assert len(back) == 840 and {r["kappa"] for r in back} == {4.0} and {r["cap"] for r in back} == {20.0}
-    assert {r["venue"] for r in back} == set(st.HOSTS)
+    assert {r["venue"] for r in back} == set(st.HOSTS) | {PAIR}
     order = yaml.safe_load((tmp_path / "scaleout.order.yaml").read_text())
     assert order["order_seed"] == mx.CAMPAIGN_ORDER_SEED and order["tokens_per_demand"] == TPD
     assert order["lam_star_per_edge"]["K1M2"] == pytest.approx(st.lam_star(1, 2))
     assert {r["lam_star"] for r in back if (r["clouds"], r["edges_per_cloud"]) == (4, 3)} == {st.lam_star(4, 3)}
-    assert sum(order["hosts"][h]["runs"] for h in st.HOSTS) == 840
+    assert sum(order["hosts"][h]["runs"] for h in [*st.HOSTS, PAIR]) == 840
+    assert order["hosts"][PAIR] == {"runs": 80, "hours": round(80 * mx.SHORT_MIN / 60, 2), "cpuset": "1-7",
+                                    "shapes": ["K2M7", "K4M3"], "at_risk": []}
 
 
 # ------------------------------------------------------------------ one run on one VM
@@ -447,3 +493,157 @@ def test_stage_wrapper_builds_the_scaleout_rows_and_forwards_a_dry_run(tmp_path)
     assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
     assert len(mx.read_matrix(tmp_path / "scaleout.csv")) == 840 and (tmp_path / "scaleout.order.yaml").exists()
     assert out.stdout.count("start E-S_DEP") == 7 and "EXIT 0" in (tmp_path / "scaleout.log").read_text()
+
+
+# ------------------------------------------------------------------ one split run on two VMs
+
+
+@pytest.fixture
+def split_remote(remote, monkeypatch):
+    """The fake VMs answer per host: metrics only for the nodes the command names, a ping summary, and a tar of
+    the second host's run files (base64) that the first host receives on stdin."""
+    import re
+
+    fake = m._exec
+    remote.inputs = []
+
+    def ex(vm, cmd, **k):
+        if "/metrics" in cmd:
+            remote.cmds.append((vm.name, cmd))
+            return "".join(f"{v} " + json.dumps({"epochs": [{"k": 1, "busy_s": 1.0}]}) + "\n"
+                           for v in re.findall(r"inf-(vm\d+)-1", cmd))
+        if cmd.endswith("ping -c 10 -q 10.0.0.3"):
+            remote.cmds.append((vm.name, cmd))
+            return "--- 10.0.0.3 ping statistics ---\nrtt min/avg/max/mdev = 0.412/0.800/1.060/0.100 ms\n"
+        if "base64 -w0" in cmd:
+            remote.cmds.append((vm.name, cmd))
+            return "QkFTRTY0VEFS"
+        if k.get("input") is not None and "base64 -d" in cmd:
+            remote.inputs.append((vm.name, cmd, k["input"]))
+        if "/proc/stat" in cmd and vm.name == "vm3":  # the second host busier: 70% since the first read
+            remote.cmds.append((vm.name, cmd))
+            remote.stat3 = getattr(remote, "stat3", -1) + 1
+            b = 70 * remote.stat3
+            return "".join(f"cpu{c} {b} 0 0 {100 - 70 * 0 + 30 * remote.stat3} 0 0 0 0 0 0\n" for c in range(8))
+        return fake(vm, cmd, **k)
+
+    monkeypatch.setattr(m, "_exec", ex)
+    return remote
+
+
+def _split_row(rows, k=2, mm=7):
+    r = next(r for r in rows if r["venue"] == PAIR and (r["clouds"], r["edges_per_cloud"]) == (k, mm))
+    return {**r, "kappa": 4.0, "cap": 20.0, "onset": 0.0, "parallelism": 64.0}
+
+
+@pytest.mark.parametrize("k,mm", [(2, 7), (4, 3)])
+def test_a_split_run_brings_up_each_half_on_its_host_joined_by_one_vxlan_link(split_remote, rows, k, mm):
+    r = _split_row(rows, k, mm)
+    res = st.run_one(r, session="s", tokens_per_demand=TPD)
+    assert res["status"] == "completed" and res["gate"]["ok"]
+    on = {h: [c for v, c in split_remote.cmds if v == h] for h in ("vm2", "vm3")}
+    assert {v for v, _ in split_remote.cmds} == {"vm2", "vm3"}
+    parts = st.split_parts(k, mm)
+    for h, peer, part, gw in (("vm2", "10.0.0.3", parts[0], 1), ("vm3", "10.0.0.2", parts[1], 2)):
+        cmds = on[h]
+        idx = lambda s: next(i for i, c in enumerate(cmds) if s in c)  # noqa: E731
+        assert idx(".stale") < idx("scripts.scaleout.gen_topology") < idx("up --no-start") < idx("type vxlan") \
+            < idx(" up -d") < idx("--profile gen") < idx(" down")
+        gen = cmds[idx("scripts.scaleout.gen_topology")]
+        assert "--split-rtt-ms 0.800" in gen and f"--cpuset {st.cpuset(PAIR)}" in gen
+        link = cmds[idx("type vxlan")]
+        assert f"remote {peer} dstport {st.SPLIT_PORT}" in link and f"master {st.SPLIT_BRIDGE}" in link
+        assert f"mtu {st.SPLIT_MTU}" in link and "--network host" in link
+        up = cmds[idx(" up -d")]
+        assert f"NPS_GW={gw} " in up and f"RUN_ID={r['run_id']}" in up
+        named = set(up.split(" up -d ", 1)[1].split())
+        assert {f"inf-{v}" for v in part} <= named and not {f"inf-{v}" for v in set().union(*parts) - set(part)} & named
+        gens = cmds[idx("--profile gen")]
+        mine = {f"g-e{int(v[2:]) - k}" for v in part if int(v[2:]) > k}
+        assert set(gens.split("--no-deps ", 1)[1].split()) == mine
+        assert any(f"link del {st.SPLIT_VXLAN}" in c for c in cmds[idx(" down") - 1:])
+    t0 = {h: next(c for c in on[h] if "--profile gen" in c).split("T0=")[1].split()[0] for h in on}
+    assert t0["vm2"] == t0["vm3"]  # one offered clock for both halves
+    cross = [c for c in on["vm2"] if "/health" in c and "10.77." in c]
+    assert cross and all(f"http://10.77.{int(v[2:])}.2:8080/health" in cross[0] for v in parts[1])
+    assert not any("scripts.testbed_sequence gate" in c for c in on["vm3"])  # gated once, on the first host
+    gate_at = next(i for i, c in enumerate(on["vm2"]) if "scripts.testbed_sequence gate" in c)
+    assert any("base64 -d" in c for c in on["vm2"][:gate_at])
+    assert any("base64 -w0" in c for c in on["vm3"])
+
+
+def test_a_split_run_collects_both_hosts_into_one_run_directory(split_remote, rows):
+    r = _split_row(rows)
+    st.run_one(r, session="s", tokens_per_demand=TPD)
+    (host, cmd, data), = split_remote.inputs
+    assert host == "vm2" and data == "QkFTRTY0VEFS" and "tar -xzkf -" in cmd  # -k: a name on both hosts fails
+    pack = next(c for v, c in split_remote.cmds if "base64 -w0" in c)
+    assert "-maxdepth 1 -type f" in pack and f"results/{st.SUBDIR}/{r['run_id']}" in pack
+    metrics = json.loads(next(v for p, v in split_remote.files.items() if p.endswith("inference-metrics.json")))
+    assert set(metrics) == {f"vm{i}" for i in range(1, 17)}
+    cpu = json.loads(next(v for p, v in split_remote.files.items() if p.endswith("cpu.json")))
+    assert set(cpu["hosts"]) == {"vm2", "vm3"} and cpu["busy"] == max(d["busy"] for d in cpu["hosts"].values())
+    assert cpu["hosts"]["vm3"]["busy"] == pytest.approx(0.7)
+    man = json.loads(next(v for p, v in split_remote.files.items() if p.endswith("manifest.json")))
+    assert man["split"] == {"hosts": ["vm2", "vm3"], "base_rtt_ms": 0.8, "fabric": "vxlan",
+                            "parts": [list(p) for p in st.split_parts(2, 7)]}
+    flags = json.loads(next(v for p, v in split_remote.files.items() if p.endswith("flags.json")))
+    assert flags["split"] == man["split"]
+
+
+def test_a_split_run_tears_down_both_hosts_when_a_step_raises(split_remote, rows, monkeypatch):
+    fake = m._exec
+
+    def boom(vm, cmd, **k):
+        if "--profile gen up" in cmd and vm.name == "vm3":
+            raise RuntimeError("generator failed")
+        return fake(vm, cmd, **k)
+
+    monkeypatch.setattr(m, "_exec", boom)
+    with pytest.raises(RuntimeError, match="generator"):
+        st.run_one(_split_row(rows), session="s", tokens_per_demand=TPD)
+    for h in ("vm2", "vm3"):
+        cmds = [c for v, c in split_remote.cmds if v == h]
+        assert any(" down" in c for c in cmds) and any(f"link del {st.SPLIT_VXLAN}" in c for c in cmds)
+
+
+def test_a_split_run_fails_when_the_halves_cannot_reach_each_other(split_remote, rows, monkeypatch):
+    fake = m._exec
+    monkeypatch.setattr(m, "_exec", lambda vm, cmd, **k: "" if "/health" in cmd and "10.77." in cmd
+                        else fake(vm, cmd, **k))
+    with pytest.raises(RuntimeError, match="cross-host"):
+        st.run_one(_split_row(rows), session="s", tokens_per_demand=TPD)
+
+
+def test_cpu_of_a_split_run_is_its_busiest_host():
+    a, b = {"cpuset": "1-7", "busy": 0.4, "per_core": {}}, {"cpuset": "1-7", "busy": 0.85, "per_core": {}}
+    doc = st.cpu_merge({"vm2": a, "vm3": b})
+    assert doc["busy"] == 0.85 and doc["hosts"] == {"vm2": a, "vm3": b} and st.cpu_failures(doc)
+    assert st.cpu_merge({"vm2": a, "vm3": {**b, "busy": None}})["busy"] is None
+
+
+def test_base_rtt_is_the_ping_mean():
+    assert st.ping_mean_ms("rtt min/avg/max/mdev = 0.412/0.530/1.060/0.100 ms") == pytest.approx(0.53)
+    with pytest.raises(RuntimeError, match="ping"):
+        st.ping_mean_ms("100% packet loss")
+
+
+def test_driver_runs_the_pair_after_both_its_hosts_queues_and_alongside_the_others(cluster, tmp_path, rows):
+    few = _few(rows, 2) + [r for r in rows if r["venue"] == PAIR][:2]
+    _drive(tmp_path, few, cluster)
+    order = [(v, rid) for v, rid, _ in cluster.runs]
+    first_pair = next(i for i, (v, _) in enumerate(order) if v == PAIR)
+    assert all(i < first_pair for i, (v, _) in enumerate(order) if v in ("vm2", "vm3"))
+    assert sum(v == PAIR for v, _ in order) == 2 and len(order) == len(few)
+
+
+def test_resume_reads_a_split_run_on_its_first_host(cluster, tmp_path, rows, remote, monkeypatch):
+    done = next(r for r in rows if r["venue"] == PAIR)
+    seen = []
+
+    def ex(vm, cmd, **k):
+        seen.append(vm.name)
+        return json.dumps({"status": "completed"}) + "\n---\n" + json.dumps({"ok": True, "failures": []})
+
+    monkeypatch.setattr(m, "_exec", ex)
+    assert st._done(done) and seen == ["vm2"]

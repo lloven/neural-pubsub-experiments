@@ -1,5 +1,6 @@
-"""E-S emulated scale-out as a testbed stage: each run hosts its whole nested topology on ONE of the four VMs, so four
-runs proceed at once, one queue per VM, driven from vm1 under one ``~/5GTN-LOCK`` on all four.
+"""E-S emulated scale-out as a testbed stage: each run hosts its whole nested topology on ONE of the four VMs (a split
+row on two, below), so four runs proceed at once, one queue per VM, driven from vm1 under one ``~/5GTN-LOCK`` on all
+four.
 
 Per run, on its VM (``run_one``): set aside a stale run directory, generate the deploy directory with
 ``scripts.scaleout.gen_topology`` in the platform image on the control core, ``docker compose up`` the brokers,
@@ -19,6 +20,35 @@ Load: each shape at its nominal rho. Per edge lambda*_shape = min(edge bound, cl
 ``scripts.testbed_sequence.predict_lambda`` generalised to K clouds of M edges (one bench for every node), and a
 row offers rho x lambda*_shape per edge. The bounds need numpy, which vm1's host python lacks, so they are computed
 on the laptop into ``LAMBDA_FILE`` (committed; a test checks it against the model) and the build reads it.
+
+Two-host split (``needs_split``): at each epoch boundary every broker pushes an Export to each peer, B (B - 1)
+pushes at ``CORE_S_PER_EXPORT`` each (sender and receiver). On one 8-core VM that burst must end within the push
+timeout Delta / 4; at 16 brokers and Delta 1 it does not (240 x 8.5 ms on 7 cores, 0.29 s > 0.25 s), so those rows
+run on two VMs (``SPLIT_PAIR``, venue ``vm2+vm3``), every other row exactly as before.
+
+- Placement (``split_parts``): each cloud with its M edges, their workers, sampled-sleep servers and generators on one
+  host, the first ceil(K/2) clouds on the first: 8 brokers per host at K2M7 and K4M3, so each host carries half the
+  boundary's push CPU (120 x 8.5 ms on 7 cores, 0.15 s). An edge and its parent cloud share a host, so a pipeline's
+  data plane crosses hosts only where its route leaves its origin's subtree; every such hop is a shaped WAN hop on
+  one host too. Half the Exports (2 x 8 x 8 of 240) cross hosts.
+- Addressing: one deploy directory, generated identically on both hosts (``gen_topology --split-rtt-ms``); each host
+  starts its own half by service name. Both hosts' emulation bridges carry 10.77.0.0/16 with the single-host fixed
+  addresses and are joined by one unicast VXLAN port (``SPLIT_VXLAN``, the VMs' own IPs as underlay; container MTU
+  ``SPLIT_MTU``), so containers keep their addresses and their per-container netem rules. A gateway per host
+  (10.77.0.1, 10.77.0.2) keeps the segment free of duplicate addresses.
+- Shaping: within a host, unchanged. Toward the other host's /24s a container delays r_v - b/2 instead of r_v, with
+  b the mean of ``ping -c 10`` between the VMs measured before generation (recorded in the manifest), so a
+  cross-host round trip is (r_u - b/2) + (r_v - b/2) + b = r_u + r_v, the wan.yaml value deadlines read. The
+  testbed's own pairs carry their 0.53-1.06 ms base RTT on top of rtt_ms (deploy/wan.yaml); here it is given back.
+- Clocks: both halves get the same EPOCH_T0 and generator T0 from the driver and tick on their NTP-synced clocks,
+  as the testbed's VMs do; tick lines, Export tags and the traffic gate's lateness compare clocks across hosts the
+  way they compare them across testbed VMs.
+- Collection and gate: brokers and generators write one file per node (epochs-, traffic-, stages-, gen-), so after
+  teardown the second host's run files are packed and unpacked into the first host's run directory, where a name
+  already present fails the run (``tar -k``); cpu.json holds both hosts' readings, gated on the busier
+  (``cpu_merge``), and inference-metrics.json every node's; the gate then runs once, on the first host.
+- Teardown: on both hosts, the VXLAN port, the compose project and the chown, whatever happened.
+- Queues: the pair's queue starts when vm2's and vm3's own queues end; vm1 and vm4 run theirs meanwhile.
 
     python3 -m scripts.scaleout.stage lambdas --tokens-per-demand 3615        # writes deploy/scaleout_lambda.yaml
     python3 -m scripts.experiment_matrix_v2 --stage scaleout --tuned deploy/tuned.yaml \\
@@ -61,8 +91,11 @@ FED_TIMEOUT_S = 180
 #: Two-host split: the hosts' emulation bridges, joined by one VXLAN link, form one layer-2 segment 10.77.0.0/16; the
 #: containers' MTU leaves room for the 50-byte VXLAN header under a 1450-byte (OpenStack tenant) host MTU.
 SPLIT_BRIDGE, SPLIT_VXLAN, SPLIT_MTU, SPLIT_VNI, SPLIT_PORT = "nps-emu0", "nps-vx0", 1400, 77, 4789
+#: The hosts of every split row (``needs_split``); vm4 keeps its own queue meanwhile, vm1's 3 cores cannot hold half.
+SPLIT_PAIR = ("vm2", "vm3")
+PUSH_TIMEOUT_SHARE = 0.25  # an Export push times out after Delta / 4 (``DomainBroker._push_export``)
 #: One line of compact JSON from a container's own endpoint (no published ports on the emulation network).
-_METRICS = "import json,urllib.request as u;print(json.dumps(json.loads(u.urlopen('http://127.0.0.1:{p}{path}',timeout=10).read())))"
+_METRICS = "import json,urllib.request as u;print(json.dumps(json.loads(u.urlopen('http://{ip}:{p}{path}',timeout=10).read())))"
 
 #: Which per-run gate applies to an emulated run (``scripts.testbed_sequence.gate_run``).
 GATE_SCOPE = {
@@ -80,7 +113,7 @@ GATE_SCOPE = {
     "inference": "applies: concurrency within P* and busy within capacity on every node",
     "generators": "applies: one generator record per edge (K M)",
     "non-vacuity": "applies: admitted, measured epochs (measurement_s / Delta), arm counters on the edges",
-    "cpu": "applies: emulation cores busy at most 80% (cpu.json), else CPU-starved",
+    "cpu": "applies: emulation cores busy at most 80% (cpu.json; a split run's busier host), else CPU-starved",
     "core-0": "n/a: the run's containers are off core 0; the cpu gate replaces it",
     "E1 saturation": "n/a: a pilot check on the testbed's E1",
     "faults": "n/a: no fault rows in E-S",
@@ -111,8 +144,13 @@ def cores_needed(k: int, mm: int, delta: float, edge_rate: float) -> float:
     return CORE_PER_EDGE * e * edge_rate / REF_EDGE_RATE + CORE_S_PER_EXPORT * b * (b - 1) / delta + CORE_PER_NODE * b
 
 
+def members(venue: str) -> list[str]:
+    """The VMs of a row's venue: one, or the two of a split row (``"vm2+vm3"``)."""
+    return venue.split("+")
+
+
 def emulation_cores(host: str) -> int:
-    return HOSTS[host][0] - 1
+    return min(HOSTS[h][0] for h in members(host)) - 1
 
 
 def cpuset(host: str) -> str:
@@ -120,9 +158,21 @@ def cpuset(host: str) -> str:
 
 
 def fits(k: int, mm: int, delta: float, edge_rate: float, host: str, n_w: int | None = None) -> bool:
+    """A split venue's hosts each carry half the run (``split_parts``: equal subtrees)."""
     n_w = bench_n_w() if n_w is None else n_w
-    return (cores_needed(k, mm, delta, edge_rate) <= CORE_HEADROOM * emulation_cores(host)
-            and memory_gb(k, mm, n_w) <= HOSTS[host][1] - GB_RESERVED)
+    n = len(members(host))
+    return (cores_needed(k, mm, delta, edge_rate) / n <= CORE_HEADROOM * emulation_cores(host)
+            and memory_gb(k, mm, n_w) / n <= min(HOSTS[h][1] for h in members(host)) - GB_RESERVED)
+
+
+def export_burst_s(brokers: int, cores: int, parts: int = 1) -> float:
+    """Seconds the full-mesh Export pushes of one epoch boundary keep *cores* busy on one host (of *parts*)."""
+    return CORE_S_PER_EXPORT * brokers * (brokers - 1) / parts / cores
+
+
+def needs_split(k: int, mm: int, delta: float) -> bool:
+    """One 8-core host cannot push every Export of a boundary within the push timeout: split the run over two."""
+    return export_burst_s(k * (mm + 1), emulation_cores(SPLIT_PAIR[0])) > PUSH_TIMEOUT_SHARE * delta
 
 
 def split_parts(k: int, mm: int) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -256,6 +306,17 @@ def order(rows, order_seed: int) -> list[dict]:
     return out
 
 
+def split(rows) -> list[dict]:
+    """Rows that ``needs_split`` move to the pair's venue, after every other row, seed blocks ascending in their
+    order; every other row keeps its host and its place, so their queues are those of the single-host plan."""
+    def two(r) -> bool:
+        return needs_split(r["clouds"], r["edges_per_cloud"], r["delta"])
+
+    pair = "+".join(SPLIT_PAIR)
+    return [r for r in rows if not two(r)] + sorted(({**r, "venue": pair} for r in rows if two(r)),
+                                                     key=lambda r: r["seed"])
+
+
 def build(order_seed: int | None = None) -> list[dict]:
     """The E-S rows of the right-sized matrix (evaluation seeds only), each with its shape's lambda*_shape, on its
     host, in the seeded run order."""
@@ -265,7 +326,7 @@ def build(order_seed: int | None = None) -> list[dict]:
     rows = [{**r, "lam_star": float(lam[f"K{r['clouds']}M{r['edges_per_cloud']}"])}
             for r in mx.build("right-sized") if r["experiment"] == "E-S"]
     mx.check_campaign_seeds(rows)
-    return order(assign(rows), mx.CAMPAIGN_ORDER_SEED if order_seed is None else order_seed)
+    return split(order(assign(rows), mx.CAMPAIGN_ORDER_SEED if order_seed is None else order_seed))
 
 
 def queue_hours(rows) -> dict[str, float]:
@@ -275,8 +336,15 @@ def queue_hours(rows) -> dict[str, float]:
     return out
 
 
+def chain(left: dict) -> float:
+    """The stage's remaining time from each venue's remaining queue: single-host queues run in parallel, a pair's
+    queue after both its hosts' own."""
+    return max((t + (max(left.get(h, 0.0) for h in members(v)) if "+" in v else 0.0) for v, t in left.items()),
+               default=0.0)
+
+
 def wall_clock_hours(rows) -> float:
-    return max(queue_hours(rows).values())
+    return chain(queue_hours(rows))
 
 
 def plan(rows, order_seed: int) -> dict:
@@ -314,6 +382,37 @@ def cpu_busy(before: str, after: str, cores: str) -> dict:
     return {"cpuset": cores, "busy": sum(xs) / len(xs) if xs and len(xs) == len(per) else None, "per_core": per}
 
 
+def cpu_merge(docs: dict) -> dict:
+    """A split run's cpu.json: per host its reading; ``busy`` is the busiest host's (every host is gated)."""
+    busy = [d.get("busy") for d in docs.values()]
+    return {"cpuset": next(iter(docs.values()))["cpuset"], "busy": None if None in busy else max(busy), "hosts": docs}
+
+
+def ping_mean_ms(text: str) -> float:
+    """The mean round trip of ``ping -q``'s summary line."""
+    import re
+
+    hit = re.search(r"= [0-9.]+/([0-9.]+)/", text)
+    if not hit:
+        raise RuntimeError(f"no ping summary: {text.strip()[-200:]!r}")
+    return float(hit.group(1))
+
+
+def _get(port: int, path: str, ip: str = "127.0.0.1") -> str:
+    return _METRICS.format(ip=ip, p=port, path=path)
+
+
+def _vxlan(peer_ip: str) -> str:
+    """Join this host's emulation bridge to the peer's: one VXLAN port, unicast to the peer VM."""
+    return (f"docker run --rm --privileged --network host --entrypoint sh {IMAGE} -c "
+            f"'ip link del {SPLIT_VXLAN} 2>/dev/null; ip link add {SPLIT_VXLAN} type vxlan id {SPLIT_VNI} "
+            f"remote {peer_ip} dstport {SPLIT_PORT} && ip link set {SPLIT_VXLAN} mtu {SPLIT_MTU} "
+            f"master {SPLIT_BRIDGE} && ip link set {SPLIT_VXLAN} up'")
+
+
+_UNLINK = f"docker run --rm --privileged --network host --entrypoint ip {IMAGE} link del {SPLIT_VXLAN}"
+
+
 def cpu_failures(doc) -> list[str]:
     if not doc or doc.get("busy") is None:
         return ["no cpu.json reading of the emulation cores"]
@@ -324,12 +423,16 @@ def cpu_failures(doc) -> list[str]:
 
 def run_one(r: dict, *, session: str, tokens_per_demand: float, kappa=None,
             dry_run: bool = False) -> dict:
-    """One E-S row on its VM (``r['venue']``); returns its status and gate record."""
+    """One E-S row on its VM (``r['venue']``), or on its two VMs (a split row: ``split_parts``, one half each, the
+    bridges joined by VXLAN, both halves' files collected on the first VM and gated there); returns its status and
+    gate record."""
     from src.market.ablation import Flags
     from src.market.defaults import DEFAULT_MAX_ROUNDS
     from src.measurement.epoch_log import record_run_inference
 
-    vm, rid, code = _vm(r["venue"]), r["run_id"], m.REMOTE_PROJECT_DIR
+    hosts = members(r["venue"])
+    home, split = hosts[0], len(hosts) > 1
+    vms, rid, code = {h: _vm(h) for h in hosts}, r["run_id"], m.REMOTE_PROJECT_DIR
     rd = f"results/{SUBDIR}/{rid}"
     k, mm, delta = r["clouds"], r["edges_per_cloud"], float(r["delta"])
     kappa = r["kappa"] if r.get("kappa") is not None else kappa
@@ -337,15 +440,22 @@ def run_one(r: dict, *, session: str, tokens_per_demand: float, kappa=None,
         raise ValueError(f"{rid}: no kappa, tuned values or lambda*_shape (build with --stage scaleout)")
     lam_per_edge = float(r["lam_star"])
 
-    def x(cmd: str, timeout: int = 120, check: bool = True, input: str | None = None) -> str:
-        return m._exec(vm, f"cd {code} && {cmd}", dry_run=dry_run, timeout=timeout, check=check, input=input) or ""
+    def x(cmd: str, timeout: int = 120, check: bool = True, input: str | None = None, host: str = home) -> str:
+        return m._exec(vms[host], f"cd {code} && {cmd}", dry_run=dry_run, timeout=timeout, check=check,
+                       input=input) or ""
 
     def put(name: str, doc: dict) -> None:  # on stdin: a 16-node metrics record is past exec's 128 kB per argument
         if not dry_run:
             x(f"mkdir -p {rd} && cat > {rd}/{name}", input=json.dumps(doc, indent=1, default=str))
 
-    topo_brokers = [f"c{i}" for i in range(1, k + 1)] + [f"e{i}" for i in range(1, k * mm + 1)]
-    node_vms = [f"vm{i}" for i in range(1, k * (mm + 1) + 1)]
+    nodes = [(f"c{i}", f"vm{i}") for i in range(1, k + 1)] + [(f"e{i}", f"vm{k + i}") for i in range(1, k * mm + 1)]
+    parts = split_parts(k, mm) if split else (tuple(v for _, v in nodes),)
+    on = {h: [(n, v) for n, v in nodes if v in parts[i]] for i, h in enumerate(hosts)}
+    brokers = {h: [n for n, _ in on[h]] for h in hosts}
+    gens = {h: [f"g-{n}" for n in brokers[h] if n.startswith("e")] for h in hosts}
+    n_w = bench_n_w() if split else 0
+    services = {h: [s for n, v in on[h] for s in (f"inf-{v}", f"b-{n}", *(f"w-{v}-{j}" for j in range(n_w)))]
+                for h in hosts}
     epoch_t0 = int(time.time())
     flags = Flags.from_env(m.ARMS[r["arm"]]).record()
     env = {"RUN_ID": rid, "EPOCH_T0": str(epoch_t0), "EPOCH_S": f"{delta:g}",
@@ -356,6 +466,7 @@ def run_one(r: dict, *, session: str, tokens_per_demand: float, kappa=None,
            "HBA_SEED": str(r["seed"]), "CBBA_PARALLELISM": f"{r['parallelism']:g}",
            "CBBA_MAX_ROUNDS": str(DEFAULT_MAX_ROUNDS), "POSTED_CAP": f"{r['cap']:g}", "POSTED_ONSET": f"{r['onset']:g}"}
     envs = " ".join(f"{a}={shlex.quote(v)}" for a, v in env.items())
+    henv = {h: envs + (f" NPS_GW={i + 1}" if split else "") for i, h in enumerate(hosts)}  # one gateway per host
     dc = f"docker compose -p {PROJECT} -f {rd}/deploy/docker-compose.yaml"
     manifest = {"run_id": rid, "config": r["arm"], "arm": r["arm"], "seed": r["seed"], "venue": "emulated",
                 "host": r["venue"], "clouds": k, "edges_per_cloud": mm, "brokers": k * (mm + 1),
@@ -364,59 +475,99 @@ def run_one(r: dict, *, session: str, tokens_per_demand: float, kappa=None,
                 "lam_star": lam_per_edge * k * mm, "session": session, "status": "started", "t_start": time.time()}
     record_run_inference(manifest, tokens_per_demand=tokens_per_demand, service_curves={"emulated": ROOT / BENCH})
 
-    m.set_aside_stale_run_dirs(SUBDIR, rid, dry_run=dry_run, vms=[vm])
-    x(f"mkdir -p {rd} && docker run --rm --network none --cpuset-cpus {m.CONTROL_CPUSET} --user $(id -u):$(id -g) "
-      f"-v $PWD:$PWD -w $PWD --entrypoint python3 {IMAGE} -m scripts.scaleout.gen_topology --clouds {k} "
-      f"--edges-per-cloud {mm} --bench {BENCH} --models deploy/models.yaml --cpuset {cpuset(r['venue'])} "
-      f"--out {rd}/deploy")
+    m.set_aside_stale_run_dirs(SUBDIR, rid, dry_run=dry_run, vms=list(vms.values()))
+    gen = (f"mkdir -p {rd} && docker run --rm --network none --cpuset-cpus {m.CONTROL_CPUSET} --user $(id -u):$(id -g) "
+           f"-v $PWD:$PWD -w $PWD --entrypoint python3 {IMAGE} -m scripts.scaleout.gen_topology --clouds {k} "
+           f"--edges-per-cloud {mm} --bench {BENCH} --models deploy/models.yaml --cpuset {cpuset(r['venue'])} "
+           f"--out {rd}/deploy")
+    if split:  # the wire's base RTT, which the cross-host shaping gives back (gen_topology --split-rtt-ms)
+        ping = x(f"ping -c 10 -q {vms[hosts[1]].ip}", timeout=60)
+        base = 0.0 if dry_run else ping_mean_ms(ping)
+        manifest["split"] = {"hosts": hosts, "base_rtt_ms": base, "fabric": "vxlan", "parts": [list(p) for p in parts]}
+        gen += f" --split-rtt-ms {base:.3f}"
+    for h in hosts:  # the same deploy directory on every host
+        x(gen, host=h)
     put("manifest.json", manifest)
     put("flags.json", {**flags, "arm": r["arm"], "seed": r["seed"], "emulated": True, "host": r["venue"],
                        "failure_injection": False, "deadline": r["deadline"], "wan_emulation": "netem per container",
                        **{a: env[a] for a in ("HBA_SEED", "CBBA_PARALLELISM", "CBBA_MAX_ROUNDS", "POSTED_CAP",
-                                              "POSTED_ONSET")}})
+                                              "POSTED_ONSET")}, **({"split": manifest["split"]} if split else {})})
     status = "aborted"
     try:
-        x(f"env {envs} {dc} up -d", timeout=600)
+        if split:  # networks first, joined, then the containers start
+            for h in hosts:
+                x(f"env {henv[h]} {dc} up --no-start {' '.join(services[h])}", timeout=600, host=h)
+            for h in hosts:
+                x(_vxlan(vms[next(o for o in hosts if o != h)].ip), host=h)
+            for h in hosts:
+                x(f"env {henv[h]} {dc} up -d {' '.join(services[h])}", timeout=600, host=h)
+        else:
+            x(f"env {envs} {dc} up -d", timeout=600)
         if not dry_run:
-            health = "; ".join(f"docker exec {PROJECT}-b-{b}-1 python3 -c \"{_METRICS.format(p=8080, path='/health')}\" "
-                               f">/dev/null 2>&1 && echo ok" for b in topo_brokers)
-            end = time.time() + FED_TIMEOUT_S
-            while x(health, check=False).count("ok") < len(topo_brokers):
-                if time.time() > end:
+            for h in hosts:
+                health = "; ".join(f"docker exec {PROJECT}-b-{b}-1 python3 -c \"{_get(8080, '/health')}\" "
+                                   f">/dev/null 2>&1 && echo ok" for b in brokers[h])
+                end = time.time() + FED_TIMEOUT_S
+                while x(health, check=False, host=h).count("ok") < len(brokers[h]):
+                    if time.time() > end:
+                        status = "failed"
+                        raise RuntimeError(f"{rid}: not every broker answered within {FED_TIMEOUT_S} s")
+                    time.sleep(5)
+            for h in hosts if split else ():  # each half's first broker reaches every broker of the other half
+                o = next(o for o in hosts if o != h)
+                probe = "; ".join(f"docker exec {PROJECT}-b-{brokers[h][0]}-1 python3 -c "
+                                  f"\"{_get(8080, '/health', f'10.77.{v[2:]}.2')}\" >/dev/null 2>&1 && echo ok"
+                                  for _, v in on[o])
+                if x(probe, check=False, host=h).count("ok") < len(on[o]):
                     status = "failed"
-                    raise RuntimeError(f"{rid}: not every broker answered within {FED_TIMEOUT_S} s")
-                time.sleep(5)
+                    raise RuntimeError(f"{rid}: cross-host: {h}'s brokers do not reach every broker on {o}")
         t0 = epoch_t0 + delta * math.ceil((time.time() + m.GEN_LEAD_S - epoch_t0) / delta)
         manifest["generator_t0"] = t0
         stat = "grep -E '^cpu[0-9]+ ' /proc/stat"
-        before = x(stat)
-        gens = [f"g-e{i}" for i in range(1, k * mm + 1)]
-        x(f"env T0={t0:.3f} {envs} {dc} --profile gen up -d --no-deps {' '.join(gens)}", timeout=600)
+        before = {h: x(stat, host=h) for h in hosts}
+        for h in hosts:
+            x(f"env T0={t0:.3f} {henv[h]} {dc} --profile gen up -d --no-deps {' '.join(gens[h])}", timeout=600, host=h)
         wait_s = int(t0 - time.time() + r["warmup_s"] + r["measurement_s"] + 180)
-        codes = x(f"docker wait {' '.join(f'{PROJECT}-{g}-1' for g in gens)}", timeout=max(wait_s, 60)).split()
-        if not dry_run and (len(codes) != len(gens) or any(c != "0" for c in codes)):
+        codes = [c for h in hosts for c in x(f"docker wait {' '.join(f'{PROJECT}-{g}-1' for g in gens[h])}",
+                                             timeout=max(wait_s, 60), host=h).split()]
+        n_gen = sum(map(len, gens.values()))
+        if not dry_run and (len(codes) != n_gen or any(c != "0" for c in codes)):
             status = "failed"
             raise RuntimeError(f"{rid}: generator exit codes {codes}")
-        put("cpu.json", cpu_busy(before, x(stat), cpuset(r["venue"])))
-        raw = x("; ".join(f"printf '%s %s\\n' {v} \"$(docker exec {PROJECT}-inf-{v}-1 python3 -c "
-                          f"\"{_METRICS.format(p=18080, path='/metrics')}\" 2>/dev/null)\"" for v in node_vms), check=False)
+        cpu = {h: cpu_busy(before[h], x(stat, host=h), cpuset(h)) for h in hosts}
+        put("cpu.json", cpu_merge(cpu) if split else cpu[home])
         metrics = {}
-        for line in raw.splitlines():
-            v, _, doc = line.partition(" ")
-            try:
-                metrics[v] = json.loads(doc)
-            except ValueError:
-                pass
+        for h in hosts:
+            raw = x("; ".join(f"printf '%s %s\\n' {v} \"$(docker exec {PROJECT}-inf-{v}-1 python3 -c "
+                              f"\"{_get(18080, '/metrics')}\" 2>/dev/null)\"" for _, v in on[h]), check=False, host=h)
+            for line in raw.splitlines():
+                v, _, doc = line.partition(" ")
+                try:
+                    metrics[v] = json.loads(doc)
+                except ValueError:
+                    pass
         put("inference-metrics.json", metrics)
         status = "completed"
     finally:  # teardown whatever happened; a teardown error must not hide the run's own
-        for cmd in (f"{dc} --profile gen down --remove-orphans -t 10",
+        for h in hosts:
+            for cmd in ([_UNLINK] if split else []) + [
+                    f"{dc} --profile gen down --remove-orphans -t 10",
                     f"docker run --rm --cpuset-cpus {m.CONTROL_CPUSET} -v $PWD/{rd}:/r --entrypoint chown {IMAGE} "
-                    f"-R $(id -u):$(id -g) /r"):
-            try:
-                x(cmd, timeout=300, check=False)
-            except Exception as e:  # noqa: BLE001
-                m.logger.error("%s: teardown step failed: %r (run multi_vm_runner --stop by hand)", rid, e)
+                    f"-R $(id -u):$(id -g) /r"]:
+                try:
+                    x(cmd, timeout=300, check=False, host=h)
+                except Exception as e:  # noqa: BLE001
+                    m.logger.error("%s: teardown step failed on %s: %r (run multi_vm_runner --stop by hand)", rid, h, e)
+        if split and not dry_run:  # every node's files into the first host's run directory, a shared name fails
+            for o in hosts[1:]:
+                try:
+                    pack = x(f"cd {rd} && find . -maxdepth 1 -type f -print0 | tar -czf - --null -T - | base64 -w0",
+                             timeout=600, host=o)
+                    x(f"cd {rd} && base64 -d | tar -xzkf -", timeout=600, input=pack)
+                except Exception as e:  # noqa: BLE001
+                    status = "failed"
+                    manifest["collection"] = f"{o}: {e!r}"
+                    m.logger.error("%s: collecting %s's files failed: %r", rid, o, e)
         manifest.update(status=status, t_end=time.time())
         put("manifest.json", manifest)
     gate = (f"docker run --rm --network none --cpuset-cpus {m.CONTROL_CPUSET} --user $(id -u):$(id -g) "
@@ -425,7 +576,7 @@ def run_one(r: dict, *, session: str, tokens_per_demand: float, kappa=None,
     if dry_run:
         return {"status": "dry-run", "gate": None}
     try:
-        g = json.loads(m._exec(vm, f"cat {code}/{rd}/gates.json", timeout=60) or "")
+        g = json.loads(m._exec(vms[home], f"cat {code}/{rd}/gates.json", timeout=60) or "")
     except ValueError:
         g = {"ok": False, "failures": ["gate wrote no gates.json"]}
     return {"status": status, "gate": g}
@@ -437,7 +588,7 @@ def run_one(r: dict, *, session: str, tokens_per_demand: float, kappa=None,
 def _done(r: dict) -> bool:
     """A run its VM holds as completed with no failing gate (``--resume``)."""
     d = f"{m.REMOTE_PROJECT_DIR}/results/{SUBDIR}/{r['run_id']}"
-    raw = m._exec(_vm(r["venue"]), f"cat {d}/manifest.json; echo; echo ---; cat {d}/gates.json", timeout=60) or ""
+    raw = m._exec(_vm(members(r["venue"])[0]), f"cat {d}/manifest.json; echo; echo ---; cat {d}/gates.json", timeout=60) or ""
     man, _, gat = raw.partition("\n---\n")
     try:
         return json.loads(man).get("status") == "completed" and not json.loads(gat).get("failures")
@@ -470,13 +621,13 @@ def run_stage(rows, *, tokens_per_demand: float, kappa=None, opslog, progress=pr
 
     for vm in m.VMS:
         m.assert_cluster_idle(vm, session, dry_run=dry_run)
-    queues = {h: [r for r in rows if r["venue"] == h and not (resume and not dry_run and _done(r))]
-              for h in HOSTS if any(r["venue"] == h for r in rows)}
+    venues = [h for h in HOSTS if any(r["venue"] == h for r in rows)] + sorted({r["venue"] for r in rows} - set(HOSTS))
+    queues = {h: [r for r in rows if r["venue"] == h and not (resume and not dry_run and _done(r))] for h in venues}
     left = {h: sum(r["minutes"] for r in q) for h, q in queues.items()}
     t_lock, state = time.time(), {"pace": 1.5, "spent": 0.0, "planned": 0.0}
 
     def lock_until() -> float:
-        return time.time() + 60 * (state["pace"] * max(left.values(), default=0.0) + 15)
+        return time.time() + 60 * (state["pace"] * chain(left) + 15)
 
     def write_locks() -> float:
         end = lock_until()
@@ -512,7 +663,7 @@ def run_stage(rows, *, tokens_per_demand: float, kappa=None, opslog, progress=pr
                 state["planned"] += r["minutes"]
                 state["pace"] = 1.1 * state["spent"] / state["planned"]
                 end = lock_until() if stop.is_set() else write_locks()
-                hours = state["spent"] / state["planned"] * max(left.values()) / 60
+                hours = state["spent"] / state["planned"] * chain(left) / 60
             line = (f"{h} {i}/{len(queues[h])} {r['run_id']} {res.get('status')} in {took:.1f} min, gates "
                     + ("PASS" if not fails else f"FAIL: {'; '.join(fails[:3])}")
                     + f"; {hours:.1f} h left, lock to {time.strftime('%Y-%m-%d %H:%M %Z', time.localtime(end))}")
@@ -524,10 +675,18 @@ def run_stage(rows, *, tokens_per_demand: float, kappa=None, opslog, progress=pr
                 return
 
     try:
-        threads = [threading.Thread(target=queue, args=(h,), name=f"scaleout-{h}") for h in queues]
-        for th in threads:
-            th.start()
-        for th in threads:
+        threads = {}
+
+        def after(h: str, first: list) -> None:  # a pair's queue waits for its hosts' own queues
+            for th in first:
+                th.join()
+            queue(h)
+
+        for h in queues:
+            first = [threads[x] for x in members(h) if x in threads] if "+" in h else []
+            threads[h] = threading.Thread(target=after, args=(h, first), name=f"scaleout-{h}")
+            threads[h].start()
+        for th in threads.values():
             th.join()
         if failures:
             raise StageStopped(failures[0])
