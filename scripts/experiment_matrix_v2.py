@@ -198,9 +198,9 @@ def _cells(full: bool):
             yield "E-F", arm, {"rho": 0.72, "fault": kill}, s(5)
     for arm, mode in product(MISREPORT_ARMS, MISREPORT_MODES):
         yield "E-M", arm, {"rho": 1.3, "misreport": mode}, s(5)
-    # E-S (off-testbed, local Docker, short runs): HBA joins DEP and EXA (12-PLAN V4c/O2 ruling 1); nested shapes
-    # x the Delta sweep (12-PLAN section 13 item 4).
-    for arm, w, (k, m), delta in product(("DEP", "EXA", "HBA"), ("W0@1.3", "W4"), SCALE_OUT_SHAPES, SCALE_OUT_DELTAS):
+    # E-S (off-testbed, local Docker, short runs): HBA joins DEP and EXA (12-PLAN V4c/O2 ruling 1), and DEPF, the
+    # deployed posted rule; nested shapes x the Delta sweep (12-PLAN section 13 item 4).
+    for arm, w, (k, m), delta in product(("DEP", "EXA", "HBA", "DEPF"), ("W0@1.3", "W4"), SCALE_OUT_SHAPES, SCALE_OUT_DELTAS):
         yield "E-S", arm, {**_workload(w), "clouds": k, "edges_per_cloud": m, "delta": delta, "venue": "local",
                            "short": True}, s(5)
 
