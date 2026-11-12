@@ -597,3 +597,45 @@ def test_gate_welfare_carries_w_f_offered_over_the_measured_epochs():
     w = ts.run_welfare([r(0, w_f_offered=99.0), r(1), r(2)], k0=1)
     assert w == {"w_f": 20.0, "w_f_offered": 24.0, "w_dep": 16.0, "exposure": 2.0, "rule": 1.0, "staleness": 1.0}
     assert ts.run_welfare([r(1, w_f_offered=None)], k0=1)["w_f_offered"] is None
+
+
+def test_rebase_rows_must_be_tuned_evaluation_rows_at_the_drivers_delta():
+    rows = mx.build_rebase(delta=1.5)
+    with pytest.raises(SystemExit, match="tuned"):
+        ts.check_stage_rows("rebase", rows, epoch_s=1.5)
+    tuned = mx.apply_tuned(rows, {"posted_cap": 20.0, "posted_onset": 0.0, "cbba_parallelism": 64.0})
+    ts.check_stage_rows("rebase", tuned, epoch_s=1.5)
+    with pytest.raises(SystemExit, match="Delta"):
+        ts.check_stage_rows("rebase", tuned, epoch_s=2.0)
+    for seed in (2, 11):
+        with pytest.raises(SystemExit, match="seed"):
+            ts.check_stage_rows("rebase", tuned[:1] + [{**tuned[1], "seed": seed}], epoch_s=1.5)
+
+
+def test_rebase_analysis_is_the_campaign_progress(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(ts, "analyze_campaign", lambda rows, results, out=print: seen.append(len(rows)))
+    path = tmp_path / "rebase.csv"
+    mx.write_csv(mx.build_rebase(delta=1.5), path)
+    assert ts.main(["analyze", "--stage", "rebase", "--matrix", str(path), "--results", str(tmp_path)]) == 0
+    assert seen == [193]
+
+
+def test_stage_wrapper_builds_rebase_with_kappa_yaml_tuned_and_the_drivers_delta(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    (tmp_path / "tuned.yaml").write_text("posted_cap: 20.0\nposted_onset: 0.0\ncbba_parallelism: 64.0\n")
+    (tmp_path / "kappa.yaml").write_text("kappa: 4.0\n")
+    env = {**os.environ, "PYTHON": sys.executable, "NPS_LOG_DIR": str(tmp_path), "NPS_STAGE_DIR": str(tmp_path),
+           "NPS_TUNED": str(tmp_path / "tuned.yaml"), "NPS_KAPPA": str(tmp_path / "kappa.yaml")}
+    cmd = ["bash", str(ts.ROOT / "scripts" / "testbed_stage.sh"), "rebase", "--select",
+           "run_id == 'E-B_DEPF-GOV0_W0-rho1.3_tight_seed-101'",
+           "--lam-star", "6.98", "--epoch-s", "1.5", "--tokens-per-demand", "3615", "--dry-run"]
+    out = subprocess.run(cmd, cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
+    rows = mx.read_matrix(tmp_path / "rebase.csv")
+    assert len(rows) == 193 and {(r["delta"], r["cap"], r["parallelism"]) for r in rows} == {(1.5, 20.0, 64.0)}
+    assert sorted({r["kappa"] for r in rows}) == [1.0, 2.0, 4.0] and "1/1 start" in out.stdout
+    assert (tmp_path / "rebase.order.yaml").exists()

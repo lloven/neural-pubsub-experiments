@@ -16,6 +16,8 @@ SL2 on W0 only and outside the proved region; HBA also in the scale-out; E-S ove
         --kappa-file deploy/kappa.yaml --out campaign.csv     # also writes campaign.order.yaml
     python -m scripts.experiment_matrix_v2 --stage strengthen --epoch-s 1.5 --tuned deploy/tuned.yaml \\
         --kappa-file deploy/kappa.yaml --out strengthen.csv
+    python -m scripts.experiment_matrix_v2 --stage rebase --epoch-s 1.5 --tuned deploy/tuned.yaml \\
+        --kappa-file deploy/kappa.yaml --out rebase.csv       # also writes rebase.order.yaml
 """
 
 from __future__ import annotations
@@ -333,11 +335,43 @@ def check_development_seeds(rows) -> None:
         raise ValueError(f"development rows on evaluation or tuning seeds {bad}: refused")
 
 
+def _testbed_cells():
+    return [(exp, arm, kw, seeds) for exp, arm, kw, seeds in _cells(False) if kw.get("venue", "testbed") == "testbed"]
+
+
 def build_campaign(delta: float, order_seed: int = CAMPAIGN_ORDER_SEED) -> list[dict]:
     """The right-sized testbed rows at *delta* (a cell's own Delta factor wins), seed by seed, each seed's cells
     shuffled by one generator seeded with *order_seed*."""
-    rows = [_row(exp, arm, seed, **{"delta": delta, **kw}) for exp, arm, kw, seeds in _cells(False)
-            if kw.get("venue", "testbed") == "testbed" for seed in seeds]
+    rows = [_row(exp, arm, seed, **{"delta": delta, **kw}) for exp, arm, kw, seeds in _testbed_cells()
+            for seed in seeds]
+    return _ordered(rows, order_seed)
+
+
+#: The rebase (DEPF, DEP's value test on MKT0's route, is the deployed posted rule): the DEPF twin of every campaign
+#: DEP row, the campaign's E-B ablations composed on DEPF, and a price-binding sweep of DEPF and MKT0 over kappa (E-K).
+#: Evaluation seeds, full length, the campaign's Delta, kappa (bar E-K's own) and tuned values.
+REBASE_ABLATIONS = ("GOV0", "PX0", "LED0", "FED0")
+REBASE_KAPPAS = (1.0, 2.0)
+REBASE_K_ARMS, REBASE_K_RHO = ("DEPF", "MKT0"), 1.5
+
+
+def build_rebase(delta: float, order_seed: int = CAMPAIGN_ORDER_SEED) -> list[dict]:
+    """The rebase rows at *delta*, seed blocks ascending, each shuffled as the campaign's. The E-D DEPF rows on the
+    uniform mix already ran on evaluation seeds and are not built again."""
+    rows = [_row(exp, "DEPF", seed, hypothesis=f"DEPF in place of DEP: {HYPOTHESIS[exp]}", **{"delta": delta, **kw})
+            for exp, arm, kw, seeds in _testbed_cells() if arm == "DEP"
+            and not (exp == "E-D" and kw.get("mix", "uniform") == "uniform") for seed in seeds]
+    rows += [_row(exp, f"DEPF-{arm}", seed, hypothesis=f"component ablation on DEPF against E-A's DEPF cell (same "
+                  f"seeds): {ARM_HYPOTHESIS[arm]}", **{"delta": delta, **kw})
+             for exp, arm, kw, seeds in _testbed_cells() if exp == "E-B" and arm in REBASE_ABLATIONS for seed in seeds]
+    rows += [{**_row("E-K", arm, seed, rho=REBASE_K_RHO, kappa=k, delta=delta, hypothesis=f"price binding at rho "
+                     f"{REBASE_K_RHO:g}: does a lower kappa make DEPF's value test bind against MKT0"),
+              "run_id": f"E-K_{arm}_W0-rho{REBASE_K_RHO:g}_tight_k{k:g}_seed-{seed}"}
+             for arm, k, seed in product(REBASE_K_ARMS, REBASE_KAPPAS, _seeds(5))]
+    return _ordered(rows, order_seed)
+
+
+def _ordered(rows: list[dict], order_seed: int) -> list[dict]:
     check_campaign_seeds(rows)
     rng, out = random.Random(order_seed), []
     for s in sorted({r["seed"] for r in rows}):
@@ -431,7 +465,8 @@ def main(argv=None) -> None:
     ap.add_argument("--variant", default="right-sized", choices=["right-sized", "full", "minimal-smoke"])
     ap.add_argument("--tuning", action="store_true", help="emit only the tuning cells (refuses evaluation seeds)")
     ap.add_argument("--seeds", type=int, nargs="+", default=None, help="tuning seeds (default TUNING_SEEDS)")
-    ap.add_argument("--stage", choices=["smoke", "knee", "kappa", "pilot", "campaign", "scaleout", "strengthen"],
+    ap.add_argument("--stage", choices=["smoke", "knee", "kappa", "pilot", "campaign", "scaleout", "strengthen",
+                                        "rebase"],
                     help="emit one stage's rows")
     ap.add_argument("--knee-delta", type=float, default=TESTBED_DELTA, help="knee rows at this Delta (fixed-point rerun)")
     ap.add_argument("--epoch-s", type=float, default=None, help="the Delta the rows run at: required for the kappa stage; the label of the tuning and pilot rows")
@@ -446,7 +481,7 @@ def main(argv=None) -> None:
     a = ap.parse_args(argv)
     if a.seeds and not a.tuning:
         ap.error("--seeds applies to --tuning only; evaluation seeds are fixed")
-    calibrated = a.tuning or a.stage in ("pilot", "campaign", "scaleout", "strengthen") or (not a.stage and a.variant != "minimal-smoke")  # campaign rows too
+    calibrated = a.tuning or a.stage in ("pilot", "campaign", "scaleout", "strengthen", "rebase") or (not a.stage and a.variant != "minimal-smoke")  # campaign rows too
     if a.kappa is not None and not calibrated:
         ap.error("--kappa applies to the tuning, pilot and campaign rows only")
     kappa = None
@@ -458,9 +493,9 @@ def main(argv=None) -> None:
         else:
             ap.error(f"{a.kappa_file} missing: run and analyze the kappa stage, or pass --kappa explicitly")
     if a.stage:
-        if a.stage in ("kappa", "campaign", "strengthen") and a.epoch_s is None:
+        if a.stage in ("kappa", "campaign", "strengthen", "rebase") and a.epoch_s is None:
             ap.error(f"--stage {a.stage} needs --epoch-s (the Delta the stage runs at)")
-        if a.stage in ("campaign", "scaleout") and not a.tuned:
+        if a.stage in ("campaign", "scaleout", "rebase") and not a.tuned:
             ap.error(f"--stage {a.stage} needs --tuned (deploy/tuned.yaml)")
         kw = {"knee": {"delta": a.knee_delta}, "kappa": {"delta": a.epoch_s, "kappas": tuple(a.kappa_grid)},
               "pilot": {"delta": a.epoch_s or TESTBED_DELTA}, "strengthen": {"delta": a.epoch_s, "kappa": kappa}}
@@ -469,13 +504,14 @@ def main(argv=None) -> None:
             rows = es.build(a.order_seed)
         else:
             rows = (build_campaign(a.epoch_s, a.order_seed) if a.stage == "campaign"
+                    else build_rebase(a.epoch_s, a.order_seed) if a.stage == "rebase"
                     else build_stage(a.stage, **kw.get(a.stage, {})))
         if kappa is not None:
             rows = apply_kappa(rows, kappa)
         if a.tuned:
             rows = apply_tuned(rows, load_tuned(a.tuned))
         write_csv(rows, a.out)
-        if a.stage == "campaign":
+        if a.stage in ("campaign", "rebase"):
             side = a.out.with_suffix(".order.yaml")
             side.write_text(f"# run order of {a.out.name}: seed blocks ascending, each shuffled by one "
                             f"random.Random(order_seed)\norder_seed: {a.order_seed}\nrows: {len(rows)}\n")

@@ -255,3 +255,83 @@ def test_cli_builds_the_campaign_with_kappa_tuned_and_an_order_sidecar(tmp_path)
     assert side["order_seed"] == mx.CAMPAIGN_ORDER_SEED and side["rows"] == 638
     with pytest.raises(SystemExit):
         mx.main(["--stage", "campaign", "--tuned", str(tmp_path / "t.yaml"), "--kappa", "4", "--out", str(out)])  # no Delta
+
+
+# ------------------------------------------------------------------ rebase (DEPF the deployed posted rule; evaluation)
+
+#: The E-D DEPF rows already run on evaluation seeds (uniform mix): not built again.
+ED_DEPF_DONE = {f"E-D_DEPF_W0-rho{rho:g}_tight_seed-{s}" for rho in (1.0, 1.5, 3.0) for s in range(101, 107)}
+
+
+def test_rebase_is_the_depf_twins_the_depf_ablations_and_the_price_binding_sweep():
+    from collections import Counter
+
+    rows = mx.build_rebase(delta=1.5)
+    assert len(rows) == 193 and len({r["run_id"] for r in rows}) == 193
+    assert Counter((r["experiment"], r["arm"]) for r in rows) == {
+        ("E-A", "DEPF"): 100, ("E-D", "DEPF"): 6, ("E-E", "DEPF"): 15, ("E-F", "DEPF"): 10, ("E-G", "DEPF"): 12,
+        ("E-M", "DEPF"): 10, **{("E-B", a): 5 for a in ("DEPF-GOV0", "DEPF-PX0", "DEPF-LED0", "DEPF-FED0")},
+        ("E-K", "DEPF"): 10, ("E-K", "MKT0"): 10}
+    camp = mx.build_campaign(delta=1.5)
+    # a: the DEPF twin of every campaign DEP row (same factors and seeds), less the E-D rows already run
+    twins = {r["run_id"].replace("_DEP_", "_DEPF_"): r for r in camp if r["arm"] == "DEP"}
+    assert len(twins) == 171 and ED_DEPF_DONE <= set(twins)
+    got = {r["run_id"]: r for r in rows if r["arm"] == "DEPF" and r["experiment"] != "E-K"}
+    assert set(got) == set(twins) - ED_DEPF_DONE
+    keep = set(mx.FIELDS) - {"run_id", "arm", "hypothesis"}
+    assert all({k: got[i][k] for k in keep} == {k: twins[i][k] for k in keep} for i in got)
+    assert {r["mix"] for r in got.values() if r["experiment"] == "E-D"} == {"cqi_chain"}
+    # b: the E-B ablations on DEPF, on the campaign's E-B cells and seeds (PX0 on W1, as there)
+    eb = {(r["arm"], r["workload"], r["rho"], r["seed"]) for r in camp if r["experiment"] == "E-B"
+          and r["arm"] in ("GOV0", "PX0", "LED0", "FED0")}
+    assert {(r["arm"].removeprefix("DEPF-"), r["workload"], r["rho"], r["seed"]) for r in rows
+            if r["experiment"] == "E-B"} == eb
+    # c: the price-binding sweep, the kappa in the run id
+    ek = [r for r in rows if r["experiment"] == "E-K"]
+    assert sorted((r["arm"], r["kappa"], r["seed"]) for r in ek) == sorted(
+        product(("DEPF", "MKT0"), (1.0, 2.0), range(101, 106)))
+    assert {(r["workload"], r["rho"], r["deadline"]) for r in ek} == {("W0", 1.5, "tight")}
+    assert "E-K_DEPF_W0-rho1.5_tight_k1_seed-101" in {r["run_id"] for r in ek}
+    assert {r["kappa"] for r in rows if r["experiment"] != "E-K"} == {None}
+    # every row: evaluation seeds, full length, at the stage's Delta, runnable, and new
+    assert {r["seed_role"] for r in rows} == {"evaluation"} and {r["seed"] for r in rows} <= set(mx.EVALUATION_SEEDS)
+    assert {(r["delta"], r["minutes"], r["warmup_s"], r["measurement_s"], r["venue"]) for r in rows} == {
+        (1.5, mx.RUN_MIN, 240, 600, "testbed")}
+    assert all(m.matrix_refusal(r) is None for r in rows)
+    ids = {r["run_id"] for r in rows}
+    assert not ids & {r["run_id"] for r in camp} and not ids & ED_DEPF_DONE
+    # the E-K kappas survive the campaign's kappa; every other row takes it
+    k = mx.apply_kappa(rows, 4.0)
+    assert sorted((r["run_id"], r["kappa"]) for r in k if r["experiment"] == "E-K") == sorted(
+        (r["run_id"], r["kappa"]) for r in ek)
+    assert {r["kappa"] for r in k if r["experiment"] != "E-K"} == {4.0}
+
+
+def test_rebase_order_is_seeded_shuffled_and_blocked_by_seed_and_refuses_non_evaluation_seeds():
+    rows = mx.build_rebase(delta=1.5)
+    seeds = [r["seed"] for r in rows]
+    assert seeds == sorted(seeds)
+    assert [r["run_id"] for r in rows] == [r["run_id"] for r in mx.build_rebase(delta=1.5)]
+    assert [r["run_id"] for r in rows] != [r["run_id"] for r in mx.build_rebase(1.5, mx.CAMPAIGN_ORDER_SEED + 1)]
+    block = [r["run_id"] for r in rows if r["seed"] == 101]
+    assert block != sorted(block)  # shuffled within the seed
+    for seed in (*mx.DEVELOPMENT_SEEDS, *mx.TUNING_SEEDS):
+        with pytest.raises(ValueError, match="seed"):
+            mx.check_campaign_seeds(rows[:3] + [{**rows[3], "seed": seed}])
+
+
+def test_cli_builds_rebase_tuned_at_the_drivers_delta_keeping_the_e_k_kappas(tmp_path):
+    (tmp_path / "t.yaml").write_text("posted_cap: 20.0\nposted_onset: 0.0\ncbba_parallelism: 64.0\n")
+    (tmp_path / "k.yaml").write_text("kappa: 4.0\n")
+    out = tmp_path / "rebase.csv"
+    args = ["--stage", "rebase", "--kappa-file", str(tmp_path / "k.yaml"), "--out", str(out)]
+    with pytest.raises(SystemExit):
+        mx.main(args + ["--tuned", str(tmp_path / "t.yaml")])  # Delta is the operator's, never defaulted
+    with pytest.raises(SystemExit):
+        mx.main(args + ["--epoch-s", "1.5"])  # never untuned
+    mx.main(args + ["--epoch-s", "1.5", "--tuned", str(tmp_path / "t.yaml")])
+    rows = mx.read_matrix(out)
+    assert [r["run_id"] for r in rows] == [r["run_id"] for r in mx.build_rebase(delta=1.5)]
+    assert {(r["delta"], r["cap"], r["onset"], r["parallelism"]) for r in rows} == {(1.5, 20.0, 0.0, 64.0)}
+    assert sorted({r["kappa"] for r in rows}) == [1.0, 2.0, 4.0]
+    assert {r["kappa"] for r in rows if r["experiment"] != "E-K"} == {4.0}
