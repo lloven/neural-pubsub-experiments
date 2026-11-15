@@ -22,7 +22,7 @@ Writes, into ``--out``:
 With ``--split-rtt-ms b`` the same deploy directory serves two hosts (``scripts.scaleout.stage``, two-host split):
 each service is labelled ``nps.part`` (``stage.split_parts``: a cloud and its edges on one host) and each host
 starts its own part. The network keeps its subnet and every fixed address; its bridge gets a fixed name, so the
-stage can join the two hosts' bridges into one layer-2 segment with a VXLAN link, and an MTU that fits the encapsulation.
+stage can join the two hosts' bridges into one layer-2 segment (a tap port each, frames over TCP), and the link's MTU.
 The gateway is ``10.77.0.${NPS_GW}``, one per host, outside every node's /24. Toward a /24 on the other host a
 container delays by r_v - b/2 instead of r_v (its own band, 1:2), so with the measured base RTT b of the wire the
 round trip stays r_u + r_v, the value wan.yaml records; every other rule is the single-host one.
@@ -47,6 +47,7 @@ from src.market.routes import TEMPLATES, Cloud, EdgeSite, Topology, leaf_family
 
 MIN_BROKERS, MAX_BROKERS = 3, 32
 REPO = Path(__file__).resolve().parents[2]
+EDGE_DELAY_MS, CLOUD_DELAY_MS = 15.0, 5.0  # one-way egress delays r of an edge and of a cloud
 PASS_ENV = ("ALLOCATOR", "FEDERATION", "RESERVATION_LEDGER", "GOVERNANCE", "PRICES", "ARM", "HBA_SEED",
             "CBBA_PARALLELISM", "CBBA_MAX_ROUNDS", "OFFERED_TEMPLATES", "POSTED_CAP", "POSTED_ONSET")
 
@@ -168,8 +169,8 @@ def compose(topo: Topology, delay_ms: dict[str, float], n_w: int, p_star: int, c
     return {"name": "nps-emu", "services": svcs, "networks": {"emu": net}}
 
 
-def generate(out, *, clouds: int, edges_per_cloud: int, bench, models, edge_delay_ms: float = 15.0,
-             cloud_delay_ms: float = 5.0, templates=tuple(TEMPLATES), cpuset: str | None = None, split_rtt_ms: float | None = None) -> Topology:
+def generate(out, *, clouds: int, edges_per_cloud: int, bench, models, edge_delay_ms: float = EDGE_DELAY_MS,
+             cloud_delay_ms: float = CLOUD_DELAY_MS, templates=tuple(TEMPLATES), cpuset: str | None = None, split_rtt_ms: float | None = None) -> Topology:
     out = Path(out)
     topo = nested_topology(clouds, edges_per_cloud)
     counts = export_counts(topo, templates)
@@ -201,8 +202,8 @@ def main(argv=None) -> None:
     ap.add_argument("--edges-per-cloud", type=int, required=True, help="M")
     ap.add_argument("--bench", required=True, help="bench file the sampler is fitted to")
     ap.add_argument("--models", default="deploy/models.yaml")
-    ap.add_argument("--edge-delay-ms", type=float, default=15.0)
-    ap.add_argument("--cloud-delay-ms", type=float, default=5.0)
+    ap.add_argument("--edge-delay-ms", type=float, default=EDGE_DELAY_MS)
+    ap.add_argument("--cloud-delay-ms", type=float, default=CLOUD_DELAY_MS)
     ap.add_argument("--cpuset", default=None, help="pin every container to these cores (a testbed VM: 1-<n-1>)")
     ap.add_argument("--split-rtt-ms", type=float, default=None,
                     help="two hosts (stage.split_parts) with this measured base RTT between them")

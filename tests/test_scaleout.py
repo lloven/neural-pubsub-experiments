@@ -246,3 +246,77 @@ def test_split_keeps_addresses_wan_table_and_every_emulated_round_trip(tmp_path,
 def test_split_refuses_a_base_rtt_the_shaping_cannot_absorb(tmp_path):
     with pytest.raises(ValueError, match="base RTT"):
         _gen(tmp_path, 2, 7, split_rtt_ms=12.0, cloud_delay_ms=5.0)
+
+
+# ------------------------------------------------------------------ the split's layer-2 link (l2tcp)
+
+
+def test_l2tcp_carries_whole_frames_both_ways_and_reports_a_dropped_connection():
+    """Frames from the tap go out length-prefixed on the TCP stream and arrive whole on the tap the other way, from
+    a 1-byte frame to one at the tap MTU; when the peer closes, the link returns its reason (the process exits 1)."""
+    import queue
+    import socket
+    import struct
+    import threading
+
+    from scripts.scaleout import l2tcp as l2
+
+    ours, peer = socket.socketpair()
+    peer.settimeout(5)
+    tap_out, tap_in = queue.Queue(), queue.Queue()  # the fake tap: frames the kernel hands us, frames we write
+    why = []
+    t = threading.Thread(target=lambda: why.append(l2.forward(tap_out.get, tap_in.put, ours)), daemon=True)
+    t.start()
+    frames = [b"\x01", bytes(range(256)) * 5 + b"x" * 214, b"\xff" * (1500 + 14)]
+    for f in frames:
+        tap_out.put(f)
+    for f in frames:
+        n, = struct.unpack("!H", l2._recv(peer, 2))
+        assert l2._recv(peer, n) == f
+    peer.sendall(b"".join(struct.pack("!H", len(f)) + f for f in frames))
+    assert [tap_in.get(timeout=5) for _ in frames] == frames
+    peer.close()
+    t.join(5)
+    assert why and "closed" in why[0]
+
+
+def test_l2tcp_listener_accepts_only_its_peer():
+    import socket
+    import threading
+
+    import pytest
+
+    from scripts.scaleout import l2tcp as l2
+
+    port = socket.create_server(("127.0.0.1", 0)).getsockname()[1]
+    for peer, ok in (("127.0.0.1", True), ("127.0.0.2", False)):
+        got = []
+
+        def accept():
+            try:
+                got.append(l2.listen(("127.0.0.1", port), peer, wait=1.0))
+            except TimeoutError:  # nobody but the wrong caller within the wait
+                pass
+
+        t = threading.Thread(target=accept, daemon=True)
+        t.start()
+        s = l2.connect(("127.0.0.1", port), wait=2.0)
+        t.join(3)
+        assert bool(got) == ok
+        s.close()
+        for g in got:
+            g.close()
+    with pytest.raises(OSError):
+        l2.connect(("127.0.0.1", port), wait=0.0)
+
+
+def test_l2tcp_probe_reports_the_median_round_trip():
+    import socket
+    import threading
+
+    from scripts.scaleout import l2tcp as l2
+
+    srv = socket.create_server(("127.0.0.1", 0))
+    threading.Thread(target=l2.echo, args=(srv,), daemon=True).start()
+    ms = l2.rtt(srv.getsockname(), n=5, wait=2.0)
+    assert 0 < ms < 100

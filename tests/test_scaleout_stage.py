@@ -500,12 +500,13 @@ def test_stage_wrapper_builds_the_scaleout_rows_and_forwards_a_dry_run(tmp_path)
 
 @pytest.fixture
 def split_remote(remote, monkeypatch):
-    """The fake VMs answer per host: metrics only for the nodes the command names, a ping summary, and a tar of
-    the second host's run files (base64) that the first host receives on stdin."""
+    """The fake VMs answer per host: metrics only for the nodes the command names, a ping summary, the tunnel
+    probe's median round trip (``remote.tunnel_ms``), a running link, and a tar of the second host's run files
+    (base64) that the first host receives on stdin."""
     import re
 
     fake = m._exec
-    remote.inputs = []
+    remote.inputs, remote.tunnel_ms, remote.link = [], "0.950", "true"
 
     def ex(vm, cmd, **k):
         if "/metrics" in cmd:
@@ -515,6 +516,12 @@ def split_remote(remote, monkeypatch):
         if cmd.endswith("ping -c 10 -q 10.0.0.3"):
             remote.cmds.append((vm.name, cmd))
             return "--- 10.0.0.3 ping statistics ---\nrtt min/avg/max/mdev = 0.412/0.800/1.060/0.100 ms\n"
+        if "l2tcp.py rtt" in cmd:
+            remote.cmds.append((vm.name, cmd))
+            return remote.tunnel_ms + "\n"
+        if "docker inspect" in cmd and st.SPLIT_LINK in cmd:
+            remote.cmds.append((vm.name, cmd))
+            return remote.link + "\n"
         if "base64 -w0" in cmd:
             remote.cmds.append((vm.name, cmd))
             return "QkFTRTY0VEFS"
@@ -537,23 +544,29 @@ def _split_row(rows, k=2, mm=7):
 
 
 @pytest.mark.parametrize("k,mm", [(2, 7), (4, 3)])
-def test_a_split_run_brings_up_each_half_on_its_host_joined_by_one_vxlan_link(split_remote, rows, k, mm):
+def test_a_split_run_brings_up_each_half_on_its_host_joined_by_one_tcp_layer2_link(split_remote, rows, k, mm):
     r = _split_row(rows, k, mm)
     res = st.run_one(r, session="s", tokens_per_demand=TPD)
     assert res["status"] == "completed" and res["gate"]["ok"]
     on = {h: [c for v, c in split_remote.cmds if v == h] for h in ("vm2", "vm3")}
     assert {v for v, _ in split_remote.cmds} == {"vm2", "vm3"}
     parts = st.split_parts(k, mm)
-    for h, peer, part, gw in (("vm2", "10.0.0.3", parts[0], 1), ("vm3", "10.0.0.2", parts[1], 2)):
+    for h, end, part, gw in (("vm2", f"--listen 10.0.0.2:{st.SPLIT_PORT} --peer 10.0.0.3", parts[0], 1),
+                             ("vm3", f"--connect 10.0.0.2:{st.SPLIT_PORT}", parts[1], 2)):
         cmds = on[h]
         idx = lambda s: next(i for i, c in enumerate(cmds) if s in c)  # noqa: E731
-        assert idx(".stale") < idx("scripts.scaleout.gen_topology") < idx("up --no-start") < idx("type vxlan") \
-            < idx(" up -d") < idx("--profile gen") < idx(" down")
-        gen = cmds[idx("scripts.scaleout.gen_topology")]
-        assert "--split-rtt-ms 0.800" in gen and f"--cpuset {st.cpuset(PAIR)}" in gen
-        link = cmds[idx("type vxlan")]
-        assert f"remote {peer} dstport {st.SPLIT_PORT}" in link and f"master {st.SPLIT_BRIDGE}" in link
-        assert f"mtu {st.SPLIT_MTU}" in link and "--network host" in link
+        last = lambda s: max(i for i, c in enumerate(cmds) if s in c)  # noqa: E731
+        assert idx(".stale") < idx("scripts.scaleout.gen_topology") < idx(f"docker rm -f {st.SPLIT_LINK}") \
+            < idx("up --no-start") < idx("l2tcp.py link") < last("scripts.scaleout.gen_topology") < idx(" up -d") \
+            < idx("--profile gen") < idx("docker inspect") < idx(" down")
+        assert "ip link del nps-vx0" in cmds[idx(f"docker rm -f {st.SPLIT_LINK}")]  # a stale VXLAN port goes too
+        gens = [c for c in cmds if "scripts.scaleout.gen_topology" in c]
+        assert len(gens) == 2 and all(f"--cpuset {st.cpuset(PAIR)}" in g for g in gens)
+        assert "--split-rtt-ms 0.800" in gens[0] and "--split-rtt-ms 0.950" in gens[1]  # host ping, then tunnel
+        link = cmds[idx("l2tcp.py link")]
+        assert link.endswith(end) and f"docker run -d --name {st.SPLIT_LINK} --privileged --network host" in link
+        assert f"--tap {st.SPLIT_TAP} --bridge {st.SPLIT_BRIDGE} --mtu {st.SPLIT_MTU} " in link
+        assert "-v $PWD:/w:ro" in link and "/w/scripts/scaleout/l2tcp.py" in link
         up = cmds[idx(" up -d")]
         assert f"NPS_GW={gw} " in up and f"RUN_ID={r['run_id']}" in up
         named = set(up.split(" up -d ", 1)[1].split())
@@ -561,7 +574,15 @@ def test_a_split_run_brings_up_each_half_on_its_host_joined_by_one_vxlan_link(sp
         gens = cmds[idx("--profile gen")]
         mine = {f"g-e{int(v[2:]) - k}" for v in part if int(v[2:]) > k}
         assert set(gens.split("--no-deps ", 1)[1].split()) == mine
-        assert any(f"link del {st.SPLIT_VXLAN}" in c for c in cmds[idx(" down") - 1:])
+        down = cmds[last(f"docker rm -f {st.SPLIT_LINK}")]
+        assert last(f"docker rm -f {st.SPLIT_LINK}") > idx("--profile gen") and f"ip link del {st.SPLIT_TAP}" in down
+    # the tunnel's base RTT: probe echo on the second host, timed round trips from the first, both on the segment
+    echo = next(c for c in on["vm3"] if "l2tcp.py echo" in c)
+    rtt = next(c for c in on["vm2"] if "l2tcp.py rtt" in c)
+    assert f"--network {st.PROJECT}_emu --ip {st.PROBE_IPS[1]}" in echo and f"--ip {st.PROBE_IPS[0]}" in rtt
+    assert f"--to {st.PROBE_IPS[1]}:{st.PROBE_PORT}" in rtt
+    assert on["vm3"].index(echo) > next(i for i, c in enumerate(on["vm3"]) if "l2tcp.py link" in c)
+    assert not any("l2tcp.py rtt" in c for c in on["vm3"]) and not any("l2tcp.py echo" in c for c in on["vm2"])
     t0 = {h: next(c for c in on[h] if "--profile gen" in c).split("T0=")[1].split()[0] for h in on}
     assert t0["vm2"] == t0["vm3"]  # one offered clock for both halves
     cross = [c for c in on["vm2"] if "/health" in c and "10.77." in c]
@@ -585,8 +606,8 @@ def test_a_split_run_collects_both_hosts_into_one_run_directory(split_remote, ro
     assert set(cpu["hosts"]) == {"vm2", "vm3"} and cpu["busy"] == max(d["busy"] for d in cpu["hosts"].values())
     assert cpu["hosts"]["vm3"]["busy"] == pytest.approx(0.7)
     man = json.loads(next(v for p, v in split_remote.files.items() if p.endswith("manifest.json")))
-    assert man["split"] == {"hosts": ["vm2", "vm3"], "base_rtt_ms": 0.8, "fabric": "vxlan",
-                            "parts": [list(p) for p in st.split_parts(2, 7)]}
+    assert man["split"] == {"hosts": ["vm2", "vm3"], "link": "tap-tcp", "port": st.SPLIT_PORT, "host_rtt_ms": 0.8,
+                            "base_rtt_ms": 0.95, "parts": [list(p) for p in st.split_parts(2, 7)]}
     flags = json.loads(next(v for p, v in split_remote.files.items() if p.endswith("flags.json")))
     assert flags["split"] == man["split"]
 
@@ -604,7 +625,46 @@ def test_a_split_run_tears_down_both_hosts_when_a_step_raises(split_remote, rows
         st.run_one(_split_row(rows), session="s", tokens_per_demand=TPD)
     for h in ("vm2", "vm3"):
         cmds = [c for v, c in split_remote.cmds if v == h]
-        assert any(" down" in c for c in cmds) and any(f"link del {st.SPLIT_VXLAN}" in c for c in cmds)
+        assert any(" down" in c for c in cmds) and sum(f"docker rm -f {st.SPLIT_LINK}" in c for c in cmds) == 2  # before, after
+
+
+def test_a_split_run_fails_on_a_tunnel_base_rtt_the_shaping_cannot_absorb(split_remote, rows):
+    """r - b/2 toward the other host must stay non-negative for every node (the cloud's r is 5 ms): no clamping."""
+    split_remote.tunnel_ms = "10.400"
+    with pytest.raises(RuntimeError, match="tunnel base RTT 10.400 ms"):
+        st.run_one(_split_row(rows), session="s", tokens_per_demand=TPD)
+    for h in ("vm2", "vm3"):
+        cmds = [c for v, c in split_remote.cmds if v == h]
+        assert not any(" up -d" in c for c in cmds) and sum("scripts.scaleout.gen_topology" in c for c in cmds) == 1
+        assert any(" down" in c for c in cmds) and sum(f"docker rm -f {st.SPLIT_LINK}" in c for c in cmds) == 2
+    man = json.loads(next(v for p, v in split_remote.files.items() if p.endswith("manifest.json")))
+    assert man["status"] == "failed" and man["split"]["base_rtt_ms"] == 10.4
+
+
+def test_a_split_run_fails_when_its_link_went_down_during_the_run(split_remote, rows):
+    split_remote.link = "false"
+    with pytest.raises(RuntimeError, match="link"):
+        st.run_one(_split_row(rows), session="s", tokens_per_demand=TPD)
+
+
+def test_link_teardown_is_safe_when_nothing_exists(tmp_path):
+    """The teardown (also the pre-run cleanup, run checked) exits 0 on a host with no link container, no probe and
+    no tap, and still asks for the tap and a stale VXLAN port to go."""
+    import subprocess
+
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "docker").write_text('#!/bin/sh\necho "docker $*" >> "$LOG"\n[ "$1" = run ] || { echo "No such container" >&2; '
+                                 'exit 1; }\nwhile [ "$1" != -c ]; do shift; done\nexec sh -c "$2"\n')
+    (bin_ / "ip").write_text('#!/bin/sh\necho "ip $*" >> "$LOG"\necho "Cannot find device" >&2\nexit 1\n')
+    for f in bin_.iterdir():
+        f.chmod(0o755)
+    env = {"PATH": f"{bin_}:/usr/bin:/bin", "LOG": str(tmp_path / "log")}
+    for _ in range(2):
+        assert subprocess.run(["sh", "-c", st._UNLINK], env=env, capture_output=True).returncode == 0
+    log = (tmp_path / "log").read_text()
+    assert f"ip link del {st.SPLIT_TAP}" in log and "ip link del nps-vx0" in log
+    assert f"docker rm -f {st.SPLIT_LINK} {st.PROBE}" in log
 
 
 def test_a_split_run_fails_when_the_halves_cannot_reach_each_other(split_remote, rows, monkeypatch):

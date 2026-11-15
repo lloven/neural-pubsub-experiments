@@ -33,13 +33,19 @@ run on two VMs (``SPLIT_PAIR``, venue ``vm2+vm3``), every other row exactly as b
   one host too. Half the Exports (2 x 8 x 8 of 240) cross hosts.
 - Addressing: one deploy directory, generated identically on both hosts (``gen_topology --split-rtt-ms``); each host
   starts its own half by service name. Both hosts' emulation bridges carry 10.77.0.0/16 with the single-host fixed
-  addresses and are joined by one unicast VXLAN port (``SPLIT_VXLAN``, the VMs' own IPs as underlay; container MTU
-  ``SPLIT_MTU``), so containers keep their addresses and their per-container netem rules. A gateway per host
-  (10.77.0.1, 10.77.0.2) keeps the segment free of duplicate addresses.
+  addresses and are joined by one layer-2 link: a tap port ``SPLIT_TAP`` on each bridge, its Ethernet frames over one
+  TCP connection between the VMs (``scripts.scaleout.l2tcp``, container ``SPLIT_LINK``; the first VM listens on
+  ``SPLIT_PORT``, accepting only the second), since the VMs' firewalls pass only TCP 8080-8092 between them. The link
+  carries whole frames, so tap, bridge and containers share Docker's default MTU ``SPLIT_MTU``. Containers keep their
+  addresses and their per-container netem rules. A gateway per host (10.77.0.1, 10.77.0.2) keeps the segment free of
+  duplicate addresses.
 - Shaping: within a host, unchanged. Toward the other host's /24s a container delays r_v - b/2 instead of r_v, with
-  b the mean of ``ping -c 10`` between the VMs measured before generation (recorded in the manifest), so a
-  cross-host round trip is (r_u - b/2) + (r_v - b/2) + b = r_u + r_v, the wan.yaml value deadlines read. The
-  testbed's own pairs carry their 0.53-1.06 ms base RTT on top of rtt_ms (deploy/wan.yaml); here it is given back.
+  b the tunnel's base RTT: the median TCP round trip between two probe containers on the joined segment
+  (``PROBE_IPS``, no netem), measured once the link is up, after which the deploy directory is generated again with
+  it (the first generation, at the VMs' ``ping -c 10`` mean, only creates the network). A cross-host round trip is
+  then (r_u - b/2) + (r_v - b/2) + b = r_u + r_v, the wan.yaml value deadlines read; a b that would make r_v - b/2
+  negative fails the run. Both b and the ping mean are in the manifest. The testbed's own pairs carry their
+  0.53-1.06 ms base RTT on top of rtt_ms (deploy/wan.yaml); here it is given back.
 - Clocks: both halves get the same EPOCH_T0 and generator T0 from the driver and tick on their NTP-synced clocks,
   as the testbed's VMs do; tick lines, Export tags and the traffic gate's lateness compare clocks across hosts the
   way they compare them across testbed VMs.
@@ -47,7 +53,8 @@ run on two VMs (``SPLIT_PAIR``, venue ``vm2+vm3``), every other row exactly as b
   teardown the second host's run files are packed and unpacked into the first host's run directory, where a name
   already present fails the run (``tar -k``); cpu.json holds both hosts' readings, gated on the busier
   (``cpu_merge``), and inference-metrics.json every node's; the gate then runs once, on the first host.
-- Teardown: on both hosts, the VXLAN port, the compose project and the chown, whatever happened.
+- Teardown: on both hosts, the link and probe containers and the tap (``_UNLINK``, also run before the start), the
+  compose project and the chown, whatever happened. A link that went down during the run fails it.
 - Queues: the pair's queue starts when vm2's and vm3's own queues end; vm1 and vm4 run theirs meanwhile.
 
     python3 -m scripts.scaleout.stage lambdas --tokens-per-demand 3615        # writes deploy/scaleout_lambda.yaml
@@ -88,9 +95,13 @@ CORE_PER_NODE = 0.03        # assumed: the sampled-sleep server's HTTP and the p
 CORE_HEADROOM = 0.8         # the estimate must stay within 80% of the emulation cores
 STARVED = 0.8               # measured busy share of the emulation cores above this fails the run
 FED_TIMEOUT_S = 180
-#: Two-host split: the hosts' emulation bridges, joined by one VXLAN link, form one layer-2 segment 10.77.0.0/16; the
-#: containers' MTU leaves room for the 50-byte VXLAN header under a 1450-byte (OpenStack tenant) host MTU.
-SPLIT_BRIDGE, SPLIT_VXLAN, SPLIT_MTU, SPLIT_VNI, SPLIT_PORT = "nps-emu0", "nps-vx0", 1400, 77, 4789
+#: Two-host split: the hosts' emulation bridges, joined by one layer-2 link over TCP, form one segment 10.77.0.0/16.
+#: 8091 is in the band the VMs' firewalls pass; no E-S run listens on a host port (no published ports, no tc agent).
+SPLIT_BRIDGE, SPLIT_TAP, SPLIT_MTU, SPLIT_PORT, SPLIT_LINK = "nps-emu0", "nps-tap0", 1500, 8091, "nps-l2tcp"
+#: The tunnel's base-RTT probe: an echo on the second host and timed round trips from the first, on 10.77.0.0/24 (no
+#: node's /24, past both gateways).
+PROBE, PROBE_IPS, PROBE_PORT, PROBE_N = "nps-probe", ("10.77.0.11", "10.77.0.12"), 9000, 20
+L2TCP = "/w/scripts/scaleout/l2tcp.py"  # the delivered code dir, mounted read-only
 #: The hosts of every split row (``needs_split``); vm4 keeps its own queue meanwhile, vm1's 3 cores cannot hold half.
 SPLIT_PAIR = ("vm2", "vm3")
 PUSH_TIMEOUT_SHARE = 0.25  # an Export push times out after Delta / 4 (``DomainBroker._push_export``)
@@ -402,15 +413,27 @@ def _get(port: int, path: str, ip: str = "127.0.0.1") -> str:
     return _METRICS.format(ip=ip, p=port, path=path)
 
 
-def _vxlan(peer_ip: str) -> str:
-    """Join this host's emulation bridge to the peer's: one VXLAN port, unicast to the peer VM."""
-    return (f"docker run --rm --privileged --network host --entrypoint sh {IMAGE} -c "
-            f"'ip link del {SPLIT_VXLAN} 2>/dev/null; ip link add {SPLIT_VXLAN} type vxlan id {SPLIT_VNI} "
-            f"remote {peer_ip} dstport {SPLIT_PORT} && ip link set {SPLIT_VXLAN} mtu {SPLIT_MTU} "
-            f"master {SPLIT_BRIDGE} && ip link set {SPLIT_VXLAN} up'")
+def _link(own_ip: str, peer_ip: str, listen: bool) -> str:
+    """This host's end of the layer-2 link: the tap on its emulation bridge, frames over TCP to the peer VM."""
+    end = f"--listen {own_ip}:{SPLIT_PORT} --peer {peer_ip}" if listen else f"--connect {peer_ip}:{SPLIT_PORT}"
+    return (f"docker run -d --name {SPLIT_LINK} --privileged --network host --cpuset-cpus {m.CONTROL_CPUSET} "
+            f"-v $PWD:/w:ro --entrypoint python3 {IMAGE} {L2TCP} link --tap {SPLIT_TAP} --bridge {SPLIT_BRIDGE} "
+            f"--mtu {SPLIT_MTU} {end}")
 
 
-_UNLINK = f"docker run --rm --privileged --network host --entrypoint ip {IMAGE} link del {SPLIT_VXLAN}"
+def _probe(serve: bool) -> str:
+    """One end of the base-RTT probe on the joined segment: the echo (detached, one connection) or the timer."""
+    run, tail = (f"-d --name {PROBE}", f"echo --port {PROBE_PORT}") if serve else \
+        ("", f"rtt --to {PROBE_IPS[1]}:{PROBE_PORT} -n {PROBE_N}")
+    return (f"docker run {run}{' ' if run else ''}--rm --network {PROJECT}_emu --ip {PROBE_IPS[serve]} "
+            f"--cpuset-cpus {m.CONTROL_CPUSET} -v $PWD:/w:ro --entrypoint python3 {IMAGE} {L2TCP} {tail}")
+
+
+#: The link's teardown on one host, exit 0 when nothing exists, nonzero while the tap remains; nps-vx0 is a stale
+#: VXLAN port of an earlier split.
+_UNLINK = (f"docker rm -f {SPLIT_LINK} {PROBE} >/dev/null 2>&1; docker run --rm --privileged --network host "
+           f"--entrypoint sh {IMAGE} -c 'ip link del {SPLIT_TAP} 2>/dev/null; ip link del nps-vx0 2>/dev/null; "
+           f"! ip link show {SPLIT_TAP} >/dev/null 2>&1'")
 
 
 def cpu_failures(doc) -> list[str]:
@@ -424,10 +447,11 @@ def cpu_failures(doc) -> list[str]:
 def run_one(r: dict, *, session: str, tokens_per_demand: float, kappa=None,
             dry_run: bool = False) -> dict:
     """One E-S row on its VM (``r['venue']``), or on its two VMs (a split row: ``split_parts``, one half each, the
-    bridges joined by VXLAN, both halves' files collected on the first VM and gated there); returns its status and
+    bridges joined by a layer-2 link over TCP, both halves' files collected on the first VM and gated there); returns its status and
     gate record."""
     from src.market.ablation import Flags
     from src.market.defaults import DEFAULT_MAX_ROUNDS
+    from scripts.scaleout import gen_topology as gt
     from src.measurement.epoch_log import record_run_inference
 
     hosts = members(r["venue"])
@@ -480,26 +504,42 @@ def run_one(r: dict, *, session: str, tokens_per_demand: float, kappa=None,
            f"-v $PWD:$PWD -w $PWD --entrypoint python3 {IMAGE} -m scripts.scaleout.gen_topology --clouds {k} "
            f"--edges-per-cloud {mm} --bench {BENCH} --models deploy/models.yaml --cpuset {cpuset(r['venue'])} "
            f"--out {rd}/deploy")
-    if split:  # the wire's base RTT, which the cross-host shaping gives back (gen_topology --split-rtt-ms)
+    first = gen
+    if split:  # the VMs' ping mean, until the tunnel's base RTT is measured (below)
         ping = x(f"ping -c 10 -q {vms[hosts[1]].ip}", timeout=60)
-        base = 0.0 if dry_run else ping_mean_ms(ping)
-        manifest["split"] = {"hosts": hosts, "base_rtt_ms": base, "fabric": "vxlan", "parts": [list(p) for p in parts]}
-        gen += f" --split-rtt-ms {base:.3f}"
+        host_rtt = 0.0 if dry_run else ping_mean_ms(ping)
+        manifest["split"] = {"hosts": hosts, "link": "tap-tcp", "port": SPLIT_PORT, "host_rtt_ms": host_rtt,
+                             "base_rtt_ms": None, "parts": [list(p) for p in parts]}
+        first += f" --split-rtt-ms {host_rtt:.3f}"
     for h in hosts:  # the same deploy directory on every host
-        x(gen, host=h)
+        x(first, host=h)
+    flag_doc = {**flags, "arm": r["arm"], "seed": r["seed"], "emulated": True, "host": r["venue"],
+                "failure_injection": False, "deadline": r["deadline"], "wan_emulation": "netem per container",
+                **{a: env[a] for a in ("HBA_SEED", "CBBA_PARALLELISM", "CBBA_MAX_ROUNDS", "POSTED_CAP",
+                                       "POSTED_ONSET")}, **({"split": manifest["split"]} if split else {})}
     put("manifest.json", manifest)
-    put("flags.json", {**flags, "arm": r["arm"], "seed": r["seed"], "emulated": True, "host": r["venue"],
-                       "failure_injection": False, "deadline": r["deadline"], "wan_emulation": "netem per container",
-                       **{a: env[a] for a in ("HBA_SEED", "CBBA_PARALLELISM", "CBBA_MAX_ROUNDS", "POSTED_CAP",
-                                              "POSTED_ONSET")}, **({"split": manifest["split"]} if split else {})})
+    put("flags.json", flag_doc)
     status = "aborted"
     try:
-        if split:  # networks first, joined, then the containers start
+        if split:  # networks first, joined, the tunnel's base RTT without netem, the deploy dir again, then start
             for h in hosts:
+                x(_UNLINK, host=h)  # a stale link of an earlier run
                 x(f"env {henv[h]} {dc} up --no-start {' '.join(services[h])}", timeout=600, host=h)
             for h in hosts:
-                x(_vxlan(vms[next(o for o in hosts if o != h)].ip), host=h)
+                x(_link(vms[h].ip, vms[next(o for o in hosts if o != h)].ip, listen=h == home), host=h)
+            x(_probe(serve=True), host=hosts[1])
+            base = 0.0 if dry_run else float(x(_probe(serve=False), timeout=180).split()[-1])
+            manifest["split"]["base_rtt_ms"] = base  # flag_doc's too
+            floor = min(gt.EDGE_DELAY_MS, gt.CLOUD_DELAY_MS)
+            if base / 2 > floor:
+                status = "failed"
+                raise RuntimeError(f"{rid}: tunnel base RTT {base:.3f} ms: r - b/2 toward the other host would be "
+                                   f"negative for a {floor:g} ms one-way delay")
             for h in hosts:
+                x(f"{gen} --split-rtt-ms {base:.3f}", host=h)
+            put("manifest.json", manifest)
+            put("flags.json", flag_doc)
+            for h in hosts:  # recreates the containers created above at the measured delays
                 x(f"env {henv[h]} {dc} up -d {' '.join(services[h])}", timeout=600, host=h)
         else:
             x(f"env {envs} {dc} up -d", timeout=600)
@@ -534,6 +574,10 @@ def run_one(r: dict, *, session: str, tokens_per_demand: float, kappa=None,
         if not dry_run and (len(codes) != n_gen or any(c != "0" for c in codes)):
             status = "failed"
             raise RuntimeError(f"{rid}: generator exit codes {codes}")
+        for h in hosts if split and not dry_run else ():
+            if x(f"docker inspect -f '{{{{.State.Running}}}}' {SPLIT_LINK}", check=False, host=h).strip() != "true":
+                status = "failed"
+                raise RuntimeError(f"{rid}: the layer-2 link on {h} went down during the run")
         cpu = {h: cpu_busy(before[h], x(stat, host=h), cpuset(h)) for h in hosts}
         put("cpu.json", cpu_merge(cpu) if split else cpu[home])
         metrics = {}
@@ -555,7 +599,7 @@ def run_one(r: dict, *, session: str, tokens_per_demand: float, kappa=None,
                     f"docker run --rm --cpuset-cpus {m.CONTROL_CPUSET} -v $PWD/{rd}:/r --entrypoint chown {IMAGE} "
                     f"-R $(id -u):$(id -g) /r"]:
                 try:
-                    x(cmd, timeout=300, check=False, host=h)
+                    x(cmd, timeout=300, check=cmd == _UNLINK, host=h)  # a tap left behind is logged
                 except Exception as e:  # noqa: BLE001
                     m.logger.error("%s: teardown step failed on %s: %r (run multi_vm_runner --stop by hand)", rid, h, e)
         if split and not dry_run:  # every node's files into the first host's run directory, a shared name fails
