@@ -312,6 +312,32 @@ def test_a_push_lost_by_a_stalled_sender_is_a_warning_when_its_peers_saw_the_sta
     out = gates.g_traffic(run)
     assert out["failures"] == [] and sorted(out["warnings"]) == sorted([own, *sent, *late])
 
+
+def test_a_push_lost_by_the_clearer_while_its_clearing_overran_is_a_stall(monkeypatch, tmp_path):
+    """E-S EXA W4 rho 1.1 K4M3 Delta 1 seed 101: the clearing in C1's process took 0.59 s at epoch 383 (0.2-0.3 s
+    otherwise) and C1 pushed 9 of its 15 Exports, while only 2 peers' Exports to it went unreplied. The clearer's
+    own line is the evidence: a missing row of the broker that clears (the receiver of /v2/bids) in an epoch whose
+    clearing took over the push timeout is a stall of its sender, warned and capped by STALL_SHARE."""
+    run = tmp_path / "stall"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "smoke" / "stall", run)
+    f = run / "traffic-C.csv"
+    f.write_text("".join(x for x in f.read_text().splitlines(True)
+                         if not (x.split(",")[1] == "133" and {"C", "E2"} == set(x.split(",")[4:6]))))
+    with (run / "traffic-E1.csv").open("a") as g:  # E1 bids at C: C is the clearer
+        g.write("1793117100.6,133,133,exact,E1,C,/v2/bids,control,req,300,3,9,,\n")
+    line = next(json.loads(x) for x in (run / "epochs-C.jsonl").read_text().splitlines() if json.loads(x)["epoch"] == 133)
+
+    def clearing(took):
+        (run / "epochs-exa.jsonl").write_text(json.dumps({**line, "domain": "exa", "t_clear": line["t_tick"] + took}) + "\n")
+
+    clearing(0.2)  # within the push timeout: no evidence, a lost push
+    assert "C epoch 133: 1 Export rows, 2 peers" in gates.g_traffic(run)["failures"]
+    clearing(0.5)
+    own = "C epoch 133: no Export row to E2, its clearing took 0.500 s (push timeout 0.375 s)"
+    monkeypatch.setattr(gates, "STALL_SHARE", 0.3)
+    out = gates.g_traffic(run)
+    assert out["failures"] == [] and own in out["warnings"]
+
 def _ctl_lines(ctl_by_epoch):
     from types import SimpleNamespace
     return [SimpleNamespace(domain=d, epoch=k, control=dict(c)) for k, c in ctl_by_epoch.items() for d in ("E1", "E2")]

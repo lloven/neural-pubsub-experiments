@@ -345,7 +345,8 @@ def g_traffic(run_dir, window=None) -> dict:
     unlogged: a stall, warned as in G-d, failed when a receiver stalls on over STALL_SHARE of the checked epochs. A
     push sent whole whose reply came past the timeout (a request row, no reply row) is a stall of its sender, warned
     and capped the same way, as is a push with no row from a sender whose loop stalled: most of its peers' Exports
-    to it that epoch unreplied within the timeout (a push timing out before it went out whole leaves no row)."""
+    to it that epoch unreplied within the timeout, or it is EXA's clearer and that epoch's clearing, in its process,
+    took over the timeout (a push timing out before it went out whole leaves no row)."""
     import re
 
     from src.broker.b1_v2 import MODES
@@ -356,9 +357,12 @@ def g_traffic(run_dir, window=None) -> dict:
     if not paths or any(r.control.get("arm") in MODES for r in recs):
         return "n/a (no traffic log, or a centralised arm)"
     exports, rounds, to, replied = Counter(), Counter(), defaultdict(Counter), defaultdict(Counter)
+    clearer = None  # EXA: the broker that clears, in whose process the clearing runs
     for p in paths:
         with p.open(newline="") as f:
             for x in csv.DictReader(f):
+                if x["kind"] == "/v2/bids" and x["dir"] == "req":
+                    clearer = x["receiver"]
                 if x["kind"] == "/v2/export" and x["dir"] == "resp" and x["tag"] != "":
                     replied[(x["receiver"], int(x["tag"]))][x["sender"]] += 1
                 if x["dir"] != "req" or x["tag"] == "":
@@ -368,6 +372,7 @@ def g_traffic(run_dir, window=None) -> dict:
                     to[(x["sender"], int(x["tag"]))][x["receiver"]] += 1
                 elif x["kind"] == "/cbba/round" and re.fullmatch(r"p\d+/r\d+", x["key"]):
                     rounds[int(x["tag"])] += 1
+    took = {r.epoch: r.t_clear - r.t_tick for r in read_run(run_dir) if r.domain == "exa" and r.t_clear is not None}
     ticked = defaultdict(set)
     for r in recs:
         ticked[r.domain].add(r.epoch)
@@ -399,13 +404,19 @@ def g_traffic(run_dir, window=None) -> dict:
             timeout = r.epoch_s / 4
             # the sender's own loop stalled: most of its peers pushed to it this epoch and got no reply in time
             deaf = sum(replied[(p, r.epoch)][r.domain] < to[(p, r.epoch)][r.domain] for p in set(ticked) - {r.domain})
+            # or the clearing it hosts held its loop past the timeout (the clearer's own line)
+            busy = took.get(r.epoch, 0) if r.domain == clearer else 0
             if exports[(r.domain, r.epoch)] + len(missing) == peers and all(
-                    late.get((d, r.epoch), 0) > timeout or 2 * deaf > peers for d in missing):
+                    late.get((d, r.epoch), 0) > timeout or 2 * deaf > peers or busy > timeout for d in missing):
                 for d in missing:
                     if late.get((d, r.epoch), 0) > timeout:
                         stalled[(d, r.epoch)] = late[(d, r.epoch)]
                         warn.append(f"{r.domain} epoch {r.epoch}: no Export row to {d}, which ticked "
                                     f"{late[(d, r.epoch)]:.3f} s late (push timeout {timeout:g} s)")
+                    elif busy > timeout:
+                        stalled[(r.domain, r.epoch)] = timeout
+                        warn.append(f"{r.domain} epoch {r.epoch}: no Export row to {d}, its clearing took "
+                                    f"{busy:.3f} s (push timeout {timeout:g} s)")
                     else:
                         stalled[(r.domain, r.epoch)] = timeout
                         warn.append(f"{r.domain} epoch {r.epoch}: no Export row to {d}, its own loop stalled ({deaf} "
