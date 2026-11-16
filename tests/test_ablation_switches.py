@@ -280,3 +280,38 @@ def test_f2_off_removed():
     for p in (ROOT / "src").rglob("*.py"):
         text = p.read_text()
         assert "F2=off" not in text and "F2_OFF" not in text and "f2_off" not in text, p
+
+
+DEPR = Flags(allocator="posted_random_fit")
+
+
+def test_depr_is_depf_with_two_edges():
+    """DEPR (the reallocation-storm papers' random strategy on DEPF): origin edge first, an overflow to an edge drawn
+    uniformly among the other edges with room, DEP's value test. With one other edge it decides as DEPF."""
+    assert Flags.from_env({"ALLOCATOR": "posted_random_fit"}).depr and not DEPR.depf and not DEPR.mkt0
+    p = dict(view_of(hosts_with()).prices)
+    p[("E1", "cb")] = p[("E2", "cb")] + 1.0
+    other = p[("E2", "cb")] + p[("C", "all")]
+    for r, kw in ((offered("r1"), {"prices": p}), (offered("r3", value=other + 0.5), {"prices": p}),
+                  (offered("r4"), {"cap": {**CAP, "vm1": 0.0}}), (offered("c"), {"cap": {**CAP, "vm1": 0.0, "vm2": 0.0}})):
+        a, b = decide(DEPR, r, **kw), decide(DEPF, r, **kw)
+        assert (a.route_id, a.reject_reason, a.price_paid) == (b.route_id, b.reject_reason, b.price_paid)
+
+
+def test_depr_overflow_edge_is_uniform_among_edges_with_room_and_replays():
+    from collections import Counter
+    from types import SimpleNamespace as R
+
+    from src.market.allocators import PostedRandomFitAllocator
+
+    menu = [R(edge=e, blocks=((e, "cb"),), name=f"{e}/{i}") for e in ("E1", "E2", "E3", "E4", "E5") for i in (0, 1)]
+    room = {("E1", "cb"): 0, ("E2", "cb"): 1, ("E3", "cb"): 1, ("E4", "cb"): 1, ("E5", "cb"): 0}  # origin E1 full
+    feasible = [r for r in menu if room[r.blocks[0]]]
+    pick = lambda req: PostedRandomFitAllocator()._order(req, feasible)[0]
+    reqs = [R(req_id=f"r{i:06d}", value=1.0 + i / 7, origin="E1") for i in range(3000)]
+    got = Counter(pick(q).edge for q in reqs)
+    assert set(got) == {"E2", "E3", "E4"} and all(900 < n < 1100 for n in got.values())  # E5 has no room
+    assert all(pick(q).name.endswith("/0") for q in reqs)  # the edge's first menu route
+    assert [pick(q).name for q in reqs[:50]] == [pick(q).name for q in reqs[:50]]  # seeded by the request: replays
+    home = [r for r in menu if r.edge in ("E1", "E3")]
+    assert all(pick_.edge == "E1" for pick_ in (PostedRandomFitAllocator()._order(q, home)[0] for q in reqs[:50]))

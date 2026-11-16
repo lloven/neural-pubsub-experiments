@@ -14,6 +14,7 @@ the host-side reservation lives in ``src.broker.admission``.
 from __future__ import annotations
 
 import math
+import random
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Mapping, Protocol
@@ -122,8 +123,11 @@ class CapacityFirstFitAllocator:
     def choose(self, request, menu: list[Route], view: EpochView,
                uncapped: list[Route] = ()) -> tuple[Route | None, str | None]:
         room = lambda r: all(view.counts.get(b, 0) > 0 for b in r.blocks)
-        feasible = sorted((r for r in menu if room(r)), key=lambda r: r.edge != request.origin)
+        feasible = self._order(request, [r for r in menu if room(r)])
         return (feasible[0], None) if feasible else (None, _no_room(menu, uncapped, room))
+
+    def _order(self, request, feasible: list[Route]) -> list[Route]:
+        return sorted(feasible, key=lambda r: r.edge != request.origin)
 
 
 class PostedFirstFitAllocator(CapacityFirstFitAllocator):
@@ -138,3 +142,17 @@ class PostedFirstFitAllocator(CapacityFirstFitAllocator):
         if route is not None and route_price(route, view.prices) > request.value:
             return None, "priced_out"
         return route, why
+
+
+class PostedRandomFitAllocator(PostedFirstFitAllocator):
+    """DEPR: DEPF with the reallocation-storm papers' random strategy (loven2022stormy): the origin edge's route if it
+    has room, else the first menu route at an edge drawn uniformly among the other edges with room, then DEP's value
+    test. The draw is seeded by the request (id and value), so a run's decisions replay."""
+
+    def _order(self, request, feasible: list[Route]) -> list[Route]:
+        home = [r for r in feasible if r.edge == request.origin]
+        edges = sorted({r.edge for r in feasible} - {request.origin})
+        if home or not edges:
+            return home + [r for r in feasible if r.edge != request.origin]
+        pick = random.Random(f"{request.req_id}/{request.value!r}").choice(edges)
+        return [r for r in feasible if r.edge == pick] + [r for r in feasible if r.edge not in (pick, request.origin)]

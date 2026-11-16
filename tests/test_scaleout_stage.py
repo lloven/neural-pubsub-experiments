@@ -707,3 +707,36 @@ def test_resume_reads_a_split_run_on_its_first_host(cluster, tmp_path, rows, rem
 
     monkeypatch.setattr(m, "_exec", ex)
     assert st._done(done) and seen == ["vm2"]
+
+
+def test_development_twins_clone_evaluation_rows_onto_development_seeds(rows):
+    """A screen on development seeds (DEPR against DEPF): each kept evaluation row of the seed at
+    the same place in the order (101 -> 1, 102 -> 2, 103 -> 3) becomes one row per arm, development role and run id,
+    its host kept; split rows still run after every single-host row."""
+    keep = {(2, 3), (2, 7), (4, 3)}
+    dev = st.development_twins(rows, arms=("DEPF", "DEPR"), shapes=keep, workloads=("W0",))
+    assert len(dev) == 2 * 3 * 3 * 3  # arms x shapes x Deltas x seeds
+    assert {r["seed"] for r in dev} == set(mx.DEVELOPMENT_SEEDS) and {r["seed_role"] for r in dev} == {"development"}
+    assert {r["arm"] for r in dev} == {"DEPF", "DEPR"} and {(r["clouds"], r["edges_per_cloud"]) for r in dev} == keep
+    assert all(r["run_id"].endswith(f"_seed-{r['seed']}") and f"E-S_{r['arm']}_W0" in r["run_id"] for r in dev)
+    assert len({r["run_id"] for r in dev}) == len(dev)
+    mx.check_development_seeds(dev)
+    pair = "+".join(st.SPLIT_PAIR)
+    two = [r for r in dev if r["venue"] == pair]
+    assert {(r["clouds"] * (r["edges_per_cloud"] + 1), r["delta"]) for r in two} == {(16, 1.0)} and len(two) == 12
+    assert [r["venue"] == pair for r in dev] == sorted(r["venue"] == pair for r in dev)  # split rows last
+    assert all(m.ARMS[a] for a in ("DEPF", "DEPR")) and m.ARMS["DEPR"] == {"ALLOCATOR": "posted_random_fit"}
+
+
+def test_a_scaleout_stage_is_all_development_or_all_evaluation(rows):
+    dev = [{**r, "kappa": 4.0, "cap": 20.0, "onset": 0.0, "parallelism": 64.0}
+           for r in st.development_twins(rows, arms=("DEPR",), shapes={(2, 3)}, workloads=("W0",))]
+    ev = [{**r, "kappa": 4.0, "cap": 20.0, "onset": 0.0, "parallelism": 64.0} for r in rows[:4]]
+    ts.check_stage_rows("scaleout", dev, epoch_s=1.5)
+    ts.check_stage_rows("scaleout", ev, epoch_s=1.5)
+    with pytest.raises(SystemExit, match="development"):
+        ts.check_stage_rows("scaleout", dev + ev, epoch_s=1.5)
+    with pytest.raises(SystemExit, match="development or tuning seeds"):  # an evaluation-role row on a development seed
+        ts.check_stage_rows("scaleout", [{**dev[0], "seed_role": "evaluation"}], epoch_s=1.5)
+    with pytest.raises(SystemExit, match="evaluation or tuning seeds"):
+        ts.check_stage_rows("scaleout", [{**ev[0], "seed_role": "development"}], epoch_s=1.5)

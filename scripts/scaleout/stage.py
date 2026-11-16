@@ -328,6 +328,27 @@ def split(rows) -> list[dict]:
                                                      key=lambda r: r["seed"])
 
 
+def development_twins(rows, arms, shapes, workloads, seeds=None) -> list[dict]:
+    """A development screen beside the evaluation stage (e.g. DEPR against DEPF): every DEP row of
+    *rows* (built evaluation rows) in *shapes* ((clouds, edges per cloud)) and *workloads*, on the i-th evaluation
+    seed, becomes one row per arm on the i-th development seed, its host and place kept, so split rows stay last."""
+    from scripts import experiment_matrix_v2 as mx
+
+    seeds = mx.DEVELOPMENT_SEEDS if seeds is None else seeds
+    to = dict(zip(mx.EVALUATION_SEEDS, seeds))
+    out = []
+    for r in rows:
+        if r["arm"] != "DEP" or r["seed"] not in to or r["workload"] not in workloads \
+                or (r["clouds"], r["edges_per_cloud"]) not in shapes:
+            continue
+        head, _, _ = r["run_id"].rpartition("_seed-")
+        for a in arms:
+            out.append({**r, "arm": a, "seed": to[r["seed"]], "seed_role": "development",
+                        "run_id": f"E-S_{a}_{head.split('_', 2)[2]}_seed-{to[r['seed']]}",
+                        "hypothesis": "development screen: DEPR (random overflow edge, loven2022stormy) against DEPF"})
+    return split(out)
+
+
 def build(order_seed: int | None = None) -> list[dict]:
     """The E-S rows of the right-sized matrix (evaluation seeds only), each with its shape's lambda*_shape, on its
     host, in the seeded run order."""

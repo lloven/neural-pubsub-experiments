@@ -61,6 +61,7 @@ from src.market.allocators import (  # noqa: F401 (re-export)
     EpochView,
     PostedAllocator,
     PostedFirstFitAllocator,
+    PostedRandomFitAllocator,
 )
 from src.market.export import (
     CommittedWork,
@@ -440,7 +441,8 @@ class DomainHost:
         """Posted admission of one arrival (a request or a ``Fragment``) at its origin edge, under the view's tag."""
         gov0, fed0 = gov0 or self.flags.gov0, fed0 or self.flags.fed0
         allocator = allocator or (CapacityFirstFitAllocator() if self.flags.mkt0
-                                  else PostedFirstFitAllocator() if self.flags.depf else PostedAllocator())
+                                  else PostedFirstFitAllocator() if self.flags.depf
+                                  else PostedRandomFitAllocator() if self.flags.depr else PostedAllocator())
         request, frag = _unwrap(request, view.epoch)
         if request.origin != self.domain:
             raise ValueError(f"{request.req_id} originates at {request.origin}, not {self.domain}")

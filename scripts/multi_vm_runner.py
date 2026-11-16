@@ -1222,6 +1222,7 @@ ARMS: dict[str, dict[str, str]] = {
     "HBA": {"ALLOCATOR": "hormone"},
     "MKT0": {"ALLOCATOR": "capacity_first_fit"},
     "DEPF": {"ALLOCATOR": "posted_first_fit"},  # MKT0's route choice, DEP's value test (development seeds)
+    "DEPR": {"ALLOCATOR": "posted_random_fit"},  # DEPF, overflow to a random edge with room (E-S screen)
     "FED0": {"FEDERATION": "off"},
     "LED0": {"RESERVATION_LEDGER": "off"},
     "GOV0": {"GOVERNANCE": "off"},

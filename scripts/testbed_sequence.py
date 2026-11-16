@@ -79,13 +79,16 @@ def check_stage_rows(stage: str, rows, epoch_s: float) -> None:
         raise SystemExit(f"{stage} rows are at Delta {sorted({r['delta'] for r in rows})} s, --epoch-s is {epoch_s}")
     if stage in ("pilot", "campaign", "scaleout", "strengthen", "rebase") and any(r[k] is None for r in rows for k in ("cap", "onset", "parallelism")):
         raise SystemExit(f"{stage} rows lack the tuned values: build them with --tuned deploy/tuned.yaml")
-    if stage in ("campaign", "scaleout", "rebase"):
+    roles = {r["seed_role"] for r in rows}
+    if stage == "scaleout" and len(roles) > 1:
+        raise SystemExit(f"a scaleout stage is all development or all evaluation rows, not {sorted(roles)}")
+    if stage in ("campaign", "scaleout", "rebase") and not (stage == "scaleout" and roles == {"development"}):
         from scripts.experiment_matrix_v2 import check_campaign_seeds
         try:
             check_campaign_seeds(rows)
         except ValueError as e:
             raise SystemExit(str(e)) from None
-    if stage == "strengthen":
+    if stage == "strengthen" or (stage == "scaleout" and roles == {"development"}):  # a development screen (DEPR)
         from scripts.experiment_matrix_v2 import check_development_seeds
         try:
             check_development_seeds(rows)
