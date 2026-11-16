@@ -10,7 +10,8 @@ per epoch and VM, on the inference servers' ``/metrics`` (``inference-metrics.js
 
 - G-a (A0): busy thread-seconds at most P*_v Delta, concurrency at most P*_v, and the pool sized to C_v / Delta.
 - G-b (A2): realised mean service time per (VM, stage type) at most 1.1 x the recipe's (V-8's drift rule);
-  below it the export is conservative (exposure), reported, not gated.
+  below it the export is conservative (exposure), reported, not gated. A stage type with under G_B_MIN_ROWS rows
+  is judged in its VM's pool over all its stage types (one sample is over 1.1 x one time in ten).
 - G-c (A4): the host's O_v at each tick equals O_v recomputed from its logged ledger events, whose commits
   match the decisions' stage VMs and the tick's recipe seconds and whose completions match stage-log rows;
   and O_v(k) plus the work committed in epoch k is at most C_v.
@@ -106,6 +107,7 @@ def v7(run_dir, models_yaml) -> dict:
 # ---------------------------------------------------------------- R-1: G-a .. G-d
 
 DRIFT = 0.10  # G-b: V-8's drift rule
+G_B_MIN_ROWS = 5  # G-b: a sample's ratio has sd ~0.095, so a mean of 5 is over 1.1 x by chance ~0.2% of the time
 IDLE_SHARE = 0.01  # G-d
 STALL_SHARE = 0.01  # G-d: stall epochs a VM may have, as a share of its measured epochs
 
@@ -195,8 +197,13 @@ def g_b(run_dir, tpd: float) -> dict:
         n[g] += 1
     ratio = {g: real[g] / want[g] for g in want if want[g] > 0}
     fail = [f"G-b {g} realised mean {real[g] / n[g]:.4g} s > {1 + DRIFT:g} x recipe {want[g] / n[g]:.4g} s "
-            f"(ratio {r:.3f})" for g, r in sorted(ratio.items()) if r > 1 + DRIFT + 1e-9]
-    return {"ratio": ratio, "rows": dict(n), "failures": fail}
+            f"(ratio {r:.3f})" for g, r in sorted(ratio.items()) if r > 1 + DRIFT + 1e-9 and n[g] >= G_B_MIN_ROWS]
+    thin = {g.split("/")[0] for g in ratio if n[g] < G_B_MIN_ROWS}  # VMs with a stage type too thin to judge alone
+    pooled = {vm: sum(real[g] for g in ratio if g.split("/")[0] == vm) / sum(want[g] for g in ratio
+                                                                              if g.split("/")[0] == vm) for vm in thin}
+    fail += [f"G-b {vm} pooled over its stage types (one under {G_B_MIN_ROWS} rows) realised {r:.3g} x recipe "
+             f"(ratio {r:.3f})" for vm, r in sorted(pooled.items()) if r > 1 + DRIFT + 1e-9]
+    return {"ratio": ratio, "rows": dict(n), "pooled": pooled, "failures": fail}
 
 
 def g_c(run_dir, tpd: float) -> dict:

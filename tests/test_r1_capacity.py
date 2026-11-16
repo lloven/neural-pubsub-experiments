@@ -307,17 +307,19 @@ def test_every_admissible_recipe_fits_one_epoch():
 
 def test_g_b_realised_mean_service_time_within_ten_percent(tmp_path):
     dag = routes.TEMPLATES["cqi_chain"]()
-    model = [s for s in dag.stages.values() if routes.stage_class(s) == "model" and s.metadata["domain"] == "C"]
+    model = [s for s in dag.stages.values() if routes.stage_class(s) == "model"]  # (a "C" domain filter matched none)
+    assert len({s.stage_type for s in model}) == 5
     keys = {s.id: export.stage_key(s, TPD) for s in model}
     table = {"vm3": {k: 0.1 for k in keys.values()}}
     arr = Arrival("r1", "r1", "cqi_chain", "E1", 1.0, 1e6, False, [])
     EpochLog(tmp_path, "C").write(EpochRecord("t", "C", 0, 0.0, service_s=table, arrivals=[arr]))
     EpochLog(tmp_path, "E1").write(EpochRecord("t", "E1", 0, 0.0, arrivals=[arr]))
 
-    def rows(ms):
+    def rows(ms, n=gates.G_B_MIN_ROWS, slow=None):  # n rows per model stage; *slow*: that stage once at 1.3 x
         _write_stage_rows(tmp_path, {"C": [{"pipeline": "r1", "stage": s.id, "domain": "C", "vm": "vm3",
-                                            "backend": "endpoint", "model_sha256": "", "service_ms": ms,
-                                            "queue_ms": 0.0, "epoch": 0, "success": True} for s in model]})
+                                            "backend": "endpoint", "model_sha256": "", "service_ms": x,
+                                            "queue_ms": 0.0, "epoch": 0, "success": True}
+                                           for s in model for x in ([130.0] if s.id == slow else [ms] * n)]})
 
     rows(109.0)
     got = gates.g_b(tmp_path, TPD)
@@ -326,6 +328,14 @@ def test_g_b_realised_mean_service_time_within_ten_percent(tmp_path):
     assert len(gates.g_b(tmp_path, TPD)["failures"]) == len({s.stage_type for s in model})
     rows(50.0)  # faster than the recipe: conservative (exposure), reported, not gated
     assert gates.g_b(tmp_path, TPD)["failures"] == []
+    # E-S HBA W4 K2M7 Delta 1 seed 101: vm12/fuse ran once, at 1.12 x; a sample's ratio has sd ~0.095 (14 000 stage
+    # rows), so one sample is over 1.1 x one time in ten. A stage type with fewer rows is judged in its VM's pool.
+    rows(100.0, slow=model[-1].id)
+    got = gates.g_b(tmp_path, TPD)
+    assert got["failures"] == [] and got["ratio"][f"vm3/{model[-1].stage_type}"] == pytest.approx(1.3)
+    rows(111.0, n=1)  # every stage type thin: the VM's pool is over the drift
+    assert gates.g_b(tmp_path, TPD)["failures"] == [
+        f"G-b vm3 pooled over its stage types (one under {gates.G_B_MIN_ROWS} rows) realised 1.11 x recipe (ratio 1.110)"]
 
 
 def test_freed_work_does_not_return_to_a_vm_within_the_epoch():
