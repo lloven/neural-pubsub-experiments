@@ -282,6 +282,36 @@ def test_a_push_sent_but_unreplied_within_the_push_timeout_is_a_stall_of_its_sen
     assert out["failures"] == [] and sorted(out["warnings"]) == sorted([timed_out, late])
 
 
+
+def test_a_push_lost_by_a_stalled_sender_is_a_warning_when_its_peers_saw_the_stall(monkeypatch, tmp_path):
+    """E-S EXA W4 rho 1.1 K2M7 Delta 1 seed 101: the clearing in C1's process took 0.63 s at epochs 428 and 436
+    (0.25 s otherwise), so C1's loop answered none of its peers' Exports within the push timeout and 3 of its own
+    15 pushes timed out before going out whole, leaving no row. A missing row is a stall of its sender when most of
+    the sender's peers pushed to it that epoch and got no reply in time, warned and capped by STALL_SHARE; without
+    that evidence it still fails."""
+    run = tmp_path / "stall"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "smoke" / "stall", run)
+
+    def drop(name, keep):
+        f = run / name
+        f.write_text("".join(x for x in f.read_text().splitlines(True) if keep(x.split(","))))
+
+    drop("traffic-C.csv", lambda x: not (x[1] == "133" and {x[4], x[5]} == {"C", "E2"}))  # C's push to E2: no row
+    out = gates.g_traffic(run)
+    assert "C epoch 133: 1 Export rows, 2 peers" in out["failures"]  # no evidence C stalled: a lost push
+    for e in ("E1", "E2"):  # E1's and E2's epoch-133 pushes to C: sent, no reply
+        drop(f"traffic-{e}.csv", lambda x: not (x[1] == "133" and x[4] == "C" and x[5] == e and x[8] == "resp"))
+    own = ("C epoch 133: no Export row to E2, its own loop stalled (2 of 2 peers' Exports to it unreplied within "
+           "the push timeout 0.375 s)")
+    sent = [f"{e} epoch 133: Export to C sent, no reply within the push timeout 0.375 s" for e in ("E1", "E2")]
+    late = ["C epoch 135: no Export row to E2, which ticked 0.576 s late (push timeout 0.375 s)",
+            "E1 epoch 135: no Export row to E2, which ticked 0.576 s late (push timeout 0.375 s)"]
+    out = gates.g_traffic(run)
+    assert sorted(out["failures"]) == sorted([own, *sent, *late]) and out["warnings"] == []  # over the 1% cap
+    monkeypatch.setattr(gates, "STALL_SHARE", 0.3)
+    out = gates.g_traffic(run)
+    assert out["failures"] == [] and sorted(out["warnings"]) == sorted([own, *sent, *late])
+
 def _ctl_lines(ctl_by_epoch):
     from types import SimpleNamespace
     return [SimpleNamespace(domain=d, epoch=k, control=dict(c)) for k, c in ctl_by_epoch.items() for d in ("E1", "E2")]

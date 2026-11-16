@@ -337,7 +337,8 @@ def g_traffic(run_dir, window=None) -> dict:
     tick came over Delta/4 after the epoch's first (the push timeout, ``DomainBroker._push_export``) may time out
     unlogged: a stall, warned as in G-d, failed when a receiver stalls on over STALL_SHARE of the checked epochs. A
     push sent whole whose reply came past the timeout (a request row, no reply row) is a stall of its sender, warned
-    and capped the same way."""
+    and capped the same way, as is a push with no row from a sender whose loop stalled: most of its peers' Exports
+    to it that epoch unreplied within the timeout (a push timing out before it went out whole leaves no row)."""
     import re
 
     from src.broker.b1_v2 import MODES
@@ -389,12 +390,19 @@ def g_traffic(run_dir, window=None) -> dict:
             unreplied = [d for d in sorted(to[(r.domain, r.epoch)])
                          if replied[(r.domain, r.epoch)][d] < to[(r.domain, r.epoch)][d]]
             timeout = r.epoch_s / 4
+            # the sender's own loop stalled: most of its peers pushed to it this epoch and got no reply in time
+            deaf = sum(replied[(p, r.epoch)][r.domain] < to[(p, r.epoch)][r.domain] for p in set(ticked) - {r.domain})
             if exports[(r.domain, r.epoch)] + len(missing) == peers and all(
-                    late.get((d, r.epoch), 0) > timeout for d in missing):
+                    late.get((d, r.epoch), 0) > timeout or 2 * deaf > peers for d in missing):
                 for d in missing:
-                    stalled[(d, r.epoch)] = late[(d, r.epoch)]
-                    warn.append(f"{r.domain} epoch {r.epoch}: no Export row to {d}, which ticked "
-                                f"{late[(d, r.epoch)]:.3f} s late (push timeout {timeout:g} s)")
+                    if late.get((d, r.epoch), 0) > timeout:
+                        stalled[(d, r.epoch)] = late[(d, r.epoch)]
+                        warn.append(f"{r.domain} epoch {r.epoch}: no Export row to {d}, which ticked "
+                                    f"{late[(d, r.epoch)]:.3f} s late (push timeout {timeout:g} s)")
+                    else:
+                        stalled[(r.domain, r.epoch)] = timeout
+                        warn.append(f"{r.domain} epoch {r.epoch}: no Export row to {d}, its own loop stalled ({deaf} "
+                                    f"of {peers} peers' Exports to it unreplied within the push timeout {timeout:g} s)")
                 for d in unreplied:  # sent whole, the reply past the timeout: the sender's loop stalled
                     stalled[(r.domain, r.epoch)] = timeout
                     warn.append(f"{r.domain} epoch {r.epoch}: Export to {d} sent, no reply within the push "
