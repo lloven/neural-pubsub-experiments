@@ -10,8 +10,8 @@ per epoch and VM, on the inference servers' ``/metrics`` (``inference-metrics.js
 
 - G-a (A0): busy thread-seconds at most P*_v Delta, concurrency at most P*_v, and the pool sized to C_v / Delta.
 - G-b (A2): realised mean service time per (VM, stage type) at most 1.1 x the recipe's (V-8's drift rule);
-  below it the export is conservative (exposure), reported, not gated. A stage type with under G_B_MIN_ROWS rows
-  is judged in its VM's pool over all its stage types (one sample is over 1.1 x one time in ten).
+  below it the export is conservative (exposure), reported, not gated; and the same for each VM pooled over its
+  stage types. A mean fails only past its sampling error (G_B_ALPHA per run, over all the means judged).
 - G-c (A4): the host's O_v at each tick equals O_v recomputed from its logged ledger events, whose commits
   match the decisions' stage VMs and the tick's recipe seconds and whose completions match stage-log rows;
   and O_v(k) plus the work committed in epoch k is at most C_v.
@@ -35,6 +35,7 @@ import argparse
 import csv
 import json
 import random
+import statistics
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -107,7 +108,7 @@ def v7(run_dir, models_yaml) -> dict:
 # ---------------------------------------------------------------- R-1: G-a .. G-d
 
 DRIFT = 0.10  # G-b: V-8's drift rule
-G_B_MIN_ROWS = 5  # G-b: a sample's ratio has sd ~0.095, so a mean of 5 is over 1.1 x by chance ~0.2% of the time
+G_B_ALPHA = 0.01  # G-b: a row's ratio has sd ~0.09, so the top of a run's ~64 thin means crosses 1.1 x by chance
 IDLE_SHARE = 0.01  # G-d
 STALL_SHARE = 0.01  # G-d: stall epochs a VM may have, as a share of its measured epochs
 
@@ -182,7 +183,7 @@ def _table_at(tables, domain: str, epoch: int):
 
 def g_b(run_dir, tpd: float) -> dict:
     stages, tables = _stages(run_dir), _tables(run_dir)
-    real, want, n = Counter(), Counter(), Counter()
+    real, want, n, rows = Counter(), Counter(), Counter(), []
     for row in _stage_rows(run_dir):
         s = stages.get((row["pipeline"], row["stage"]))
         if row.get("backend") != "endpoint" or s is None or str(row.get("success")) != "True":
@@ -195,14 +196,22 @@ def g_b(run_dir, tpd: float) -> dict:
         real[g] += float(row["service_ms"]) / 1000
         want[g] += t[k]
         n[g] += 1
+        rows.append(float(row["service_ms"]) / 1000 / t[k])
     ratio = {g: real[g] / want[g] for g in want if want[g] > 0}
-    fail = [f"G-b {g} realised mean {real[g] / n[g]:.4g} s > {1 + DRIFT:g} x recipe {want[g] / n[g]:.4g} s "
-            f"(ratio {r:.3f})" for g, r in sorted(ratio.items()) if r > 1 + DRIFT + 1e-9 and n[g] >= G_B_MIN_ROWS]
-    thin = {g.split("/")[0] for g in ratio if n[g] < G_B_MIN_ROWS}  # VMs with a stage type too thin to judge alone
+    vms = {g.split("/")[0] for g in ratio}
     pooled = {vm: sum(real[g] for g in ratio if g.split("/")[0] == vm) / sum(want[g] for g in ratio
-                                                                              if g.split("/")[0] == vm) for vm in thin}
-    fail += [f"G-b {vm} pooled over its stage types (one under {G_B_MIN_ROWS} rows) realised {r:.3g} x recipe "
-             f"(ratio {r:.3f})" for vm, r in sorted(pooled.items()) if r > 1 + DRIFT + 1e-9]
+                                                                              if g.split("/")[0] == vm) for vm in vms}
+    pooled_n = {vm: sum(n[g] for g in ratio if g.split("/")[0] == vm) for vm in vms}
+    sd = statistics.stdev(rows) if len(rows) > 1 else 0.0  # the run's spread of a row's ratio to its recipe
+    z = statistics.NormalDist().inv_cdf(1 - G_B_ALPHA / max(1, len(ratio) + len(pooled)))  # one-sided, Bonferroni
+
+    def over(r, k):  # the mean of k rows is over the drift past its sampling error
+        return r - z * sd / k ** 0.5 > 1 + DRIFT + 1e-9
+
+    fail = [f"G-b {g} realised mean {real[g] / n[g]:.4g} s > {1 + DRIFT:g} x recipe {want[g] / n[g]:.4g} s "
+            f"(ratio {r:.3f}, {n[g]} rows, row sd {sd:.3f})" for g, r in sorted(ratio.items()) if over(r, n[g])]
+    fail += [f"G-b {vm} pooled over its stage types realised {r:.3g} x recipe (ratio {r:.3f}, {pooled_n[vm]} rows, "
+             f"row sd {sd:.3f})" for vm, r in sorted(pooled.items()) if over(r, pooled_n[vm])]
     return {"ratio": ratio, "rows": dict(n), "pooled": pooled, "failures": fail}
 
 

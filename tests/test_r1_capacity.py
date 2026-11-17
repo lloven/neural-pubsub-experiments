@@ -315,27 +315,37 @@ def test_g_b_realised_mean_service_time_within_ten_percent(tmp_path):
     EpochLog(tmp_path, "C").write(EpochRecord("t", "C", 0, 0.0, service_s=table, arrivals=[arr]))
     EpochLog(tmp_path, "E1").write(EpochRecord("t", "E1", 0, 0.0, arrivals=[arr]))
 
-    def rows(ms, n=gates.G_B_MIN_ROWS, slow=None):  # n rows per model stage; *slow*: that stage once at 1.3 x
+    def rows(ms, n=5, slow=None, only=None):  # n rows per model stage cycling through *ms*; *slow*: that stage once
+        ms = ms if isinstance(ms, list) else [ms]  # at 1.3 x; *only* (stage id, n, ms): that stage's rows instead
         _write_stage_rows(tmp_path, {"C": [{"pipeline": "r1", "stage": s.id, "domain": "C", "vm": "vm3",
                                             "backend": "endpoint", "model_sha256": "", "service_ms": x,
                                             "queue_ms": 0.0, "epoch": 0, "success": True}
-                                           for s in model for x in ([130.0] if s.id == slow else [ms] * n)]})
+                                           for s in model for x in (
+                                               [130.0] if s.id == slow else
+                                               [only[2]] * only[1] if only and s.id == only[0] else
+                                               [ms[i % len(ms)] for i in range(n)])]})
 
     rows(109.0)
     got = gates.g_b(tmp_path, TPD)
     assert got["failures"] == [] and set(got["ratio"]) == {f"vm3/{s.stage_type}" for s in model}
-    rows(111.0)
-    assert len(gates.g_b(tmp_path, TPD)["failures"]) == len({s.stage_type for s in model})
+    rows(111.0)  # no spread: every stage type and the VM's pool are over the drift
+    assert len(gates.g_b(tmp_path, TPD)["failures"]) == len({s.stage_type for s in model}) + 1
     rows(50.0)  # faster than the recipe: conservative (exposure), reported, not gated
     assert gates.g_b(tmp_path, TPD)["failures"] == []
-    # E-S HBA W4 K2M7 Delta 1 seed 101: vm12/fuse ran once, at 1.12 x; a sample's ratio has sd ~0.095 (14 000 stage
-    # rows), so one sample is over 1.1 x one time in ten. A stage type with fewer rows is judged in its VM's pool.
-    rows(100.0, slow=model[-1].id)
+    # A row's ratio has sd ~0.09 on the testbed (HBA and DEPF alike), so a (VM, stage type) mean of a few rows is
+    # over 1.1 x by chance in some of a run's ~64 groups: E-S HBA W4 K2M7 seed 101 (vm12/fuse, 1 row at 1.12) and
+    # K4M3 seed 104 (vm15/feature_extract, 6 rows at 1.102). A mean fails only past its sampling error.
+    noisy = [91.0, 109.0]
+    rows(noisy, n=12, slow=model[-1].id)
     got = gates.g_b(tmp_path, TPD)
     assert got["failures"] == [] and got["ratio"][f"vm3/{model[-1].stage_type}"] == pytest.approx(1.3)
-    rows(111.0, n=1)  # every stage type thin: the VM's pool is over the drift
-    assert gates.g_b(tmp_path, TPD)["failures"] == [
-        f"G-b vm3 pooled over its stage types (one under {gates.G_B_MIN_ROWS} rows) realised 1.11 x recipe (ratio 1.110)"]
+    rows(noisy, n=12, only=(model[0].id, 6, 110.2))
+    assert gates.g_b(tmp_path, TPD)["failures"] == []
+    rows([111.0, 129.0], n=40)  # a drift of the whole VM, 1.2 x over 40 rows a stage: its stage types and pool fail
+    f = gates.g_b(tmp_path, TPD)["failures"]
+    assert len(f) == len({s.stage_type for s in model}) + 1
+    assert f[-1].startswith("G-b vm3 pooled over its stage types realised 1.2 x recipe (ratio 1.200, "
+                         f"{40 * len(model)} rows")
 
 
 def test_freed_work_does_not_return_to_a_vm_within_the_epoch():
