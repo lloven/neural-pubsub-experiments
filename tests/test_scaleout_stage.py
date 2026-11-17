@@ -236,6 +236,22 @@ def _row(rows, k=2, mm=3, arm="DEP", host=None):
     return {**r, "kappa": 4.0, "cap": 20.0, "onset": 0.0, "parallelism": 64.0}
 
 
+def test_a_diag_row_switches_the_brokers_control_loop_timing_on(remote, rows):
+    from scripts.scaleout import gen_topology
+    gen = lambda: next(c for _, c in remote.cmds[::-1] if "scripts.scaleout.gen_topology" in c)  # noqa: E731
+    st.run_one(_row(rows), session="NPS-scaleout-1", tokens_per_demand=TPD)
+    assert "--diag" not in gen()
+    st.run_one({**_row(rows), "diag": "1"}, session="NPS-scaleout-1", tokens_per_demand=TPD)
+    assert gen().endswith(" --diag")
+    topo = gen_topology.nested_topology(1, 2)
+    env = lambda **kw: {n: s.get("environment", {}) for n, s in gen_topology.compose(  # noqa: E731
+        topo, {n: 5.0 for n in [*topo.edges, *topo.clouds]}, 1, 4, **kw)["services"].items()}
+    assert all("NPS_DIAG" not in e for e in env().values())
+    on = env(diag=True)
+    assert len([n for n in on if n.startswith("b-")]) == 3
+    assert all(e.get("NPS_DIAG") == "1" for n, e in on.items() if n.startswith("b-"))
+
+
 def test_one_run_sets_aside_generates_runs_tears_down_and_gates_on_its_own_vm(remote, rows):
     r = _row(rows)
     res = st.run_one(r, session="NPS-scaleout-1", tokens_per_demand=TPD)

@@ -72,11 +72,12 @@ from typing import Callable, Mapping, Optional
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 
 from src.broker import admission as adm
 from src.broker import health_safety
 from src.broker.b1_v2 import DISPATCH_COLUMNS
+from src.broker.diag import NODIAG, Diag
 from src.broker.models import RegisterRequest, RegisterResponse, StageResultRequest
 from src.broker.route_dispatch import segments, stage_assignment
 from src.market.ablation import Flags
@@ -240,6 +241,7 @@ class DomainConfig:
     # V-5 (12-PLAN V15 ruling 1): the templates the run offers; their recipes (plus pending fragments) are the
     # blocks' recipe sets, so a single-template run exports single-recipe blocks
     templates: tuple[str, ...] = tuple(TEMPLATES)
+    diag: bool = False  # NPS_DIAG=1: per-epoch control-loop timing, diag-{domain}.jsonl (src.broker.diag)
 
     def __post_init__(self) -> None:
         if self.domain not in self.topology.edges and self.domain not in self.topology.clouds:
@@ -296,11 +298,23 @@ def _no_stop_iteration(fn, *a, **kw):
         raise RuntimeError(f"{getattr(fn, '__qualname__', fn)} raised StopIteration") from exc
 
 
+class _Stamp:
+    """ASGI: stamps when the event loop took the request (``nps_t0``, perf_counter), for NPS_DIAG."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            scope["nps_t0"] = time.perf_counter()
+        return await self.app(scope, receive, send)
+
+
 class LockedHost:
     """The local ``DomainHost`` with every method call under one lock (threads and HTTP handlers share it)."""
 
-    def __init__(self, host: adm.DomainHost) -> None:
-        self.raw = host
+    def __init__(self, host: adm.DomainHost, diag=NODIAG) -> None:
+        self.raw, self.diag = host, diag
         self._lock = threading.RLock()
 
     def __getattr__(self, name):
@@ -309,7 +323,9 @@ class LockedHost:
             return v
 
         def locked(*a, **kw):
+            t = time.perf_counter()
             with self._lock:
+                self.diag.note("lock_wait", time.perf_counter() - t)
                 return v(*a, **kw)
 
         return locked
@@ -463,7 +479,8 @@ class DomainBroker:
             c.domain, c.topology, c.capacity_s, c.table, recipes, tokens_per_demand=c.tokens_per_demand,
             onset=c.onset, max_factor=c.max_factor, count_budget_s=c.count_budget_s if c.role == "cloud" else None,
             ttl_s=c.ttl_s, now=now, run_id=c.run_id, epoch_s=c.clock.delta_s, flags=c.flags)
-        self.host = LockedHost(self.domain_host)
+        self.diag = Diag(Path(c.run_dir) / f"diag-{c.domain}.jsonl") if c.diag and c.run_dir is not None else NODIAG
+        self.host = LockedHost(self.domain_host, self.diag)
         self._host_pool = concurrent.futures.ThreadPoolExecutor(4, thread_name_prefix=f"host-{self.domain}")
         # the tick never waits on a peer, so admissions blocked on a cut peer cannot delay it (first testbed smoke)
         self._tick_pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix=f"tick-{self.domain}")
@@ -599,6 +616,7 @@ class DomainBroker:
         self._rec = None
         if self.traffic is not None:
             self.traffic.close()
+        self.diag.close()
 
     def _close(self, rec: Optional[EpochRecord]) -> None:
         if rec is not None and self._log is not None:
@@ -610,13 +628,26 @@ class DomainBroker:
     async def epoch_tick(self, k: int) -> EpochRecord:
         """Tick k: close epoch k - 1's line, compute export and prices, push one Export per peer, run the arm."""
         self._bind()
+        t_entry = time.perf_counter()
+        self.diag.open(k)
         # epoch k - 1's line stays open for decisions in flight until line k exists (logged by tag, below)
         self._closing, self._rec = self._rec, None
         due = [SimpleNamespace(route=r, stages=s) for t, r, s in self._fragments if t <= k]  # t < k: tick t skipped
         self._fragments = [x for x in self._fragments if x[0] > k]
         self._bind()
+        done = [0.0]
+
+        def tick(*a):
+            t = time.perf_counter()
+            try:
+                return self.host.tick(*a)
+            finally:
+                done[0] = time.perf_counter()
+                self.diag.note("tick_compute", done[0] - t)  # with the wait on the host's lock (lock_wait)
+
         rec = await asyncio.get_running_loop().run_in_executor(
-            self._tick_pool, _no_stop_iteration, self.host.tick, k, self.split_weights(k), due)
+            self._tick_pool, _no_stop_iteration, tick, k, self.split_weights(k), due)
+        self.diag.note("tick_pickup", time.perf_counter() - done[0])  # the loop takes the computed tick back
         rtt_min, rtt_ewma = self.rtt.snapshot()
         skipped = [] if self._last_tick is None else list(range(self._last_tick + 1, k))
         self._last_tick = k
@@ -629,7 +660,8 @@ class DomainBroker:
             for arrival, d in self._pending.pop(t):
                 self._append(rec, arrival, d)
         closing, self._closing = self._closing, None
-        self._close(closing)
+        with self.diag.span("close_write"):
+            self._close(closing)
         msg = export_message(self.domain, k, rec.t_tick, rec.export, rec.full, rec.prices, rtt_min, rtt_ewma,
                              rec.reserve_prices)
         if self.direct:  # the data plane's next hops: this domain's workers (counted as cross-domain information)
@@ -637,6 +669,7 @@ class DomainBroker:
         if self.flags.sl:  # stage items: the posted stage-type prices and the residual thread-seconds per VM
             msg.update(stage_type_posted_price=rec.stage_type_posted_price, residuals_s=rec.residuals_s,
                        outside_proved_region=True)
+        self.diag.note("tick_to_push", time.perf_counter() - t_entry)
         await asyncio.gather(*(self._push_export(u, msg) for u in self.config.peers.values()))
         if self.config.role == "edge":
             await self._run_arm(k)
@@ -731,6 +764,7 @@ class DomainBroker:
         k = clock.index(self.now())
         probe: Optional[asyncio.Task] = None
         health = asyncio.get_running_loop().create_task(self._health_loop())
+        lag = asyncio.get_running_loop().create_task(self.diag.sample_lag()) if self.diag is not NODIAG else None
         try:
             while not self._stopped:
                 while (wait := clock.start(k + 1) - self.now()) > 0:  # the loop's timer may wake a hair early
@@ -744,6 +778,8 @@ class DomainBroker:
                 await self.epoch_tick(k)
         finally:
             health.cancel()
+            if lag is not None:
+                lag.cancel()
             if probe is not None:
                 probe.cancel()
 
@@ -1521,12 +1557,14 @@ class DomainBroker:
             await asyncio.sleep(0.002)
         held = sorted((h for hs in self._bids.pop(k).values() for h in hs), key=lambda h: h.t_arrival)
         try:
-            clr = await self._thread(self._exact_clear_sync, k, held)
+            with self.diag.span("clear"):  # the snapshot wait, menus, solve, payments and reservations
+                clr = await self._thread(self._exact_clear_sync, k, held)
         except Exception as exc:  # noqa: BLE001 (every waiting ingress gets the error)
             fut.set_exception(exc)
             return
         if self._exa_log is not None:
-            self._exa_log.write(clr.record(self.config.run_id, self.domain_host.t_tick, self.config.clock.delta_s))
+            with self.diag.span("exa_write"):
+                self._exa_log.write(clr.record(self.config.run_id, self.domain_host.t_tick, self.config.clock.delta_s))
         fut.set_result(clr)
 
     def _exact_clear_sync(self, k: int, held: list) -> adm.ExactClearing:
@@ -1698,6 +1736,8 @@ class DomainBroker:
         # otherwise; its result_url is its host broker), a generator submits at its own origin edge
         app.add_middleware(Inbound, get_log=lambda: broker.traffic, sender_of=lambda path, body: broker.domain,
                            receiver=self.domain)
+        if self.diag is not NODIAG:  # outermost: the time an Export spends between the loop and its handler thread
+            app.add_middleware(_Stamp)
 
         @app.get("/rtt")
         def rtt() -> dict:
@@ -1736,7 +1776,9 @@ class DomainBroker:
             return await broker.stage_result(req)
 
         @app.post("/v2/export")
-        def export_in(msg: dict) -> dict:
+        def export_in(msg: dict, request: Request) -> dict:
+            if "nps_t0" in request.scope:
+                broker.diag.note("export_in_queue", time.perf_counter() - request.scope["nps_t0"])
             p = broker.peers.get(msg.get("domain_id"))
             if p is None:
                 raise HTTPException(404, f"unknown peer {msg.get('domain_id')!r}")
@@ -1900,7 +1942,7 @@ def config_from_args(argv=None, env: Mapping[str, str] = os.environ) -> tuple[Do
                        cbba_parallelism=float(env.get("CBBA_PARALLELISM") or 1.0),
                        hba_seed=int(env.get("HBA_SEED") or 0), templates=templates,
                        stale_peer_epochs=int(env.get("STALE_PEER_EPOCHS") or DEFAULT_STALE_PEER_EPOCHS),
-                       onset=a.onset, max_factor=a.max_factor)
+                       onset=a.onset, max_factor=a.max_factor, diag=env.get("NPS_DIAG") == "1")
     return cfg, a.port, a.host
 
 

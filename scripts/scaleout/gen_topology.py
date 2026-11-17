@@ -119,7 +119,7 @@ def _service(role: str, vm: str, host: int, delay_ms: float, cmd: list[str], env
 
 
 def compose(topo: Topology, delay_ms: dict[str, float], n_w: int, p_star: int, cpuset: str | None = None,
-            split_rtt_ms: float | None = None) -> dict:
+            split_rtt_ms: float | None = None, diag: bool = False) -> dict:
     node_vm = {n: e.vm for n, e in topo.edges.items()} | {n: c.broker_vm for n, c in topo.clouds.items()}
     split, net = None, {"ipam": {"config": [{"subnet": "10.77.0.0/16"}]}}
     if split_rtt_ms is not None:
@@ -137,6 +137,7 @@ def compose(topo: Topology, delay_ms: dict[str, float], n_w: int, p_star: int, c
     address = [f"{vm}={ip(vm, 2)}" for vm in node_vm.values()]
     run_dir = "/results/scaleout/${RUN_ID:-emu}"
     arm_env = {k: f"${{{k}:-}}" for k in PASS_ENV}
+    broker_env = {**arm_env, "NPS_DIAG": "1"} if diag else arm_env  # only a diagnostic run's compose names it
     svcs = {}
     for n, vm in node_vm.items():
         d = delay_ms[n]
@@ -146,7 +147,7 @@ def compose(topo: Topology, delay_ms: dict[str, float], n_w: int, p_star: int, c
         svcs[broker[n]] = _service("broker", vm, 2, d, [
             "-m", "src.broker.domain_broker", f"--vm={vm}", "--port=8080", "--address", *address,
             "--topology=deploy/topology.yaml", "--capacity-dir=deploy/capacity", "--models=deploy/models.yaml",
-            f"--run-dir={run_dir}", "--run-id=${RUN_ID:-emu}"], arm_env, cpuset=cpuset, split=split)
+            f"--run-dir={run_dir}", "--run-id=${RUN_ID:-emu}"], broker_env, cpuset=cpuset, split=split)
         for j in range(n_w):
             w = f"w-{vm}-{j}"
             svcs[w] = _service("worker", vm, 10 + j, d, [
@@ -170,7 +171,8 @@ def compose(topo: Topology, delay_ms: dict[str, float], n_w: int, p_star: int, c
 
 
 def generate(out, *, clouds: int, edges_per_cloud: int, bench, models, edge_delay_ms: float = EDGE_DELAY_MS,
-             cloud_delay_ms: float = CLOUD_DELAY_MS, templates=tuple(TEMPLATES), cpuset: str | None = None, split_rtt_ms: float | None = None) -> Topology:
+             cloud_delay_ms: float = CLOUD_DELAY_MS, templates=tuple(TEMPLATES), cpuset: str | None = None, split_rtt_ms: float | None = None,
+             diag: bool = False) -> Topology:
     out = Path(out)
     topo = nested_topology(clouds, edges_per_cloud)
     counts = export_counts(topo, templates)
@@ -191,7 +193,7 @@ def generate(out, *, clouds: int, edges_per_cloud: int, bench, models, edge_dela
     m = yaml.safe_load(Path(models).read_text())
     m["emulated"] = "pins only: the sampled-sleep servers load no model file"
     (out / "models.yaml").write_text(yaml.safe_dump(m, sort_keys=False))
-    c = compose(topo, delay, int(bench_doc.get("n_w", 1)), int(bench_doc["p_star"]), cpuset, split_rtt_ms)
+    c = compose(topo, delay, int(bench_doc.get("n_w", 1)), int(bench_doc["p_star"]), cpuset, split_rtt_ms, diag)
     (out / "docker-compose.yaml").write_text(head + yaml.safe_dump(c, sort_keys=False))
     return topo
 
@@ -207,12 +209,13 @@ def main(argv=None) -> None:
     ap.add_argument("--cpuset", default=None, help="pin every container to these cores (a testbed VM: 1-<n-1>)")
     ap.add_argument("--split-rtt-ms", type=float, default=None,
                     help="two hosts (stage.split_parts) with this measured base RTT between them")
+    ap.add_argument("--diag", action="store_true", help="the brokers time their control loop (src.broker.diag)")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args(argv)
     try:
         topo = generate(a.out, clouds=a.clouds, edges_per_cloud=a.edges_per_cloud, bench=a.bench, models=a.models,
                         edge_delay_ms=a.edge_delay_ms, cloud_delay_ms=a.cloud_delay_ms, cpuset=a.cpuset,
-                        split_rtt_ms=a.split_rtt_ms)
+                        split_rtt_ms=a.split_rtt_ms, diag=a.diag)
     except ValueError as e:
         ap.error(str(e))
     print(f"{len(topo.clouds) + len(topo.edges)} brokers -> {a.out}")

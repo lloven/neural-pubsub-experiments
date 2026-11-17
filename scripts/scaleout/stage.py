@@ -517,14 +517,14 @@ def run_one(r: dict, *, session: str, tokens_per_demand: float, kappa=None,
                 "host": r["venue"], "clouds": k, "edges_per_cloud": mm, "brokers": k * (mm + 1),
                 "warmup_s": r["warmup_s"], "measurement_s": r["measurement_s"], "commit": m._git_commit(),
                 "epoch_t0": float(epoch_t0), "epoch_s": delta, "lam_star_shape": lam_per_edge,
-                "lam_star": lam_per_edge * k * mm, "session": session, "status": "started", "t_start": time.time()}
+                "lam_star": lam_per_edge * k * mm, "session": session, "diag": r.get("diag") == "1", "status": "started", "t_start": time.time()}
     record_run_inference(manifest, tokens_per_demand=tokens_per_demand, service_curves={"emulated": ROOT / BENCH})
 
     m.set_aside_stale_run_dirs(SUBDIR, rid, dry_run=dry_run, vms=list(vms.values()))
     gen = (f"mkdir -p {rd} && docker run --rm --network none --cpuset-cpus {m.CONTROL_CPUSET} --user $(id -u):$(id -g) "
            f"-v $PWD:$PWD -w $PWD --entrypoint python3 {IMAGE} -m scripts.scaleout.gen_topology --clouds {k} "
            f"--edges-per-cloud {mm} --bench {BENCH} --models deploy/models.yaml --cpuset {cpuset(r['venue'])} "
-           f"--out {rd}/deploy")
+           f"--out {rd}/deploy" + (" --diag" if r.get("diag") == "1" else ""))  # src.broker.diag
     first = gen
     if split:  # the VMs' ping mean, until the tunnel's base RTT is measured (below)
         ping = x(f"ping -c 10 -q {vms[hosts[1]].ip}", timeout=60)
