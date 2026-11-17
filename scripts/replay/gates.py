@@ -372,7 +372,8 @@ def g_traffic(run_dir, window=None) -> dict:
                     to[(x["sender"], int(x["tag"]))][x["receiver"]] += 1
                 elif x["kind"] == "/cbba/round" and re.fullmatch(r"p\d+/r\d+", x["key"]):
                     rounds[int(x["tag"])] += 1
-    took = {r.epoch: r.t_clear - r.t_tick for r in read_run(run_dir) if r.domain == "exa" and r.t_clear is not None}
+    took = {r.epoch: r.t_clear - r.t_tick for r in read_run(run_dir)  # a start-up clearing before the clearer's first
+            if r.domain == "exa" and r.t_clear is not None and r.t_tick is not None}  # tick has no t_tick to time from
     ticked = defaultdict(set)
     for r in recs:
         ticked[r.domain].add(r.epoch)

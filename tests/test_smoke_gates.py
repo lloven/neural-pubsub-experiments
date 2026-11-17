@@ -337,6 +337,11 @@ def test_a_push_lost_by_the_clearer_while_its_clearing_overran_is_a_stall(monkey
     monkeypatch.setattr(gates, "STALL_SHARE", 0.3)
     out = gates.g_traffic(run)
     assert out["failures"] == [] and own in out["warnings"]
+    # E-S EXA W4 rho 1.1 K2M7 Delta 1 seed 103: the clearer cleared the edges' first bids before its own first tick,
+    # so that line has no t_tick and no measured clearing time; it is a start-up line, not a crash
+    with (run / "epochs-exa.jsonl").open("a") as g:
+        g.write(json.dumps({**line, "domain": "exa", "epoch": 1, "t_tick": None, "t_clear": line["t_tick"]}) + "\n")
+    assert gates.g_traffic(run) == out
 
 def _ctl_lines(ctl_by_epoch):
     from types import SimpleNamespace
