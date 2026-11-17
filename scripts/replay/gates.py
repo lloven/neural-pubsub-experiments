@@ -405,7 +405,8 @@ def g_traffic(run_dir, window=None) -> dict:
             timeout = r.epoch_s / 4
             # the sender's own loop stalled: most of its peers pushed to it this epoch and got no reply in time
             deaf = sum(replied[(p, r.epoch)][r.domain] < to[(p, r.epoch)][r.domain] for p in set(ticked) - {r.domain})
-            # or the clearing it hosts held its loop past the timeout (the clearer's own line)
+            # or, for the clearer, its own line: t_clear - t_tick spans its waits for the bids and for the peers'
+            # Exports, so a clearing that took past the timeout means Exports reached it late (not computing time)
             busy = took.get(r.epoch, 0) if r.domain == clearer else 0
             if exports[(r.domain, r.epoch)] + len(missing) == peers and all(
                     late.get((d, r.epoch), 0) > timeout or 2 * deaf > peers or busy > timeout for d in missing):
@@ -422,10 +423,15 @@ def g_traffic(run_dir, window=None) -> dict:
                         stalled[(r.domain, r.epoch)] = timeout
                         warn.append(f"{r.domain} epoch {r.epoch}: no Export row to {d}, its own loop stalled ({deaf} "
                                     f"of {peers} peers' Exports to it unreplied within the push timeout {timeout:g} s)")
-                for d in unreplied:  # sent whole, the reply past the timeout: the sender's loop stalled
-                    stalled[(r.domain, r.epoch)] = timeout
+                for d in unreplied:  # sent whole, the reply past the timeout: a stalled loop at one end, the end
+                    # that left more of its pushes unanswered this epoch (the receiver its inbound, the sender its
+                    # own); a tie stays the sender's
+                    left = sum(replied[(p, r.epoch)][d] < to[(p, r.epoch)][d] for p in set(ticked) - {d})
+                    own = d if left > len(unreplied) else r.domain
+                    stalled[(own, r.epoch)] = timeout
                     warn.append(f"{r.domain} epoch {r.epoch}: Export to {d} sent, no reply within the push "
-                                f"timeout {timeout:g} s")
+                                f"timeout {timeout:g} s" + (f"; {d} left {left} of its {peers} peers unanswered, "
+                                                            f"its stall" if own == d else ""))
             else:
                 fail.append(f"{r.domain} epoch {r.epoch}: {exports[(r.domain, r.epoch)]} Export rows, {peers} peers")
         if r.control.get("arm") == "cbba" and "messages" in r.control:

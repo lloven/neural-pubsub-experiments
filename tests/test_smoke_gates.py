@@ -283,10 +283,33 @@ def test_a_push_sent_but_unreplied_within_the_push_timeout_is_a_stall_of_its_sen
 
 
 
+def test_pushes_a_receiver_left_unanswered_are_its_stall_not_its_senders(monkeypatch, tmp_path):
+    """E-S EXA W0 rho 1.3 K4M3 Delta 1 seed 104 (two-host split): in 8 epochs C1 answered none or few of its 15
+    peers' Exports within the push timeout; charged to each sender, the stalls put E2 at 7 epochs, over the cap,
+    though every line named C1 and each sender had only that one push unanswered. An unanswered push is the stall of
+    the end that left more pushes unanswered that epoch (the receiver its inbound, the sender its own); a tie stays
+    the sender's. Here E2, E1 and C each answer neither peer in one epoch (132, 133,
+    134), on top of E2's late tick at 135: by receiver C 1, E1 1, E2 2 stall epochs, under a cap of 2.1 (0.3 of
+    7 checked); by sender E2 would be charged 3."""
+    run = tmp_path / "stall"
+    shutil.copytree(Path(__file__).parent / "fixtures" / "smoke" / "stall", run)
+    deaf = {132: "E2", 133: "E1", 134: "C"}
+    for p in ("C", "E1", "E2"):
+        f = run / f"traffic-{p}.csv"
+        f.write_text("".join(x for x in f.read_text().splitlines(True) if not (
+            x.split(",")[6:7] == ["/v2/export"] and x.split(",")[8] == "resp" and x.split(",")[5] == p
+            and deaf.get(int(x.split(",")[1] or 0)) == x.split(",")[4])))
+    monkeypatch.setattr(gates, "STALL_SHARE", 0.3)
+    out = gates.g_traffic(run)
+    assert out["failures"] == []
+    assert "C epoch 132: Export to E2 sent, no reply within the push timeout 0.375 s; E2 left 2 of its 2 peers " \
+           "unanswered, its stall" in out["warnings"]
+    assert len([w for w in out["warnings"] if "no reply" in w]) == 6
+
+
 def test_a_push_lost_by_a_stalled_sender_is_a_warning_when_its_peers_saw_the_stall(monkeypatch, tmp_path):
-    """E-S EXA W4 rho 1.1 K2M7 Delta 1 seed 101: the clearing in C1's process took 0.63 s at epochs 428 and 436
-    (0.25 s otherwise), so C1's loop answered none of its peers' Exports within the push timeout and 3 of its own
-    15 pushes timed out before going out whole, leaving no row. A missing row is a stall of its sender when most of
+    """E-S EXA W4 rho 1.1 K2M7 Delta 1 seed 101: at epochs 428 and 436 C1's loop answered none of its peers' Exports
+    within the push timeout and 3 of its own 15 pushes timed out before going out whole, leaving no row. A missing row is a stall of its sender when most of
     the sender's peers pushed to it that epoch and got no reply in time, warned and capped by STALL_SHARE; without
     that evidence it still fails."""
     run = tmp_path / "stall"
@@ -303,7 +326,8 @@ def test_a_push_lost_by_a_stalled_sender_is_a_warning_when_its_peers_saw_the_sta
         drop(f"traffic-{e}.csv", lambda x: not (x[1] == "133" and x[4] == "C" and x[5] == e and x[8] == "resp"))
     own = ("C epoch 133: no Export row to E2, its own loop stalled (2 of 2 peers' Exports to it unreplied within "
            "the push timeout 0.375 s)")
-    sent = [f"{e} epoch 133: Export to C sent, no reply within the push timeout 0.375 s" for e in ("E1", "E2")]
+    sent = [f"{e} epoch 133: Export to C sent, no reply within the push timeout 0.375 s; C left 2 of its 2 peers "
+            f"unanswered, its stall" for e in ("E1", "E2")]
     late = ["C epoch 135: no Export row to E2, which ticked 0.576 s late (push timeout 0.375 s)",
             "E1 epoch 135: no Export row to E2, which ticked 0.576 s late (push timeout 0.375 s)"]
     out = gates.g_traffic(run)
@@ -314,10 +338,11 @@ def test_a_push_lost_by_a_stalled_sender_is_a_warning_when_its_peers_saw_the_sta
 
 
 def test_a_push_lost_by_the_clearer_while_its_clearing_overran_is_a_stall(monkeypatch, tmp_path):
-    """E-S EXA W4 rho 1.1 K4M3 Delta 1 seed 101: the clearing in C1's process took 0.59 s at epoch 383 (0.2-0.3 s
-    otherwise) and C1 pushed 9 of its 15 Exports, while only 2 peers' Exports to it went unreplied. The clearer's
-    own line is the evidence: a missing row of the broker that clears (the receiver of /v2/bids) in an epoch whose
-    clearing took over the push timeout is a stall of its sender, warned and capped by STALL_SHARE."""
+    """E-S EXA W4 rho 1.1 K4M3 Delta 1 seed 101: C1's clearing line took 0.59 s at epoch 383 (0.2-0.3 s otherwise)
+    and C1 pushed 9 of its 15 Exports, while only 2 peers' Exports to it went unreplied. The clearer's own line is
+    the evidence: t_clear - t_tick spans its waits for the bids and the peers' Exports, so past the push timeout
+    the Exports reached it late. A missing row of the broker that clears (the receiver of /v2/bids) in such an
+    epoch is a stall of its sender, warned and capped by STALL_SHARE."""
     run = tmp_path / "stall"
     shutil.copytree(Path(__file__).parent / "fixtures" / "smoke" / "stall", run)
     f = run / "traffic-C.csv"
