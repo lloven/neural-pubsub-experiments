@@ -59,7 +59,6 @@ import concurrent.futures
 import contextlib
 import csv
 import dataclasses
-import gc
 import itertools
 import logging
 import os
@@ -99,7 +98,6 @@ from src.market.defaults import SERVER_KEEP_ALIVE_S
 log = logging.getLogger(__name__)
 
 BATCHED = ("exact", "cbba", "hormone")  # arms that hold epoch-k arrivals to tick k + 1
-GC_AFTER_CLEAR_S = 0.05  # the EXA clearer turns the collector back on this long after its clearing, past the answers
 
 
 # ------------------------------------------------------------------ topology
@@ -1558,21 +1556,16 @@ class DomainBroker:
         while set(self._bids[k]) < set(self.topology.edges) and loop.time() < end:
             await asyncio.sleep(0.002)
         held = sorted((h for hs in self._bids.pop(k).values() for h in hs), key=lambda h: h.t_arrival)
-        gc.disable()  # a full collection in the clearing ran it past the peers' push timeout (E-S diagnostic, 16 brokers)
         try:
-            try:
-                with self.diag.span("clear"):  # the snapshot wait, menus, solve, payments and reservations
-                    clr = await self._thread(self._exact_clear_sync, k, held)
-            except Exception as exc:  # noqa: BLE001 (every waiting ingress gets the error)
-                fut.set_exception(exc)
-                return
-            if self._exa_log is not None:
-                with self.diag.span("exa_write"):
-                    self._exa_log.write(clr.record(self.config.run_id, self.domain_host.t_tick, self.config.clock.delta_s))
-            fut.set_result(clr)
-            await asyncio.sleep(GC_AFTER_CLEAR_S)  # the answers go out first
-        finally:  # the collections it held off run in the idle rest of the epoch (and on a cancel, as at shutdown)
-            gc.enable()
+            with self.diag.span("clear"):  # the snapshot wait, menus, solve, payments and reservations
+                clr = await self._thread(self._exact_clear_sync, k, held)
+        except Exception as exc:  # noqa: BLE001 (every waiting ingress gets the error)
+            fut.set_exception(exc)
+            return
+        if self._exa_log is not None:
+            with self.diag.span("exa_write"):
+                self._exa_log.write(clr.record(self.config.run_id, self.domain_host.t_tick, self.config.clock.delta_s))
+        fut.set_result(clr)
 
     def _exact_clear_sync(self, k: int, held: list) -> adm.ExactClearing:
         c = self.config
