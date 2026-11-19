@@ -521,7 +521,7 @@ class DomainBroker:
         self._ended: set = set()  # direct: segments ended here (a late report does not reopen one)
         # clearer
         self._bids: dict[int, dict[str, list]] = defaultdict(dict)
-        self._clearing: dict[int, asyncio.Future] = {}
+        self._clearing: dict[int, asyncio.Future | None] = {}  # None once the epoch's bids are taken
         # CBBA
         self._cbba_in: dict[tuple, dict] = {}
         self._cbba_cv = threading.Condition()
@@ -1556,6 +1556,7 @@ class DomainBroker:
         while set(self._bids[k]) < set(self.topology.edges) and loop.time() < end:
             await asyncio.sleep(0.002)
         held = sorted((h for hs in self._bids.pop(k).values() for h in hs), key=lambda h: h.t_arrival)
+        self._clearing[k] = None  # k stays cleared (late bids are lost bids); its waiters hold the future, not the broker
         try:
             with self.diag.span("clear"):  # the snapshot wait, menus, solve, payments and reservations
                 clr = await self._thread(self._exact_clear_sync, k, held)

@@ -1075,6 +1075,28 @@ def test_exa_bids_during_the_clearing_are_rejected_not_left_unanswered(monkeypat
     assert asyncio.run(go()) == REJECTED and calls == [(0, 0)]
 
 
+def test_exa_clearer_keeps_no_clearing_once_it_answered(monkeypatch):
+    """The clearer kept every epoch's clearing (its future and result) for the run: its heap grew, the full collections
+    grew from about 50 to 250 ms over an E-S 16-broker Delta 1 run and stalled it past the peers' push timeout."""
+    import gc, weakref
+
+    class Clearing:
+        decisions = []
+
+    made = []
+    b, _ = _late_bid_broker(monkeypatch)
+    monkeypatch.setattr(b, "_exact_clear_sync", lambda k, held: made.append(Clearing()) or made[-1])
+
+    async def go():
+        await asyncio.gather(*(b.clear_bids(_bids(d)) for d in ("E1", "E2")))
+        return await b.clear_bids(_bids("E2", "r1"))
+
+    assert asyncio.run(go()) == REJECTED  # a late bid is still a lost bid
+    ref = weakref.ref(made.pop())
+    gc.collect()
+    assert ref() is None
+
+
 def test_a_market_thread_that_raises_stop_iteration_does_not_hang_its_await():
     """asyncio cannot set StopIteration on a future: a to_thread call raising it logs a TypeError in a loop callback
     and its await never returns (E-C CBBA W0 rho 0.8 tight seed-110: E1's tick hung in the epoch-520 clearing and
