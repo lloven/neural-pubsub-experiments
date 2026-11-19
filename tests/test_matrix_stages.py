@@ -335,3 +335,28 @@ def test_cli_builds_rebase_tuned_at_the_drivers_delta_keeping_the_e_k_kappas(tmp
     assert {(r["delta"], r["cap"], r["onset"], r["parallelism"]) for r in rows} == {(1.5, 20.0, 0.0, 64.0)}
     assert sorted({r["kappa"] for r in rows}) == [1.0, 2.0, 4.0]
     assert {r["kappa"] for r in rows if r["experiment"] != "E-K"} == {4.0}
+
+
+def test_as_depr_is_every_depf_row_again_as_depr_and_nothing_else():
+    """DEPR replaces DEPF as the reported posted rule: each DEPF row of a stage that ran, and each
+    ablation on DEPF, runs again as DEPR with every other field the same, so DEPR pairs with DEPF seed by seed."""
+    rows = mx.build_rebase(1.5)
+    other = [{**rows[0], "arm": "MKT0", "run_id": rows[0]["run_id"].replace("_DEPF", "_MKT0", 1)}]
+    got = mx.as_depr(rows + other)
+    depf = [r for r in rows if r["arm"].split("-")[0] == "DEPF"]
+    assert len(got) == len(depf) > 0
+    for a, b in zip(depf, got):
+        assert b["arm"] == "DEPR" + a["arm"][4:] and b["run_id"] == a["run_id"].replace("_DEPF", "_DEPR", 1)
+        assert {k: v for k, v in b.items() if k not in ("arm", "run_id", "hypothesis")} == \
+               {k: v for k, v in a.items() if k not in ("arm", "run_id", "hypothesis")}
+        assert b["hypothesis"].startswith("DEPR in place of DEPF: ")
+    assert {r["arm"] for r in got} == {"DEPR", "DEPR-GOV0", "DEPR-PX0", "DEPR-LED0", "DEPR-FED0"}
+    assert all(a in m.MATRIX_CONFIG for a in {r["arm"] for r in got})
+
+
+def test_cli_as_depr_rewrites_a_stage_csv(tmp_path):
+    src, out = tmp_path / "rebase.csv", tmp_path / "depr.csv"
+    mx.write_csv(mx.build_rebase(1.5), src)
+    mx.main(["--as-depr", str(src), "--out", str(out)])
+    got = mx.read_matrix(out)
+    assert got and {r["arm"].split("-")[0] for r in got} == {"DEPR"}

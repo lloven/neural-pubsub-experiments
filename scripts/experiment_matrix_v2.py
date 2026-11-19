@@ -371,6 +371,14 @@ def build_rebase(delta: float, order_seed: int = CAMPAIGN_ORDER_SEED) -> list[di
     return _ordered(rows, order_seed)
 
 
+def as_depr(rows: list[dict]) -> list[dict]:
+    """DEPR in place of DEPF: every DEPF row and ablation on DEPF of a stage's rows, again as DEPR with
+    every other field the same (so DEPR pairs with DEPF by seed); the other arms' rows are left out."""
+    return [{**r, "arm": "DEPR" + r["arm"][4:], "run_id": r["run_id"].replace("_DEPF", "_DEPR", 1),
+             "hypothesis": f"DEPR in place of DEPF: {r['hypothesis']}"}
+            for r in rows if r["arm"].split("-")[0] == "DEPF"]
+
+
 def _ordered(rows: list[dict], order_seed: int) -> list[dict]:
     check_campaign_seeds(rows)
     rng, out = random.Random(order_seed), []
@@ -477,8 +485,15 @@ def main(argv=None) -> None:
                     help="tuning, pilot, campaign and strengthen rows: deploy/kappa.yaml from analyze --stage kappa")
     ap.add_argument("--tuned", type=Path, default=None, help="deploy/tuned.yaml: fill the tuned values into the rows")
     ap.add_argument("--order-seed", type=int, default=CAMPAIGN_ORDER_SEED, help="campaign: the run-order seed")
+    ap.add_argument("--as-depr", type=Path, default=None, metavar="CSV",
+                    help="the DEPF rows of a stage's CSV again as DEPR, every other field kept (nothing else applied)")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args(argv)
+    if a.as_depr:
+        rows = as_depr(read_matrix(a.as_depr))
+        write_csv(rows, a.out)
+        print(f"as DEPR: {len(rows)} runs -> {a.out}")
+        return
     if a.seeds and not a.tuning:
         ap.error("--seeds applies to --tuning only; evaluation seeds are fixed")
     calibrated = a.tuning or a.stage in ("pilot", "campaign", "scaleout", "strengthen", "rebase") or (not a.stage and a.variant != "minimal-smoke")  # campaign rows too

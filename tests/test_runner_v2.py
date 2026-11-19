@@ -530,39 +530,50 @@ def test_the_fault_fires_fault_at_s_into_the_measurement_window_and_is_recorded(
     assert rec["t_window"] == t0 + 0.2 and rec["fault_at_s"] == 0.25 and rec["fault_s"] == 0.5
 
 
-#: The E-B ablations composed on DEPF: ALLOCATOR=posted_first_fit plus one switch, and the component it moves.
-DEPF_ABLATIONS = {"DEPF-GOV0": ({"GOVERNANCE": "off"}, "gov0", {"menus"}),
-                  "DEPF-PX0": ({"PRICES": "fixed"}, "px0", {"prices", "view_prices"}),
-                  "DEPF-LED0": ({"RESERVATION_LEDGER": "off"}, "led0", {"ledger"}),
-                  "DEPF-FED0": ({"FEDERATION": "off"}, "fed0", {"menus", "view_prices"})}
+#: The E-B ablations composed on DEPF and on DEPR (the reported posted rule): the base allocator plus
+#: one switch, and the component it moves.
+SWITCHES = {"GOV0": ({"GOVERNANCE": "off"}, "gov0", {"menus"}),
+            "PX0": ({"PRICES": "fixed"}, "px0", {"prices", "view_prices"}),
+            "LED0": ({"RESERVATION_LEDGER": "off"}, "led0", {"ledger"}),
+            "FED0": ({"FEDERATION": "off"}, "fed0", {"menus", "view_prices"})}
+BASES = {"DEPF": ("posted_first_fit", "depf"), "DEPR": ("posted_random_fit", "depr")}
+DEPF_ABLATIONS = {f"{b}-{x}": v for b in BASES for x, v in SWITCHES.items()}
+
+
+def test_depr_reaches_the_testbed_broker_as_the_campaign_arms_do():
+    assert m.ARMS["DEPR"] == {"ALLOCATOR": "posted_random_fit"} and m.MATRIX_CONFIG["DEPR"] == "DEPR"
+    assert m.CONFIG_MAP["DEPR"] == {"placement": "v2", "governance": "all", "v2": True, "arm": "DEPR"}
 
 
 @pytest.mark.parametrize("arm", sorted(DEPF_ABLATIONS))
 def test_depf_ablation_arms_reach_the_broker_with_both_the_allocator_and_the_switch(arm, tmp_path, monkeypatch, n_w):
+    from src.market import allocators
     from src.market.ablation import Flags
-    from src.market.allocators import PostedFirstFitAllocator
     from tests.test_ablation_switches import _components, hosts_with, offered, view_of
     from tests.test_route_admission import CAP
 
+    base_arm = arm.split("-")[0]
+    allocator, base_prop = BASES[base_arm]
     switch, prop, moved = DEPF_ABLATIONS[arm]
-    assert m.ARMS[arm] == {"ALLOCATOR": "posted_first_fit", **switch} and m.MATRIX_CONFIG[arm] == arm
+    assert m.ARMS[arm] == {"ALLOCATOR": allocator, **switch} and m.MATRIX_CONFIG[arm] == arm
     assert m.CONFIG_MAP[arm] == {"placement": "v2", "governance": "all", "v2": True, "arm": arm}
     flags_json, env = _flags_of_run(tmp_path, monkeypatch, None, arm=arm)  # runner -> every broker's env, flags.json
     for k, v in m.ARMS[arm].items():
         assert flags_json[k] == env[k] == v, k
     flags = Flags.from_env(env)  # what the DomainBroker's DomainConfig reads from that env
-    assert flags.depf and getattr(flags, prop) and not flags.mkt0
+    assert getattr(flags, base_prop) and getattr(flags, prop) and not flags.mkt0
     assert [p for p in ("fed0", "led0", "gov0", "px0") if getattr(flags, p)] == [prop]
     used = []
-    choose = PostedFirstFitAllocator.choose
-    monkeypatch.setattr(PostedFirstFitAllocator, "choose",
+    choose = allocators.PostedFirstFitAllocator.choose
+    monkeypatch.setattr(allocators.PostedFirstFitAllocator, "choose",
                         lambda self, *a, **k: used.append(type(self)) or choose(self, *a, **k))
     base = hosts_with(cap={**CAP, "vm3": 3.0, "vm4": 3.0})
     for r in (offered("w1"), offered("w2", origin="E2")):  # never released: congestion at tick 1
         base[r.origin].admit(r, view_of(base), base)
     used.clear()
-    ref = _components(Flags(allocator="posted_first_fit"), base)  # DEPF alone
+    ref = _components(Flags(allocator=allocator), base)  # the base arm alone
     got = _components(flags, base)
-    assert used and set(used) == {PostedFirstFitAllocator}  # the allocator: DEPF's on every admission
+    want = {"DEPF": allocators.PostedFirstFitAllocator, "DEPR": allocators.PostedRandomFitAllocator}[base_arm]
+    assert used and set(used) == {want}  # the allocator: the base arm's on every admission
     changed = {k for k in ref if got[k] != ref[k]}
     assert moved <= changed <= moved | {"rule"}, changed  # the switch: its own component on top of DEPF

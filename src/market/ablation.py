@@ -9,7 +9,7 @@
 | LED0 | ``RESERVATION_LEDGER=off`` | no hold, no within-epoch decrement (``DomainHost.reserve``)        |
 | GOV0 | ``GOVERNANCE=off``         | caps off the menus; would-be violations counted (admission)        |
 | PX0  | ``PRICES=fixed``           | block prices at reserve for the whole run (``DomainHost.tick``)    |
-| DEPF-X | DEPF's flag plus X's (X = GOV0, PX0, LED0, FED0) | both apply: the fields are independent        |
+| DEPF-X, DEPR-X | the base arm's flag plus X's (X = GOV0, PX0, LED0, FED0) | both apply: the fields are independent |
 | SL2  | ``ARM=SL2``                | stage items on the v2 broker (``market.stage_level``; V10s ruling 3) |
 |      | ``ARM=SL``                 | the v1-path SL (stream B's V10s), development only                 |
 
