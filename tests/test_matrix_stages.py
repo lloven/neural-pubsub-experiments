@@ -360,3 +360,22 @@ def test_cli_as_depr_rewrites_a_stage_csv(tmp_path):
     mx.main(["--as-depr", str(src), "--out", str(out)])
     got = mx.read_matrix(out)
     assert got and {r["arm"].split("-")[0] for r in got} == {"DEPR"}
+
+
+def test_cli_as_depr_takes_a_stage_csv_from_before_a_column_existed(tmp_path):
+    """The DEPF evaluation rows' CSV predates lam_star (non-scaleout stages take the stage's --lam-star): the
+    rewrite leaves the missing column empty and every other field as it was."""
+    import csv
+    src, out = tmp_path / "campaign.csv", tmp_path / "depr.csv"
+    mx.write_csv(mx.build_rebase(1.5), src)
+    rows = list(csv.DictReader(open(src)))
+    cols = [c for c in rows[0] if c != "lam_star"]
+    with open(src, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(rows)
+    mx.main(["--as-depr", str(src), "--out", str(out)])
+    got = list(csv.DictReader(open(out)))
+    depf = [r for r in rows if r["arm"].split("-")[0] == "DEPF"]
+    assert len(got) == len(depf) and {r["lam_star"] for r in got} == {""}
+    assert all({k for k in cols if a[k] != b[k]} == {"arm", "run_id", "hypothesis"} for a, b in zip(depf, got))

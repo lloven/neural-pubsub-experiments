@@ -453,7 +453,7 @@ def write_csv(rows: list[dict], path) -> None:
     with open(path, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=FIELDS)
         w.writeheader()
-        w.writerows({k: ("" if r[k] is None else r[k]) for k in FIELDS} for r in rows)
+        w.writerows({k: ("" if r.get(k) is None else r[k]) for k in FIELDS} for r in rows)  # a CSV from before a column existed leaves it empty
 
 
 def read_matrix(path) -> list[dict]:
