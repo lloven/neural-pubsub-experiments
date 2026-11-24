@@ -367,6 +367,12 @@ def test_a_push_lost_by_the_clearer_while_its_clearing_overran_is_a_stall(monkey
     with (run / "epochs-exa.jsonl").open("a") as g:
         g.write(json.dumps({**line, "domain": "exa", "epoch": 1, "t_tick": None, "t_clear": line["t_tick"]}) + "\n")
     assert gates.g_traffic(run) == out
+    # EXA-I: a sub clearing's line at the same tag is timed from its own t_tick (gates.exa_clearings); it never stands
+    # in for the tick clearing's time, so the missing push stays the clearer's stall
+    with (run / "epochs-exa.jsonl").open("a") as g:
+        g.write(json.dumps({**line, "domain": "exa", "sub": 1, "t_tick": line["t_tick"] + 0.5,
+                            "t_clear": line["t_tick"] + 0.6}) + "\n")
+    assert gates.g_traffic(run) == out
 
 def _ctl_lines(ctl_by_epoch):
     from types import SimpleNamespace

@@ -31,7 +31,8 @@ does not pack on the residuals.
 
 Gates (instrument checks, reported per epoch, never findings): V-1 W_dep <=
 W*(P) <= W*(F), W_post <= W*(P), W*(P) <= W*(P exact) <= W*(F), W_EXA =
-W*(P) on EXA's clearing snapshot, greedy with a flow test equals the LP; V-2
+W*(P) on each EXA clearing's snapshot (EXA-I clears several times per tag: there per clearing, on its logged
+counts, and the pooled tag keeps the inequalities), greedy with a flow test equals the LP; V-2
 the epoch's leaf family laminar and the LP vertex integral; V-6 per-block
 admissions within the count, the admitted mix packs on the tick residuals,
 logged counts within the exact count.
@@ -96,16 +97,50 @@ TOPOLOGY = Path(__file__).resolve().parents[2] / "deploy" / "topology.yaml"
 class Epoch:
     epoch: int
     hosts: dict[str, EpochRecord]  # domain lines
-    exa: EpochRecord | None = None  # the clearer's line, if this epoch was cleared by EXA
+    exa: EpochRecord | None = None  # the clearer's line, if this epoch was cleared by EXA; EXA-I: pooled by tag
+    clearings: tuple[EpochRecord, ...] = ()  # the tag's exa lines in sub order (one per clearing; (exa,) without I)
+
+
+def _pooled(lines: Sequence[EpochRecord]) -> EpochRecord:
+    """One record for a tag's clearings: arrivals and decisions in clearing order, the rest from the first (sub 0)."""
+    if len(lines) == 1:
+        return lines[0]
+    return dataclasses.replace(lines[0], arrivals=[a for x in lines for a in x.arrivals],
+                               decisions=[d for x in lines for d in x.decisions])
 
 
 def load_epochs(run_dir) -> list[Epoch]:
+    """Lines merged by epoch (the tag). EXA-I writes one exa line per clearing: several per tag, one per sub."""
     by: dict[int, dict[str, EpochRecord]] = defaultdict(dict)
+    exa: dict[int, dict[int, EpochRecord]] = defaultdict(dict)
     for r in read_run(run_dir):
+        if r.domain == "exa":
+            j = r.sub or 0
+            if j in exa[r.epoch]:
+                raise ValueError(f"two exa lines for epoch {r.epoch} sub {j}")
+            exa[r.epoch][j] = r
+            by.setdefault(r.epoch, {})  # the tag exists even with no host line
+            continue
         if r.domain in by[r.epoch]:
             raise ValueError(f"two {r.domain} lines for epoch {r.epoch}")
         by[r.epoch][r.domain] = r
-    return [Epoch(k, {d: r for d, r in v.items() if d != "exa"}, v.get("exa")) for k, v in sorted(by.items())]
+    out = []
+    for k, hosts in sorted(by.items()):
+        cs = tuple(x for _, x in sorted(exa.get(k, {}).items()))
+        out.append(Epoch(k, hosts, _pooled(cs) if cs else None, cs))
+    return out
+
+
+def clearing_instances(ep: Epoch) -> list[tuple[EpochRecord, list[Arrival], dict]]:
+    """(line, arrivals, counts) per EXA clearing of the tag: the line's own arrivals and the counts it cleared
+    against (its ``export``); a line without export (older runs) uses the host lines' counts at its ready set."""
+    out = []
+    for c in ep.clearings or ((ep.exa,) if ep.exa else ()):  # an Epoch built by hand may list no clearings
+        ready = set(c.ready) if c.ready is not None else set(ep.hosts)
+        counts = dict(c.export) if c.export else {b: (n if d in ready else 0) for d, h in ep.hosts.items()
+                                                    for b, n in h.export.items()}
+        out.append((c, list(c.arrivals), counts))
+    return out
 
 
 def route_of(m: MenuEntry) -> Route:
@@ -445,8 +480,13 @@ def replay_epoch(ep: Epoch, tpd: float, time_limit_s: float | None = None, topol
         fail(f"V-1 W*(P) {wp:.6g} <= W*(P exact) {wpx:.6g} <= W*(F) {wf:.6g} violated")
     if wpost > wp + TOL:
         fail(f"V-1 W_post {wpost:.6g} > W*(P) {wp:.6g}")
-    if line and abs(wdep - wp) > TOL:
-        fail(f"V-1 W_EXA {wdep:.6g} != W*(P) {wp:.6g}")
+    for c, c_arr, c_counts in clearing_instances(ep):  # W_EXA = W*(P) per clearing; pooled only with one line
+        if not c.export and len(ep.clearings) > 1:
+            continue
+        won = sum(a.value for a in c_arr if a.req_id in {d.req_id for d in c.decisions if d.route_id is not None})
+        w_c = exact.solve_welfare(_bids(c_arr), c_counts).welfare if c.export else wp
+        if abs(won - w_c) > TOL:
+            fail(f"V-1 W_EXA {won:.6g} != W*(P) {w_c:.6g}" + (f" (sub {c.sub})" if c.sub else ""))
     g = greedy_flow(bids, counts)
     if abs(g - wp) > TOL:
         fail(f"V-1 greedy with flow test {g:.6g} != LP {wp:.6g}")

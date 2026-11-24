@@ -438,6 +438,10 @@ def gate_run(run_dir) -> dict:
         r5 = gates.r5(run_dir)
         out["r5"] = {k: r5[k] for k in ("exa_epochs", "over_bid_epochs", "share", "valid")}
         fail += r5["failures"]
+        ec = gates.exa_clearings(run_dir, k0=k0, t_measure=t_measure)
+        out["exa_clearings"] = {k: v for k, v in ec.items() if k not in ("failures", "warnings")}
+        fail += ec["failures"]
+        out.setdefault("pre_warnings", []).extend(ec["warnings"])
     if arm == "HBA":
         out["hba_consensus_epoch"] = k_c = hba_consensus_epoch(recs, set(topo.edges))
         if k_c is None or k_c > k0:

@@ -77,3 +77,65 @@ def test_v7_reads_fragment_stages_from_their_arrival(tmp_path):
     _stages_csv(tmp_path, [{"pipeline": "r1.a", "stage": "smo_report_app", "domain": "C", "vm": "vm3",
                             "backend": "endpoint", "model_sha256": SHA}])
     assert gates.v7(tmp_path, MODELS) == {"failures": [], "rows": {"model": 1}}
+
+
+# ---------------------------------------------------------------- EXA-I clearings
+
+
+def _exa_i_dir(tmp, *, interval=0.5, subs=(0, 1, 2, 3), took=0.2, skew=0, offered=1000, tags=range(7), **man):
+    """Delta 2 from t0 1000, generators from 1000 with 4 s warm-up and 8 s measured: k0 2, measured tags 2..5."""
+    import json
+
+    from src.measurement.epoch_log import write_manifest
+
+    write_manifest(tmp, {"epoch_t0": 1000.0, "epoch_s": 2.0, "generator_t0": 1000.0, "warmup_s": 4, "measurement_s": 8,
+                         **({"exa_interval_s": interval} if interval != "absent" else {}), **man})
+    log = EpochLog(tmp, "exa")
+    for k in tags:
+        for j in subs:
+            t = 1000.0 + 2 * k + 0.5 * j
+            log.write(EpochRecord("t", "exa", k, t, t_clear=t + took, sub=j))
+    reqs = [{"kind": "request", "req_id": f"r{i}", "t_offered": 1005.0, "reject_reason": "epoch_skew" if i < skew
+             else None} for i in range(offered)] + [{"kind": "request", "req_id": "w", "t_offered": 1001.0,
+                                                     "reject_reason": "epoch_skew"}]  # warm-up: not counted
+    (tmp / "gen-E1.jsonl").write_text("".join(json.dumps(r) + "\n" for r in reqs))
+    return gates.exa_clearings(tmp, k0=2, t_measure=1004.0)
+
+
+def test_exa_i_clearings_pass_with_every_sub_on_time(tmp_path):
+    got = _exa_i_dir(tmp_path)
+    assert (got["failures"], got["warnings"]) == ([], [])
+    assert (got["lines_per_tag"], got["tags"], got["sub_clearings"], got["epoch_skew"], got["offered"]) == (4, 4, 21, 0,
+                                                                                                         1000)
+
+
+def test_exa_i_clearings_fail_on_a_missing_sub_and_on_an_interval_that_never_reached_the_clearer(tmp_path):
+    got = _exa_i_dir(tmp_path / "a", subs=(0, 1, 2))
+    assert got["failures"] == ["EXA-I 4 of 4 measured tags without 4 exa lines (I 0.5 s, Delta 2 s), e.g. tag 2: 3, "
+                               "tag 3: 3, tag 4: 3, tag 5: 3"]
+    assert _exa_i_dir(tmp_path / "b", subs=(0,))["failures"][0].startswith("EXA-I 4 of 4 measured tags without 4")
+    # no interval in the manifest (absent or null) is Delta: one line per tag, so an old EXA-epoch run passes
+    for name, interval in (("c", "absent"), ("d", None)):
+        got = _exa_i_dir(tmp_path / name, interval=interval, subs=(0,))
+        assert (got["failures"], got["lines_per_tag"]) == ([], 1)
+    assert _exa_i_dir(tmp_path / "e", interval=None)["failures"][0].startswith("EXA-I 4 of 4 measured tags without 1")
+
+
+def test_exa_i_sub_clearing_slow_is_a_warning_and_past_its_epoch_a_failure(tmp_path):
+    got = _exa_i_dir(tmp_path / "a", took=0.4)  # over exa_wait_s(0.5) + 0.25 = 0.375 s
+    assert got["failures"] == [] and got["warnings"] == [
+        "EXA-I 21 sub clearings took over 0.375 s from their t_tick (worst tag 0 sub 1: 0.400 s)"]
+    got = _exa_i_dir(tmp_path / "b", took=0.5)  # sub 3 at start(k) + 1.5 s clears at start(k + 1): epoch_skew only
+    assert got["failures"] == ["EXA-I 7 sub clearings at or after the end of their epoch, e.g. tag 0 sub 3 at "
+                               "start(tag + 1) + 0.000 s, tag 1 sub 3 at start(tag + 1) + 0.000 s, tag 2 sub 3 at "
+                               "start(tag + 1) + 0.000 s, tag 3 sub 3 at start(tag + 1) + 0.000 s, tag 4 sub 3 at "
+                               "start(tag + 1) + 0.000 s"]
+    assert len(got["warnings"]) == 1 and got["warnings"][0].startswith("EXA-I 14 sub clearings took over 0.375 s")
+
+
+def test_exa_epoch_skew_share_warns_above_half_a_percent_and_fails_above_two(tmp_path):
+    for name, skew, fail, warn in (("a", 5, [], []), ("b", 6, [], ["EXA epoch_skew 6 of 1000 offered (0.60%) > 0.5%"]),
+                                   ("c", 20, [], ["EXA epoch_skew 20 of 1000 offered (2.00%) > 0.5%"]),
+                                   ("d", 21, ["EXA epoch_skew 21 of 1000 offered (2.10%) > 2%"], [])):
+        got = _exa_i_dir(tmp_path / name, skew=skew)
+        assert (got["epoch_skew"], got["failures"], got["warnings"]) == (skew, fail, warn), name

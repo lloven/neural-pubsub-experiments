@@ -45,6 +45,21 @@ def test_over_bid_share_and_cell_floor(tmp_path):
     assert gates.r5_cell([])["valid"] is False  # no EXA epoch: vacuous, not valid
 
 
+def test_r5_and_v3_count_exa_i_clearings_each_on_its_own_arrivals_and_export(tmp_path):
+    """EXA-I: two clearings at tag 0. The tick clearing has room (export 3); the sub clearing has two bids for the one
+    unit its export left: over-bid there, not on the pooled tag's host counts (3 units for 3 bids)."""
+    for d in ("E1", "C"):
+        EpochLog(tmp_path, d).write(EpochRecord("t", d, 0, 1000.0, export={b: 3 for b in CB if b[0] == d}))
+    log = EpochLog(tmp_path, "exa")
+    log.write(EpochRecord("t", "exa", 0, 1000.0, arrivals=[_arr("a", 1.0)], ready=["E1", "C"], sub=0,
+                          export={CB[0]: 3, CB[1]: 3}))
+    log.write(EpochRecord("t", "exa", 0, 1000.5, arrivals=[_arr("b", 2.0), _arr("c", 1.0)], ready=["E1", "C"],
+                          sub=1, export={CB[0]: 1, CB[1]: 3}))
+    got = gates.r5(tmp_path)
+    assert (got["exa_epochs"], got["over_bid_epochs"]) == (2, 1) and got["share"] == pytest.approx(0.5)
+    assert got["v3"]["exa"]["epochs"] == 2 and got["v3"]["exa"]["failures"] == []
+
+
 def test_misreport_certificate_is_zero_for_vcg_and_catches_pay_as_bid():
     r = Route("cqi_chain", "E1", "E1", "cb", CB)
     bids = [exact.Bid("a", "A", 3.0, (r,)), exact.Bid("b", "B", 2.0, (r,)), exact.Bid("c", "C", 1.0, (r,)),

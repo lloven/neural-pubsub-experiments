@@ -20,11 +20,14 @@ per epoch and VM, on the inference servers' ``/metrics`` (``inference-metrics.js
 - ``recipe_fit``: every recipe at most P*_v Delta and every model stage at most Delta on each VM of its block
   (``test_every_admissible_recipe_fits_one_epoch``; a failure replaces 11b's bench stop condition).
 
-R-5 (11b row 5; 12-PLAN V15 ruling 4): the share of a run's EXA epochs with at least one over-bid block (more
-bids whose menu holds the block than its count) and the cell-validity flag at a 10% floor (``r5_cell`` pools a
-cell's runs); V-3, the misreport certificate (largest gain from scaling an agent's reported values, all at once or
-one request at a time, under VCG, zero within tolerance), on seeded EXA epochs and on the replay's solves over
+R-5 (11b row 5; 12-PLAN V15 ruling 4): the share of a run's EXA clearings (one per epoch without EXA-I's interval
+I) with at least one over-bid block (more bids whose menu holds the block than its count) and the cell-validity
+flag at a 10% floor (``r5_cell`` pools a cell's runs); V-3, the misreport certificate (largest gain from scaling an
+agent's reported values, all at once or one request at a time, under VCG, zero within tolerance), on seeded EXA
+clearings (each on its own arrivals and counts: truthfulness within a clearing) and on the replay's solves over
 DEP snapshots, which carry no batching wait.
+
+``exa_clearings``: an EXA run's exa lines per tag, its sub clearings' timing and its epoch_skew share.
 
 ``python -m scripts.replay.gates RUN_DIR`` prints the per-run report (``report``).
 """
@@ -34,6 +37,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import random
 import statistics
 from collections import Counter, defaultdict
@@ -382,7 +386,8 @@ def g_traffic(run_dir, window=None) -> dict:
                 elif x["kind"] == "/cbba/round" and re.fullmatch(r"p\d+/r\d+", x["key"]):
                     rounds[int(x["tag"])] += 1
     took = {r.epoch: r.t_clear - r.t_tick for r in read_run(run_dir)  # a start-up clearing before the clearer's first
-            if r.domain == "exa" and r.t_clear is not None and r.t_tick is not None}  # tick has no t_tick to time from
+            if r.domain == "exa" and r.t_clear is not None and r.t_tick is not None  # tick has no t_tick to time from;
+            and not r.sub}  # EXA-I: the tick clearing (sub 0) only; sub clearings are timed in ``exa_clearings``
     ticked = defaultdict(set)
     for r in recs:
         ticked[r.domain].add(r.epoch)
@@ -553,31 +558,96 @@ def _over_bid(arrivals, counts) -> bool:
 
 
 def r5(run_dir, seed: int = 0, n_epochs: int = 20) -> dict:
+    """R-5 and V-3 per EXA clearing (EXA-I: several per tag, each on its own arrivals and counts; ``exa_epochs``
+    counts clearings) and per DEP snapshot."""
     from scripts.replay import replay
 
     eps = replay.load_epochs(run_dir)
-    exa = [ep for ep in eps if ep.exa is not None]
-    over = sum(_over_bid(*replay.bids_and_counts(ep)) for ep in exa)
-    dep = [ep for ep in eps if ep.exa is None and not replay.is_sl2(ep) and not replay.is_central(ep)]
+    exa = [(ep.epoch, c.sub, arr, counts) for ep in eps for c, arr, counts in replay.clearing_instances(ep)]
+    over = sum(_over_bid(arr, counts) for *_, arr, counts in exa)
+    dep = [(ep.epoch, None, *replay.bids_and_counts(ep)) for ep in eps
+           if ep.exa is None and not replay.is_sl2(ep) and not replay.is_central(ep)]
     rng, v3 = random.Random(seed), {}
     for name, group in (("exa", exa), ("dep_snapshots", dep)):
-        gains, fail = {}, []
-        for ep in sorted(rng.sample(group, min(n_epochs, len(group))), key=lambda e: e.epoch):
-            arrivals, counts = replay.bids_and_counts(ep)
-            g = gains[ep.epoch] = misreport_gain(replay._bids(arrivals), counts)
+        gains, fail = [], []
+        for k, sub, arrivals, counts in sorted(rng.sample(group, min(n_epochs, len(group))),
+                                               key=lambda x: (x[0], x[1] or 0)):
+            g = misreport_gain(replay._bids(arrivals), counts)
+            gains.append(g)
             if g > GAIN_TOL:
-                fail.append(f"V-3 {name} epoch {ep.epoch} misreport gain {g:.6g} > 0")
-        v3[name] = {"epochs": len(gains), "max_gain": max(gains.values(), default=0.0), "failures": fail}
+                fail.append(f"V-3 {name} epoch {k}" + (f" sub {sub}" if sub else "") + f" misreport gain {g:.6g} > 0")
+        v3[name] = {"epochs": len(gains), "max_gain": max(gains, default=0.0), "failures": fail}
     return {**r5_cell([{"exa_epochs": len(exa), "over_bid_epochs": over}]), "v3": v3,
             "failures": v3["exa"]["failures"] + v3["dep_snapshots"]["failures"]}
 
 
 def r5_cell(runs) -> dict:
-    """Pool a cell's runs: valid iff at least 10% of its EXA epochs have an over-bid block."""
+    """Pool a cell's runs: valid iff at least 10% of its EXA clearings (epochs without I) have an over-bid block."""
     n = sum(r["exa_epochs"] for r in runs)
     o = sum(r["over_bid_epochs"] for r in runs)
     share = o / n if n else 0.0
     return {"exa_epochs": n, "over_bid_epochs": o, "share": share, "valid": bool(n) and share >= R5_FLOOR - 1e-12}
+
+
+# ---------------------------------------------------------------- EXA-I clearings
+
+SKEW_WARN, SKEW_FAIL = 0.005, 0.02  # epoch_skew decisions as a share of the offered requests
+EXA_TAG_EXAMPLES = 5
+
+
+def exa_clearings(run_dir, *, k0: int, t_measure: float) -> dict:
+    """An EXA run's clearings. Lines per tag: every measured tag has 1 + len(exa_subs(Delta, I)) exa lines, I from the
+    manifest's ``exa_interval_s`` (absent or null = Delta: one line per tag), so a run whose interval never reached
+    the clearer fails. Sub timing: a sub clearing taking over exa_wait_s(I) + EXA_SUB_MARGIN_S from its own t_tick is
+    warned; one clearing at or after start(tag + 1), where its Reserves could only meet epoch_skew, fails. epoch_skew:
+    the offered requests (measurement window) decided epoch_skew, warned above 0.5% and failed above 2%. Measured
+    tags: k0 to the last epoch ending by the generators' end (generator_t0 + warmup_s + measurement_s in the
+    manifest; without them, every tag logged but the last, cut by the teardown)."""
+    from src.broker.admission import EXA_SUB_MARGIN_S, exa_subs, exa_wait_s
+
+    run_dir = Path(run_dir)
+    man = read_manifest(run_dir)
+    t0, delta, interval = man["epoch_t0"], man["epoch_s"], man.get("exa_interval_s")
+    want = 1 + len(exa_subs(delta, interval))
+    lines = [r for r in read_run(run_dir) if r.domain == "exa"]
+    per_tag = Counter(r.epoch for r in lines)
+    if all(man.get(x) is not None for x in ("generator_t0", "warmup_s", "measurement_s")):
+        k1 = math.floor((man["generator_t0"] + man["warmup_s"] + man["measurement_s"] - t0) / delta + 1e-9) - 1
+    else:
+        k1 = max(per_tag, default=k0) - 1
+    tags = range(k0, k1 + 1)
+    fail, warn = [], []
+    bad = [(k, per_tag[k]) for k in tags if per_tag[k] != want]
+    if bad:
+        fail.append(f"EXA-I {len(bad)} of {len(tags)} measured tags without {want} exa lines (I "
+                    f"{interval if interval is not None else delta:g} s, Delta {delta:g} s), e.g. "
+                    + ", ".join(f"tag {k}: {n}" for k, n in bad[:EXA_TAG_EXAMPLES]))
+    cap = exa_wait_s(interval or delta) + EXA_SUB_MARGIN_S
+    subs = [r for r in lines if r.sub and r.t_clear is not None]
+    def past(r):  # seconds past start(tag + 1)
+        return r.t_clear - t0 - (r.epoch + 1) * delta
+
+    late = [r for r in subs if past(r) >= 0]
+    slow = [r for r in subs if past(r) < 0 and r.t_tick is not None and r.t_clear - r.t_tick > cap]
+    if late:
+        fail.append(f"EXA-I {len(late)} sub clearings at or after the end of their epoch, e.g. "
+                    + ", ".join(f"tag {r.epoch} sub {r.sub} at start(tag + 1) + {past(r):.3f} s"
+                                for r in late[:EXA_TAG_EXAMPLES]))
+    if slow:
+        worst = max(slow, key=lambda r: r.t_clear - r.t_tick)
+        warn.append(f"EXA-I {len(slow)} sub clearings took over {cap:g} s from their t_tick (worst tag {worst.epoch} "
+                    f"sub {worst.sub}: {worst.t_clear - worst.t_tick:.3f} s)")
+    reqs = [r for p in sorted(run_dir.glob("gen-*.jsonl")) for r in map(json.loads, p.read_text().splitlines())
+            if r.get("kind") == "request" and r["t_offered"] >= t_measure]
+    skew = sum(r.get("reject_reason") == "epoch_skew" for r in reqs)
+    share = skew / len(reqs) if reqs else 0.0
+    msg = f"EXA epoch_skew {skew} of {len(reqs)} offered ({share:.2%})"
+    if share > SKEW_FAIL + 1e-12:
+        fail.append(f"{msg} > {SKEW_FAIL:.0%}")
+    elif share > SKEW_WARN + 1e-12:
+        warn.append(f"{msg} > {SKEW_WARN:.1%}")
+    return {"exa_interval_s": interval, "lines_per_tag": want, "tags": len(tags), "sub_clearings": len(subs),
+            "epoch_skew": skew, "offered": len(reqs), "epoch_skew_share": share, "failures": fail, "warnings": warn}
 
 
 def main(argv=None) -> int:

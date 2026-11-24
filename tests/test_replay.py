@@ -216,6 +216,100 @@ def test_exa_line_merged_and_w_exa_equals_w_star_p(tmp_path):
     assert totals["w_dep"] > 0
 
 
+EXA_I_CAP = {v: 2 * c for v, c in CAP.items()}  # room for the second clearing, binding over both
+
+
+def _exa_i_run(run_dir, tags=(1, 2, 3, 4), per_clearing=8, seed=7):
+    """A synthetic EXA-I run in process: at each tag the hosts tick, then two clearings against the tag's ledger,
+    the tick clearing (sub 0, the previous epoch's arrivals) and sub 1 (this epoch's first arrivals)."""
+    clock, table = Clock(), _table()
+    hosts = _hosts(EXA_I_CAP, clock, table)
+    logs = {d: EpochLog(run_dir, d) for d in (*hosts, "exa")}
+    rng = random.Random(seed)
+    for k in tags:
+        clock.t = 1000.0 + 2.0 * k
+        for d, h in hosts.items():
+            logs[d].write(dataclasses.replace(h.tick(k), rtt_min_ms=_rtt_ms(d)))
+        used = {}
+        for sub, epoch in ((0, k - 1), (1, k)):
+            held = [adm.HeldArrival(OfferedRequest(f"r{k}.{sub}-{j}", f"a{j % 3}", None, rng.choice(TEMPLATES),
+                                                   rng.choice(["E1", "E2"]), rng.random() < 0.3, 1.5,
+                                                   round(rng.uniform(0.05, 1.5), 3), 1e6), clock.t, epoch)
+                    for j in range(per_clearing)]
+            out = asyncio.run(adm.exact_clear(epoch, held, hosts, TOPO, table, RTT, tokens_per_demand=TPD,
+                                              delta_s=2.0, now=clock, poll_s=0.001, tag=k, sub=sub, used=used))
+            logs["exa"].write(out.record("t", clock.t + sub))
+            clock.t += 0.01
+
+
+def _rewrite_exa(run_dir, f):
+    import json
+
+    path = run_dir / "epochs-exa.jsonl"
+    path.write_text("".join(json.dumps(f(json.loads(x)), sort_keys=True) + "\n" for x in path.read_text().splitlines()))
+
+
+def test_exa_i_lines_pool_by_tag_and_list_their_clearings(tmp_path):
+    _exa_i_run(tmp_path)
+    eps = replay.load_epochs(tmp_path)
+    assert [e.epoch for e in eps] == [1, 2, 3, 4]
+    for e in eps:
+        assert [c.sub for c in e.clearings] == [0, 1] and all(c.export for c in e.clearings)
+        assert [a.req_id for a in e.exa.arrivals] == [a.req_id for c in e.clearings for a in c.arrivals]
+        assert [d.req_id for d in e.exa.decisions] == [d.req_id for c in e.clearings for d in c.decisions]
+        assert (e.exa.ready, e.exa.t_clear, e.exa.t_tick) == (e.clearings[0].ready, e.clearings[0].t_clear,
+                                                               e.clearings[0].t_tick)
+    # the sub-1 clearing solved against the window less the tick clearing's awards
+    e = eps[0]
+    assert any(e.clearings[1].export[b] < e.clearings[0].export[b] for b in e.clearings[0].export)
+
+
+def test_exa_i_run_gates_w_exa_per_clearing_and_only_inequalities_on_the_pooled_tag(tmp_path):
+    _exa_i_run(tmp_path)
+    results, totals = replay.replay_run(tmp_path, tokens_per_demand=TPD)
+    assert totals["epochs_failed"] == 0, [r.failures for r in results]
+    assert all(r.arm == "EXA" and r.w_dep <= r.w_p + 1e-9 <= r.w_f + 2e-9 for r in results)
+    assert any(r.w_dep < r.w_p - 1e-6 for r in results)  # myopic clearings: the pooled equality would fail here
+    # a clearing that admits less than its own W*(P) fails V-1, named by its sub
+    k = next(e.epoch for e in replay.load_epochs(tmp_path) if any(d.route_id for d in e.clearings[1].decisions))
+    _rewrite_exa(tmp_path, lambda x: {**x, "decisions": [{**d, "route_id": None} for d in x["decisions"]]}
+                 if x["sub"] == 1 and x["epoch"] == k else x)
+    (r2,) = [r for r in replay.replay_run(tmp_path, tokens_per_demand=TPD)[0] if r.epoch == k]
+    assert [f for f in r2.failures if "W_EXA" in f] and all(
+        f.startswith("V-1 W_EXA 0 != W*(P)") and f.endswith("(sub 1)") for f in r2.failures if "W_EXA" in f)
+
+
+def test_exa_lines_without_sub_or_export_replay_as_before(tmp_path):
+    """An older run (exa lines with neither sub nor export) replays on the host lines' counts: as with them."""
+    test_exa_line_merged_and_w_exa_equals_w_star_p(tmp_path)
+    new, new_tot = replay.replay_run(tmp_path, tokens_per_demand=TPD)
+    _rewrite_exa(tmp_path, lambda x: {k: v for k, v in x.items() if k not in ("sub", "export")})
+    eps = replay.load_epochs(tmp_path)
+    assert all(e.clearings == (e.exa,) and e.exa.sub is None and not e.exa.export for e in eps)
+    old, old_tot = replay.replay_run(tmp_path, tokens_per_demand=TPD)
+    assert [(r.w_p, r.w_dep, r.w_f, r.failures) for r in old] == [(r.w_p, r.w_dep, r.w_f, r.failures) for r in new]
+    # an old line that admitted below W*(P) still fails the pooled equality, worded as before
+    _rewrite_exa(tmp_path, lambda x: {**x, "decisions": [{**d, "route_id": None} for d in x["decisions"]]})
+    bad = replay.replay_run(tmp_path, tokens_per_demand=TPD)[0]
+    assert any(f.startswith("V-1 W_EXA 0 != W*(P)") and "sub" not in f for r in bad for f in r.failures)
+
+
+def test_load_epochs_refuses_two_exa_lines_of_one_sub_or_two_host_lines(tmp_path):
+    from src.measurement.epoch_log import EpochRecord
+
+    EpochLog(tmp_path, "exa").write(EpochRecord("t", "exa", 3, 1006.0, sub=1))
+    EpochLog(tmp_path, "exa").write(EpochRecord("t", "exa", 3, 1006.5, sub=2))
+    assert [c.sub for c in replay.load_epochs(tmp_path)[0].clearings] == [1, 2]
+    EpochLog(tmp_path, "exa").write(EpochRecord("t", "exa", 3, 1007.0, sub=2))
+    with pytest.raises(ValueError, match="two exa lines for epoch 3 sub 2"):
+        replay.load_epochs(tmp_path)
+    other = tmp_path / "o"
+    for _ in range(2):
+        EpochLog(other, "E1").write(EpochRecord("t", "E1", 0, 1000.0))
+    with pytest.raises(ValueError, match="two E1 lines"):
+        replay.load_epochs(other)
+
+
 # ------------------------------------------------ rulings after V8 (2), (5), (6)
 
 
