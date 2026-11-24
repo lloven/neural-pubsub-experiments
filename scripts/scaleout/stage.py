@@ -503,20 +503,22 @@ def run_one(r: dict, *, session: str, tokens_per_demand: float, kappa=None,
                 for h in hosts}
     epoch_t0 = int(time.time())
     flags = Flags.from_env(m.ARMS[r["arm"]]).record()
+    exa_i = r.get("exa_interval")  # EXA-I: the brokers' clearing interval inside Delta (empty = Delta); older CSVs lack the key
     env = {"RUN_ID": rid, "EPOCH_T0": str(epoch_t0), "EPOCH_S": f"{delta:g}",
            "WORKER_INFERENCE_TOKENS_PER_DEMAND": f"{tokens_per_demand:g}", "SEED": str(r["seed"]),
            "WORKLOAD": r["workload"], "LAM_STAR": f"{lam_per_edge * k * mm:g}", "RHO": f"{r['rho']:g}",
            "KAPPA": f"{kappa:g}", "DEADLINE": r["deadline"], "WARMUP_S": str(r["warmup_s"]),
            "DURATION_S": str(r["measurement_s"]), "MISREPORT": r["misreport"], **flags,
            "HBA_SEED": str(r["seed"]), "CBBA_PARALLELISM": f"{r['parallelism']:g}",
-           "CBBA_MAX_ROUNDS": str(DEFAULT_MAX_ROUNDS), "POSTED_CAP": f"{r['cap']:g}", "POSTED_ONSET": f"{r['onset']:g}"}
+           "CBBA_MAX_ROUNDS": str(DEFAULT_MAX_ROUNDS), "POSTED_CAP": f"{r['cap']:g}", "POSTED_ONSET": f"{r['onset']:g}",
+           "EXA_INTERVAL_S": "" if exa_i is None else f"{exa_i:g}"}
     envs = " ".join(f"{a}={shlex.quote(v)}" for a, v in env.items())
     henv = {h: envs + (f" NPS_GW={i + 1}" if split else "") for i, h in enumerate(hosts)}  # one gateway per host
     dc = f"docker compose -p {PROJECT} -f {rd}/deploy/docker-compose.yaml"
     manifest = {"run_id": rid, "config": r["arm"], "arm": r["arm"], "seed": r["seed"], "venue": "emulated",
                 "host": r["venue"], "clouds": k, "edges_per_cloud": mm, "brokers": k * (mm + 1),
                 "warmup_s": r["warmup_s"], "measurement_s": r["measurement_s"], "commit": m._git_commit(),
-                "epoch_t0": float(epoch_t0), "epoch_s": delta, "lam_star_shape": lam_per_edge,
+                "epoch_t0": float(epoch_t0), "epoch_s": delta, "exa_interval_s": exa_i, "lam_star_shape": lam_per_edge,
                 "lam_star": lam_per_edge * k * mm, "session": session, "diag": r.get("diag") == "1", "status": "started", "t_start": time.time()}
     record_run_inference(manifest, tokens_per_demand=tokens_per_demand, service_curves={"emulated": ROOT / BENCH})
 

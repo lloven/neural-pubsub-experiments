@@ -756,3 +756,78 @@ def test_a_scaleout_stage_is_all_development_or_all_evaluation(rows):
         ts.check_stage_rows("scaleout", [{**dev[0], "seed_role": "evaluation"}], epoch_s=1.5)
     with pytest.raises(SystemExit, match="evaluation or tuning seeds"):
         ts.check_stage_rows("scaleout", [{**ev[0], "seed_role": "development"}], epoch_s=1.5)
+
+
+# ------------------------------------------------------------------ EXA-I: the clearing interval column
+
+
+def _exa(delta=2.0, interval=0.5, seed=101, **kw):
+    return mx._row("E-S", "EXA", seed, delta=delta, exa_interval=interval, clouds=1, edges_per_cloud=2, **kw)
+
+
+def test_exa_interval_below_delta_tags_the_run_id_and_leaves_the_arm_exa():
+    r = _exa()
+    assert r["run_id"] == "E-S_EXA_W0-rho1_tight_K1M2_D2_I0.5_seed-101" and r["arm"] == "EXA" and r["exa_interval"] == 0.5
+    assert _exa(interval=1.0)["run_id"].endswith("_D2_I1_seed-101")
+    for same in (_exa(interval=2.0), _exa(interval=None)):  # I = Delta, and unset: today's id
+        assert same["run_id"] == "E-S_EXA_W0-rho1_tight_K1M2_D2_seed-101"
+    assert "exa_interval" in mx.FIELDS and _exa(interval=None)["exa_interval"] is None
+
+
+def test_exa_interval_column_roundtrips_and_an_older_csv_without_it_loads(tmp_path):
+    import csv
+    src = tmp_path / "s.csv"
+    mx.write_csv([_exa(), _exa(interval=None, seed=102)], src)
+    got = mx.read_matrix(src)
+    assert [g["exa_interval"] for g in got] == [0.5, None]
+    old = tmp_path / "old.csv"  # a CSV from before the column existed
+    cols = [c for c in mx.FIELDS if c != "exa_interval"]
+    with open(old, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(got)
+    again = mx.read_matrix(old)
+    assert len(again) == 2 and all(g.get("exa_interval") is None for g in again)
+    mx.write_csv(again, tmp_path / "re.csv")  # and rewrites with the column empty
+    assert [g["exa_interval"] for g in mx.read_matrix(tmp_path / "re.csv")] == [None, None]
+
+
+def test_the_stage_check_refuses_an_interval_off_an_exa_row_or_one_that_does_not_divide_delta():
+    ok = [{**_exa(), "cap": 20.0, "onset": 0.0, "parallelism": 64.0, "venue": "vm1"}]
+    ts.check_stage_rows("scaleout", ok, 2.0)
+    for bad, why in (({**ok[0], "arm": "DEP"}, "EXA"), ({**ok[0], "exa_interval": 0.7}, "divide"),
+                     ({**ok[0], "exa_interval": 0.0}, "divide")):
+        with pytest.raises(SystemExit, match=why):
+            ts.check_stage_rows("scaleout", [bad], 2.0)
+
+
+def test_an_exa_i_run_passes_the_interval_to_the_brokers_and_the_manifest(remote, rows):
+    base = {**_row(rows), "arm": "EXA", "delta": 2.0}
+    for interval, env, mval in ((0.5, "EXA_INTERVAL_S=0.5", 0.5), (None, "EXA_INTERVAL_S=''", None)):
+        remote.cmds.clear(), remote.files.clear()
+        st.run_one({**base, "exa_interval": interval}, session="s", tokens_per_demand=TPD)
+        up = next(c for _, c in remote.cmds if " up -d" in c)
+        assert env in up
+        man = json.loads(next(v for p, v in remote.files.items() if p.endswith("manifest.json")))
+        assert man["exa_interval_s"] == mval and man["epoch_s"] == 2.0
+    remote.cmds.clear(), remote.files.clear()  # a row from an older CSV has no key at all
+    st.run_one({k: v for k, v in base.items() if k != "exa_interval"}, session="s", tokens_per_demand=TPD)
+    assert json.loads(next(v for p, v in remote.files.items() if p.endswith("manifest.json")))["exa_interval_s"] is None
+
+
+def test_resume_and_twins_work_with_the_interval_tag(cluster, tmp_path, rows, remote, monkeypatch):
+    tagged = {**_row(rows), "arm": "EXA", "delta": 2.0, "exa_interval": 0.5, "run_id": _exa()["run_id"]}
+    other = {**_row(rows, arm="DEP", host=tagged["venue"]), "run_id": "E-S_DEP_x_seed-101"}
+    fake = m._exec
+
+    def ex(vm, cmd, **k):
+        if cmd.startswith("cat ") and tagged["run_id"] in cmd:
+            return json.dumps({"status": "completed"}) + "\n---\n" + json.dumps({"ok": True, "failures": []})
+        return "" if cmd.startswith("cat ") else fake(vm, cmd, **k)
+
+    monkeypatch.setattr(m, "_exec", ex)
+    _drive(tmp_path, [tagged, other], cluster, resume=True)
+    assert [rid for _, rid, _ in cluster.runs] == [other["run_id"]]
+    dep = {**mx._row("E-S", "DEP", 101, delta=2.0, exa_interval=0.5, clouds=1, edges_per_cloud=2), "lam_star": 1.0}
+    (twin,) = st.development_twins([dep], ("DEPR",), {(1, 2)}, {"W0"})
+    assert twin["run_id"] == "E-S_DEPR_W0-rho1_tight_K1M2_D2_I0.5_seed-1" and twin["exa_interval"] == 0.5

@@ -49,7 +49,7 @@ MIN_BROKERS, MAX_BROKERS = 3, 32
 REPO = Path(__file__).resolve().parents[2]
 EDGE_DELAY_MS, CLOUD_DELAY_MS = 15.0, 5.0  # one-way egress delays r of an edge and of a cloud
 PASS_ENV = ("ALLOCATOR", "FEDERATION", "RESERVATION_LEDGER", "GOVERNANCE", "PRICES", "ARM", "HBA_SEED",
-            "CBBA_PARALLELISM", "CBBA_MAX_ROUNDS", "OFFERED_TEMPLATES", "POSTED_CAP", "POSTED_ONSET")
+            "CBBA_PARALLELISM", "CBBA_MAX_ROUNDS", "OFFERED_TEMPLATES", "POSTED_CAP", "POSTED_ONSET", "EXA_INTERVAL_S")
 
 
 def nested_topology(clouds: int, edges_per_cloud: int) -> Topology:

@@ -94,6 +94,11 @@ def check_stage_rows(stage: str, rows, epoch_s: float) -> None:
             check_development_seeds(rows)
         except ValueError as e:
             raise SystemExit(str(e)) from None
+    from scripts.experiment_matrix_v2 import check_exa_interval
+    try:
+        check_exa_interval(rows)
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
     if stage == "scaleout":  # Delta is each row's own (the sweep); its host VM is in venue
         from scripts.scaleout.stage import HOSTS
         if any(r["experiment"] != "E-S" or not set(r["venue"].split("+")) <= set(HOSTS) for r in rows):

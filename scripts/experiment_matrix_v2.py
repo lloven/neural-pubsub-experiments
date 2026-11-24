@@ -96,11 +96,11 @@ MISREPORT_FRACTION = 0.2
 HBA_NOTE = "consensus warm-up before the measurement window, excluded from measured epochs (V4c ruling 2)"
 
 FIELDS = ("run_id", "experiment", "arm", "workload", "rho", "deadline", "dynamic_f", "mix", "fault", "refresh",
-          "brokers", "clouds", "edges_per_cloud", "lam_star", "delta", "kappa", "misreport", "misreport_fraction", "knob", "cap", "onset", "parallelism", "seed", "seed_role", "venue", "warmup_s",
+          "brokers", "clouds", "edges_per_cloud", "lam_star", "delta", "exa_interval", "kappa", "misreport", "misreport_fraction", "knob", "cap", "onset", "parallelism", "seed", "seed_role", "venue", "warmup_s",
           "measurement_s", "fault_at_s", "fault_s", "minutes", "outside_proved_region", "ledger_rows", "hypothesis",
           "notes")
 _INT = {"brokers", "clouds", "edges_per_cloud", "seed", "warmup_s", "measurement_s"}
-_FLOAT = {"rho", "lam_star", "delta", "kappa", "misreport_fraction", "dynamic_f", "cap", "onset", "parallelism", "minutes", "fault_at_s",
+_FLOAT = {"rho", "lam_star", "delta", "exa_interval", "kappa", "misreport_fraction", "dynamic_f", "cap", "onset", "parallelism", "minutes", "fault_at_s",
           "fault_s"}
 #: A fault fires FAULT_AT of the way into the measurement window and lasts FAULT_FOR of it (a kill: the recovery
 #: observed), so the heal and the recovery both fall inside; at least FAULT_TAIL_S of the window follows.
@@ -122,12 +122,14 @@ def _faulted(row: dict) -> dict:
 
 
 def _row(experiment, arm, seed, *, workload="W0", rho=1.0, deadline="tight", dynamic_f=0.0, mix="uniform",
-         fault="none", refresh="default", clouds=1, edges_per_cloud=2, delta=TESTBED_DELTA, kappa=None, misreport="none", knob="", cap=None, onset=None, parallelism=None,
+         fault="none", refresh="default", clouds=1, edges_per_cloud=2, delta=TESTBED_DELTA, exa_interval=None, kappa=None, misreport="none", knob="", cap=None, onset=None, parallelism=None,
          seed_role="evaluation", venue="testbed", short=False, hypothesis=None, ledger=None) -> dict:
     outside = arm == "SL2"
     parts = [experiment, arm, f"{workload}-rho{rho:g}", deadline]
     parts += [f"f{dynamic_f:g}"] * (workload == "W5") + [mix] * (mix != "uniform") + [fault] * (fault != "none")
     parts += ["refresh4x"] * (refresh == "4x") + [f"K{clouds}M{edges_per_cloud}", f"D{delta:g}"] * (experiment == "E-S")
+    if exa_interval is not None and exa_interval < delta:  # EXA-I: the clearing interval I inside the window Delta
+        parts.append(f"I{exa_interval:g}")
     if cap is not None:
         parts.append(f"cap{cap:g}-onset{onset:g}")
     if parallelism is not None:
@@ -143,7 +145,7 @@ def _row(experiment, arm, seed, *, workload="W0", rho=1.0, deadline="tight", dyn
     return _faulted({"run_id": "_".join(parts), "experiment": experiment, "arm": arm, "workload": workload, "rho": rho,
             "deadline": deadline, "dynamic_f": dynamic_f, "mix": mix, "fault": fault, "refresh": refresh,
             "brokers": clouds * (edges_per_cloud + 1), "clouds": clouds, "edges_per_cloud": edges_per_cloud, "lam_star": None,
-            "delta": delta, "kappa": kappa, "misreport": misreport, "misreport_fraction": MISREPORT_FRACTION, "knob": knob, "cap": cap, "onset": onset, "parallelism": parallelism,
+            "delta": delta, "exa_interval": exa_interval, "kappa": kappa, "misreport": misreport, "misreport_fraction": MISREPORT_FRACTION, "knob": knob, "cap": cap, "onset": onset, "parallelism": parallelism,
             "seed": seed, "seed_role": seed_role, "venue": venue, "warmup_s": 120 if short else 240,
             "measurement_s": 300 if short else 600, "minutes": SHORT_MIN if short else RUN_MIN,
             "outside_proved_region": outside, "ledger_rows": ledger, "hypothesis": hyp,
@@ -327,6 +329,20 @@ def check_campaign_seeds(rows) -> None:
     bad = sorted({r["seed"] for r in rows} & set(DEVELOPMENT_SEEDS + TUNING_SEEDS))
     if bad:
         raise ValueError(f"campaign rows on development or tuning seeds {bad}: refused")
+
+
+def check_exa_interval(rows) -> None:
+    """exa_interval (empty = Delta) belongs to EXA rows and must split Delta into a whole number of clearings (the
+    brokers' ``admission.exa_subs`` rule, repeated here because a host-side dry run has no numpy to import it)."""
+    for r in rows:
+        i = r.get("exa_interval")
+        if i is None:
+            continue
+        if r["arm"] != "EXA":
+            raise ValueError(f"{r['run_id']}: exa_interval on arm {r['arm']}, only EXA rows take one")
+        n = round(r["delta"] / i) if i > 0 else 0
+        if n < 1 or abs(n * i - r["delta"]) > 1e-9 * r["delta"]:
+            raise ValueError(f"{r['run_id']}: exa_interval {i:g} does not divide Delta {r['delta']:g} into whole clearings")
 
 
 def check_development_seeds(rows) -> None:
