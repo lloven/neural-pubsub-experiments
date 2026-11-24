@@ -105,7 +105,7 @@ def _exa_i_dir(tmp, *, interval=0.5, subs=(0, 1, 2, 3), took=0.2, skew=0, offere
 def test_exa_i_clearings_pass_with_every_sub_on_time(tmp_path):
     got = _exa_i_dir(tmp_path)
     assert (got["failures"], got["warnings"]) == ([], [])
-    assert (got["lines_per_tag"], got["tags"], got["sub_clearings"], got["epoch_skew"], got["offered"]) == (4, 4, 21, 0,
+    assert (got["lines_per_tag"], got["tags"], got["sub_clearings"], got["epoch_skew"], got["offered"]) == (4, 4, 12, 0,
                                                                                                          1000)
 
 
@@ -124,13 +124,31 @@ def test_exa_i_clearings_fail_on_a_missing_sub_and_on_an_interval_that_never_rea
 def test_exa_i_sub_clearing_slow_is_a_warning_and_past_its_epoch_a_failure(tmp_path):
     got = _exa_i_dir(tmp_path / "a", took=0.4)  # over exa_wait_s(0.5) + 0.25 = 0.375 s
     assert got["failures"] == [] and got["warnings"] == [
-        "EXA-I 21 sub clearings took over 0.375 s from their t_tick (worst tag 0 sub 1: 0.400 s)"]
+        "EXA-I 12 sub clearings took over 0.375 s from their t_tick (worst tag 2 sub 1: 0.400 s)"]
     got = _exa_i_dir(tmp_path / "b", took=0.5)  # sub 3 at start(k) + 1.5 s clears at start(k + 1): epoch_skew only
-    assert got["failures"] == ["EXA-I 7 sub clearings at or after the end of their epoch, e.g. tag 0 sub 3 at "
-                               "start(tag + 1) + 0.000 s, tag 1 sub 3 at start(tag + 1) + 0.000 s, tag 2 sub 3 at "
+    assert got["failures"] == ["EXA-I 4 sub clearings at or after the end of their epoch, e.g. tag 2 sub 3 at "
                                "start(tag + 1) + 0.000 s, tag 3 sub 3 at start(tag + 1) + 0.000 s, tag 4 sub 3 at "
-                               "start(tag + 1) + 0.000 s"]
-    assert len(got["warnings"]) == 1 and got["warnings"][0].startswith("EXA-I 14 sub clearings took over 0.375 s")
+                               "start(tag + 1) + 0.000 s, tag 5 sub 3 at start(tag + 1) + 0.000 s"]
+    assert len(got["warnings"]) == 1 and got["warnings"][0].startswith("EXA-I 8 sub clearings took over 0.375 s")
+
+
+def test_exa_i_sub_clearing_timing_counts_measured_tags_only(tmp_path):
+    """A sub clearing of a warm-up tag (or the teardown's last tag) running late is neither warned nor failed: the 16-broker
+    start-up epochs, before the measurement window, are not data (es-exai-eval, tags 5 and 6 of a Delta 2 run with k0 60)."""
+    import json
+
+    from src.measurement.epoch_log import write_manifest
+
+    write_manifest(tmp_path, {"epoch_t0": 1000.0, "epoch_s": 2.0, "generator_t0": 1000.0, "warmup_s": 4, "measurement_s": 8,
+                              "exa_interval_s": 0.5})
+    log = EpochLog(tmp_path, "exa")
+    for k in range(7):
+        for j in (0, 1, 2, 3):
+            t = 1000.0 + 2 * k + 0.5 * j
+            log.write(EpochRecord("t", "exa", k, t, t_clear=t + (0.9 if k in (0, 1, 6) and j else 0.2), sub=j))
+    (tmp_path / "gen-E1.jsonl").write_text(json.dumps({"kind": "request", "req_id": "r", "t_offered": 1005.0}) + "\n")
+    got = gates.exa_clearings(tmp_path, k0=2, t_measure=1004.0)
+    assert (got["failures"], got["warnings"], got["sub_clearings"]) == ([], [], 12)
 
 
 def test_exa_epoch_skew_share_warns_above_half_a_percent_and_fails_above_two(tmp_path):

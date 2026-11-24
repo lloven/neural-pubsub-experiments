@@ -598,7 +598,7 @@ EXA_TAG_EXAMPLES = 5
 def exa_clearings(run_dir, *, k0: int, t_measure: float) -> dict:
     """An EXA run's clearings. Lines per tag: every measured tag has 1 + len(exa_subs(Delta, I)) exa lines, I from the
     manifest's ``exa_interval_s`` (absent or null = Delta: one line per tag), so a run whose interval never reached
-    the clearer fails. Sub timing: a sub clearing taking over exa_wait_s(I) + EXA_SUB_MARGIN_S from its own t_tick is
+    the clearer fails. Sub timing (measured tags, as the line count): a sub clearing taking over exa_wait_s(I) + EXA_SUB_MARGIN_S from its own t_tick is
     warned; one clearing at or after start(tag + 1), where its Reserves could only meet epoch_skew, fails. epoch_skew:
     the offered requests (measurement window) decided epoch_skew, warned above 0.5% and failed above 2%. Measured
     tags: k0 to the last epoch ending by the generators' end (generator_t0 + warmup_s + measurement_s in the
@@ -623,7 +623,7 @@ def exa_clearings(run_dir, *, k0: int, t_measure: float) -> dict:
                     f"{interval if interval is not None else delta:g} s, Delta {delta:g} s), e.g. "
                     + ", ".join(f"tag {k}: {n}" for k, n in bad[:EXA_TAG_EXAMPLES]))
     cap = exa_wait_s(interval or delta) + EXA_SUB_MARGIN_S
-    subs = [r for r in lines if r.sub and r.t_clear is not None]
+    subs = [r for r in lines if r.sub and r.t_clear is not None and r.epoch in tags]  # measured tags only, as the line count
     def past(r):  # seconds past start(tag + 1)
         return r.t_clear - t0 - (r.epoch + 1) * delta
 
