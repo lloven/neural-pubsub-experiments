@@ -1024,8 +1024,8 @@ def _late_bid_broker(monkeypatch, gate=None):
 
     b, calls = DomainBroker(_cfg("C")), []
 
-    def clear(k, held):
-        calls.append((k, len(held)))
+    def clear(k, held, sub=0):
+        calls.append((k, sub, len(held)))
         if gate is not None:
             gate.wait(5)
         return SimpleNamespace(decisions=[])
@@ -1034,10 +1034,12 @@ def _late_bid_broker(monkeypatch, gate=None):
     return b, calls
 
 
-def _bids(domain, *rids):
+def _bids(domain, *rids, epoch=0, sub=0):
     from src.broker.domain_broker import enc_item
     from tests.test_route_admission import offered as req
-    return {"epoch": 0, "domain": domain, "held": [{**enc_item(req(r, origin=domain)), "t_arrival": 0.0} for r in rids]}
+    body = {"epoch": epoch, "domain": domain,
+            "held": [{**enc_item(req(r, origin=domain)), "t_arrival": 0.0} for r in rids]}
+    return {**body, "sub": sub} if sub else body
 
 
 REJECTED = {"decisions": [{"req_id": "r1", "route_id": None, "reject_reason": "capacity"}]}
@@ -1052,7 +1054,7 @@ def test_exa_bids_after_the_clearing_are_rejected_not_cleared_again(monkeypatch)
         await asyncio.gather(*(b.clear_bids(_bids(d)) for d in ("E1", "E2")))
         return await b.clear_bids(_bids("E2", "r1"))
 
-    assert asyncio.run(go()) == REJECTED and calls == [(0, 0)]
+    assert asyncio.run(go()) == REJECTED and calls == [(0, 0, 0)]
 
 
 def test_exa_bids_during_the_clearing_are_rejected_not_left_unanswered(monkeypatch):
@@ -1072,7 +1074,7 @@ def test_exa_bids_during_the_clearing_are_rejected_not_left_unanswered(monkeypat
         await asyncio.gather(*on_time)
         return late
 
-    assert asyncio.run(go()) == REJECTED and calls == [(0, 0)]
+    assert asyncio.run(go()) == REJECTED and calls == [(0, 0, 0)]
 
 
 def test_exa_clearer_keeps_no_clearing_once_it_answered(monkeypatch):
@@ -1085,7 +1087,7 @@ def test_exa_clearer_keeps_no_clearing_once_it_answered(monkeypatch):
 
     made = []
     b, _ = _late_bid_broker(monkeypatch)
-    monkeypatch.setattr(b, "_exact_clear_sync", lambda k, held: made.append(Clearing()) or made[-1])
+    monkeypatch.setattr(b, "_exact_clear_sync", lambda k, held, sub=0: made.append(Clearing()) or made[-1])
 
     async def go():
         await asyncio.gather(*(b.clear_bids(_bids(d)) for d in ("E1", "E2")))
@@ -1128,3 +1130,266 @@ def test_a_clearing_that_raises_rejects_its_tasks_and_the_tick_goes_on(allocator
     b._rec = b.domain_host.tick(4)
     asyncio.run(getattr(b, "_hba_epoch" if allocator == "hormone" else "_cbba_epoch")(3))
     assert b._rec.control == {}
+
+
+# ------------------------------------------------------------------ EXA-I: clearing interval I inside the window Delta
+
+
+def _cfg_i(domain, interval=1.0, **kw):
+    return DomainConfig(domain=domain, topology=TOPO, capacity_s=CAP, table=_table(), tokens_per_demand=TPD,
+                        flags=Flags(allocator="exact"), exa_interval_s=interval, **kw)
+
+
+def test_exa_interval_is_a_validated_config_knob():
+    assert _cfg("E1").exa_interval_s is None and DomainBroker(_cfg("E1"))._exa_subs == ()
+    cfg = _cfg_i("E1", 0.5)  # Delta 2
+    assert cfg.resolved()["exa_interval_s"] == 0.5 and DomainBroker(cfg)._exa_subs == pytest.approx((0.5, 1.0, 1.5))
+    for bad in (0.7, 0.0, 4.0):
+        with pytest.raises(ValueError):
+            _cfg_i("E1", bad)
+
+
+def test_exa_interval_from_the_env_and_the_cli(tmp_path):
+    from src.broker import domain_broker as db
+    from tests.test_domain_broker_cli import ENV, _argv, _deploy
+
+    d = _deploy(tmp_path)  # EPOCH_S 1.5
+    assert db.config_from_args(_argv(d), ENV)[0].exa_interval_s is None
+    assert db.config_from_args(_argv(d), {**ENV, "EXA_INTERVAL_S": ""})[0].exa_interval_s is None
+    assert db.config_from_args(_argv(d), {**ENV, "EXA_INTERVAL_S": "0.5"})[0].exa_interval_s == 0.5
+    assert db.config_from_args(_argv(d, exa_interval="0.75"), ENV)[0].exa_interval_s == 0.75
+    with pytest.raises(SystemExit):
+        db.config_from_args(_argv(d), {**ENV, "EXA_INTERVAL_S": "0.7"})
+
+
+def test_local_compose_passes_exa_interval_to_every_broker():
+    from pathlib import Path
+
+    import yaml
+
+    spec = yaml.safe_load((Path(__file__).resolve().parents[1] / "deploy" / "docker-compose.local-v2.yaml").read_text())
+    brokers = {k: v for k, v in spec["services"].items() if k.startswith("broker-")}
+    assert len(brokers) == 3
+    for v in brokers.values():
+        assert "EXA_INTERVAL_S=${EXA_INTERVAL_S:-}" in v["environment"]
+
+
+def test_exa_edge_posts_each_sub_at_its_offset():
+    """Sub j of epoch k leaves the edge at start(k) + j x I (exa_subs: Delta 1, I 0.25 gives subs 1 and 2 only)."""
+    import time
+
+    from src.measurement.epoch_clock import EpochClock
+
+    t0 = time.time() + 0.05
+    b = DomainBroker(_cfg_i("E1", 0.25, clock=EpochClock(t0, 1.0)))
+    fired = []
+
+    async def sub(k, j, t):
+        fired.append((k, j, t, time.time()))
+
+    b._exa_sub = sub
+
+    async def go():
+        await b._exa_sub_ticks(0)
+        await asyncio.sleep(0.01)
+
+    asyncio.run(go())
+    assert [(k, j) for k, j, _, _ in fired] == [(0, 1), (0, 2)]
+    assert [t for _, _, t, _ in fired] == pytest.approx([t0 + 0.25, t0 + 0.5])
+    assert all(0 <= at - t < 0.05 for _, _, t, at in fired)
+
+
+@pytest.mark.parametrize("interval", [None, 0.25])
+def test_exa_run_loop_schedules_subs_only_with_an_interval(interval):
+    import time
+
+    from src.measurement.epoch_clock import EpochClock
+
+    b = DomainBroker(_cfg_i("E1", interval, clock=EpochClock(time.time() - 0.95, 1.0)))
+    scheduled = []
+
+    async def subs(k):
+        scheduled.append(k)
+
+    async def tick(k):
+        b._stopped = True
+
+    b._exa_sub_ticks, b.epoch_tick = subs, tick
+
+    async def go():
+        await asyncio.wait_for(b.run(), 2)
+        await asyncio.sleep(0.01)
+
+    asyncio.run(go())
+    assert scheduled == ([] if interval is None else [1])
+
+
+def test_exa_sub_follows_the_stale_peer_rule():
+    """No bids to a stale clearer at a sub either: the held arrivals before the instant are rejected, none posted."""
+    from tests.test_route_admission import offered as req
+
+    b = DomainBroker(_cfg_i("E1"))
+    posted = []
+
+    async def post(*a, **kw):
+        posted.append(a)
+        return {"decisions": []}
+
+    b._post, b.stale_peers = post, lambda: frozenset({"C"})
+
+    async def go():
+        b.ingress.hold(req("r1"), 0.1)
+        b.ingress.hold(req("r2"), 0.9)
+        fut = b._waiters["r1"] = asyncio.get_running_loop().create_future()
+        await b._exa_sub(0, 1, 0.5)
+        return await fut
+
+    out = asyncio.run(go())
+    assert out["decision"]["reject_reason"] == "capacity" and posted == []
+    assert [h.request.req_id for h in b.ingress._held] == ["r2"]  # after the instant: still held for the tick
+
+
+def test_exa_clearer_keys_bids_by_epoch_and_sub(monkeypatch):
+    """N-3 per (epoch, sub): the tick clearing of epoch 0 and sub 1 of epoch 0 are two clearings; late bids for a
+    sub already cleared are lost bids; neither clearing outlives its answer (f33b3d9)."""
+    import gc
+    import weakref
+
+    class Clearing:
+        decisions = []
+
+    b, calls, made = DomainBroker(_cfg_i("C")), [], []
+
+    def clear(k, held, sub=0):
+        calls.append((k, sub, len(held)))
+        made.append(Clearing())
+        return made[-1]
+
+    monkeypatch.setattr(b, "_exact_clear_sync", clear)
+
+    async def go():
+        await asyncio.gather(*(b.clear_bids(_bids(d, epoch=0, sub=1)) for d in ("E1", "E2")))
+        await asyncio.gather(*(b.clear_bids(_bids(d)) for d in ("E1", "E2")))
+        return await b.clear_bids(_bids("E2", "r1", epoch=0, sub=1))
+
+    assert asyncio.run(go()) == REJECTED and calls == [(0, 1, 0), (0, 0, 0)]
+    refs = [weakref.ref(x) for x in made]
+    made.clear()
+    gc.collect()
+    assert all(r() is None for r in refs)
+
+
+def test_exa_clearings_of_one_tag_run_one_after_another(monkeypatch):
+    """Tag 1 is cleared by the tick clearing of epoch 0, then by sub 1 of epoch 1: the sub waits for the tick
+    clearing to finish; a clearing of another tag (sub 1 of epoch 0, tag 0) does not."""
+    import threading
+    from types import SimpleNamespace
+
+    b, gate, log = DomainBroker(_cfg_i("C")), threading.Event(), []
+
+    def clear(k, held, sub=0):
+        log.append(("start", k, sub))
+        if (k, sub) == (0, 0):
+            gate.wait(5)
+        log.append(("end", k, sub))
+        return SimpleNamespace(decisions=[])
+
+    monkeypatch.setattr(b, "_exact_clear_sync", clear)
+
+    async def go():
+        tick = [asyncio.ensure_future(b.clear_bids(_bids(d))) for d in ("E1", "E2")]
+        while not log:
+            await asyncio.sleep(0.001)
+        later = [asyncio.ensure_future(b.clear_bids(_bids(d, epoch=e, sub=1))) for e in (1, 0) for d in ("E1", "E2")]
+        await asyncio.sleep(0.1)
+        blocked = list(log)
+        gate.set()
+        await asyncio.gather(*tick, *later)
+        return blocked
+
+    blocked = asyncio.run(go())
+    assert ("end", 0, 1) in blocked and ("start", 1, 1) not in blocked
+    assert log.index(("start", 1, 1)) > log.index(("end", 0, 0))
+
+
+def test_exa_clearer_ledger_is_per_tag(monkeypatch):
+    """Every clearing of one tag gets the same remaining-units ledger; the tick clearing keeps the Delta wait cap,
+    a sub waits exa_wait_s(I)."""
+    from src.broker import admission as adm
+
+    seen = []
+
+    async def fake(epoch, held, *a, **kw):
+        seen.append((epoch, kw["tag"], kw["sub"], kw["used"], kw["wait_s"]))
+
+    monkeypatch.setattr(adm, "exact_clear", fake)
+    b = DomainBroker(_cfg_i("C", 0.5))
+    for k, sub in ((0, 0), (1, 1), (1, 2), (1, 0)):
+        b._exact_clear_sync(k, [], sub)
+    assert [(e, t, s) for e, t, s, _, _ in seen] == [(0, 1, 0), (1, 1, 1), (1, 1, 2), (1, 2, 0)]
+    used = [u for *_, u, _ in seen]
+    assert used[0] is used[1] is used[2] and used[3] is not used[0]
+    assert [w for *_, w in seen] == [None, adm.exa_wait_s(0.5), adm.exa_wait_s(0.5), None]
+
+
+def _exa_lines(tmp_path):
+    return read_epochs(tmp_path / "epochs-exa.jsonl")
+
+
+def test_exa_i_clears_every_interval_against_the_remaining_window(tmp_path):
+    """End to end over HTTP, Delta 2 and I 1: sub 1 of epoch k clears the arrivals before start(k) + 1 under tag k
+    against the tag's export less what the earlier clearings of the tag awarded; the rest clear at tick k + 1."""
+    async def go():
+        fed = Fed(tmp_path, flags=ARMS["EXA"], workers=(), exa_interval_s=1.0)
+        await fed.start()
+        await fed.tick(0)
+        fed.clock.t = T0 + 0.3
+        await fed.submit(offered("a"))
+        fed.clock.t = T0 + 1.2
+        await fed.submit(offered("b"))
+        edges = ("E1", "E2")
+        await asyncio.gather(*(fed.brokers[e]._exa_sub(0, 1, T0 + 1.0) for e in edges))  # fired late: b waits
+        await fed.tick(1)
+        fed.clock.t = T0 + DELTA + 0.3
+        await fed.submit(offered("c"))
+        fed.clock.t = T0 + DELTA + 1.0
+        await asyncio.gather(*(fed.brokers[e]._exa_sub(1, 1, T0 + DELTA + 1.0) for e in edges))
+        await fed.tick(2)
+        bids = fed.router.calls("c", "/v2/bids")
+        await fed.close()
+        return bids
+
+    bids = asyncio.run(go())
+    lines = _exa_lines(tmp_path)
+    assert [(x.epoch, x.sub) for x in lines] == [(0, 1), (1, 0), (1, 1), (2, 0)]
+    assert [[a.req_id for a in x.arrivals] for x in lines] == [["a"], ["b"], ["c"], []]
+    assert lines[0].t_tick == pytest.approx(T0 + 1.0) and lines[2].t_tick == pytest.approx(T0 + DELTA + 1.0)
+    hosts = {}
+    for d in URL:
+        for r in read_epochs(tmp_path / f"epochs-{d}.jsonl"):
+            hosts.setdefault(r.epoch, {}).update(r.export)
+    assert lines[0].export == hosts[0] and lines[1].export == hosts[1]  # the first clearing of a tag: its export
+    (b,) = lines[1].decisions
+    taken = set(route_of(b.route_id, TOPO).blocks)  # b was admitted: the ledger has units to take
+    assert lines[2].export == {k: max(0, n - (k in taken)) for k, n in hosts[1].items()}  # the ledger
+    assert sorted(x.get("sub", 0) for x in bids) == [0, 0, 0, 0, 1, 1, 1, 1]  # ticks 1 and 2, two subs, two edges
+    assert all("sub" not in x for x in bids if not x.get("sub"))
+
+
+def test_exa_without_an_interval_clears_once_per_epoch_as_before(tmp_path):
+    async def go():
+        fed = Fed(tmp_path, flags=ARMS["EXA"], workers=())
+        await fed.start()
+        await fed.tick(0)
+        await fed.submit(offered("a"))
+        await fed.tick(1)
+        bids = fed.router.calls("c", "/v2/bids")
+        await fed.close()
+        return bids
+
+    bids = asyncio.run(go())
+    (line,) = _exa_lines(tmp_path)
+    hosts = {k: n for d in URL for r in read_epochs(tmp_path / f"epochs-{d}.jsonl") if r.epoch == 1
+             for k, n in r.export.items()}
+    assert (line.epoch, line.sub, line.export) == (1, 0, hosts)
+    assert len(bids) == 2 and all(set(x) == {"epoch", "domain", "held"} for x in bids)

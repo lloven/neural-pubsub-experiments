@@ -63,6 +63,7 @@ services:
       - HBA_SEED=${HBA_SEED:-}
       - CBBA_PARALLELISM=${CBBA_PARALLELISM:-}
       - CBBA_MAX_ROUNDS=${CBBA_MAX_ROUNDS:-}
+      - EXA_INTERVAL_S=${EXA_INTERVAL_S:-}
       - OFFERED_TEMPLATES=${OFFERED_TEMPLATES:-}
   broker-e2:
     <<: *platform
@@ -96,6 +97,7 @@ services:
       - HBA_SEED=${HBA_SEED:-}
       - CBBA_PARALLELISM=${CBBA_PARALLELISM:-}
       - CBBA_MAX_ROUNDS=${CBBA_MAX_ROUNDS:-}
+      - EXA_INTERVAL_S=${EXA_INTERVAL_S:-}
       - OFFERED_TEMPLATES=${OFFERED_TEMPLATES:-}
   broker-c:
     <<: *platform
@@ -129,6 +131,7 @@ services:
       - HBA_SEED=${HBA_SEED:-}
       - CBBA_PARALLELISM=${CBBA_PARALLELISM:-}
       - CBBA_MAX_ROUNDS=${CBBA_MAX_ROUNDS:-}
+      - EXA_INTERVAL_S=${EXA_INTERVAL_S:-}
       - OFFERED_TEMPLATES=${OFFERED_TEMPLATES:-}
   inference:
     image: nps-inference:latest

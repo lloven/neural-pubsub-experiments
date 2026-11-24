@@ -46,6 +46,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import itertools
+import math
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -576,6 +577,21 @@ def exa_wait_s(delta_s: float) -> float:
     return min(delta_s / 4, EXA_WAIT_CAP_S)
 
 
+EXA_SUB_MARGIN_S = 0.25
+
+
+def exa_subs(delta_s: float, interval_s: float | None) -> tuple[float, ...]:
+    """EXA-I: the offsets j x I (j = 1..n-1, n = Delta / I) of an epoch's sub clearings, each kept only if its bid
+    wait exa_wait_s(I) and EXA_SUB_MARGIN_S end inside the epoch. None or I = Delta: the tick clearing only."""
+    if interval_s is None:
+        return ()
+    n = round(delta_s / interval_s) if interval_s > 0 else 0
+    if n < 1 or not math.isclose(n * interval_s, delta_s, rel_tol=1e-9):
+        raise ValueError(f"EXA clearing interval {interval_s} s does not divide the epoch {delta_s} s")
+    return tuple(j * interval_s for j in range(1, n)
+                 if j * interval_s + exa_wait_s(interval_s) + EXA_SUB_MARGIN_S <= delta_s + 1e-9)
+
+
 @dataclass(frozen=True)
 class HeldArrival:
     request: object
@@ -593,6 +609,14 @@ class ExactIngress:
     def hold(self, request, t: float) -> None:
         self._held.append(HeldArrival(request, t, self.epoch_of(t)))
 
+    def take_before(self, epoch: int, t: float) -> list[HeldArrival]:
+        """EXA-I sub clearing: the held plain arrivals of ``epoch`` with t_arrival < t (fragments wait for the tick)."""
+        keep, out = [], []
+        for h in self._held:
+            (out if h.epoch == epoch and h.t_arrival < t and not isinstance(h.request, Fragment) else keep).append(h)
+        self._held = keep
+        return out
+
     def take(self, epoch: int) -> list[HeldArrival]:
         """The held arrivals of ``epoch`` and of every earlier (skipped) epoch."""
         out = [h for h in self._held if h.epoch <= epoch]
@@ -609,7 +633,7 @@ class ExactIngress:
 
 @dataclass(frozen=True)
 class ExactClearing:
-    epoch: int  # k + 1: the tag the awards reserve under
+    epoch: int  # the tag the awards reserve under: k + 1 at the tick clearing of epoch k, k at its sub clearings
     ready: set  # domains whose tick-(k+1) export arrived inside the wait cap
     t_clear: float
     arrivals: list[Arrival]
@@ -619,13 +643,16 @@ class ExactClearing:
     integral: bool
     solver: str
     payments: dict[str, float]  # agent id -> Clarke payment, agents with a committed award only
+    export: dict[Block, int] = dataclasses.field(default_factory=dict)  # the counts the clearing cleared against
+    sub: int = 0  # EXA-I: j for the sub clearing at start(k) + j x I; 0 for the tick clearing
 
     def record(self, run_id: str, t_tick: float, epoch_s: float = 2.0) -> EpochRecord:
         """The clearer's own line, ``epochs-exa.jsonl``: clearing prices, arrivals, decisions, agent VCG payments."""
         return EpochRecord(run_id=run_id, domain="exa", epoch=self.epoch, t_tick=t_tick, epoch_s=epoch_s,
                            prices=dict(self.prices), arrivals=list(self.arrivals), decisions=list(self.decisions),
                            integral=self.integral, solver=self.solver, ready=sorted(self.ready),
-                           t_clear=self.t_clear, vcg_payments=dict(self.payments))
+                           t_clear=self.t_clear, vcg_payments=dict(self.payments), export=dict(self.export),
+                           sub=self.sub)
 
 
 async def await_tick(hosts: Mapping[str, DomainHost], epoch: int, wait_s: float, poll_s: float = 0.005) -> set:
@@ -643,8 +670,13 @@ async def exact_clear(epoch: int, held: list[HeldArrival], hosts: Mapping[str, D
                       table: ServiceTable, rtt_min_s: Mapping[frozenset, float], *, tokens_per_demand: float,
                       delta_s: float, now: Callable[[], float] = time.time, wait_s: float | None = None,
                       poll_s: float = 0.005, gov0: bool = False, fed0: bool = False,
-                      excluded: frozenset = frozenset(), concurrent_reserve: bool = False) -> ExactClearing:
+                      excluded: frozenset = frozenset(), concurrent_reserve: bool = False, tag: int | None = None,
+                      sub: int = 0, used: dict | None = None) -> ExactClearing:
     """Clear epoch-k bids at tick k + 1 (N-3) on the clearing-time snapshot, then Reserve and Commit under tag k + 1.
+
+    EXA-I: ``tag`` k and ``sub`` j clear epoch k's arrivals before start(k) + j x I instead. ``used`` is the tag's
+    remaining-units ledger: the solve's counts are max(0, export - used), and every attempted award adds its blocks
+    to it in place (conservative: an award a host then refuses stays counted).
 
     A domain whose export misses the wait cap contributes count 0 (its routes are not offered).
     Each menu uses the remaining deadline, batching wait included (F-12); the logged
@@ -656,9 +688,11 @@ async def exact_clear(epoch: int, held: list[HeldArrival], hosts: Mapping[str, D
     """
     gov0 = gov0 or any(h.flags.gov0 for h in hosts.values())
     fed0 = fed0 or any(h.flags.fed0 for h in hosts.values())
-    tag = epoch + 1
+    tag = epoch + 1 if tag is None else tag
     ready = await await_tick(hosts, tag, exa_wait_s(delta_s) if wait_s is None else wait_s, poll_s)
-    counts = {b: (h.counts[b] if d in ready else 0) for d, h in hosts.items() for b in h.blocks}
+    left = used or {}
+    counts = {b: (max(0, h.counts[b] - left.get(b, 0)) if d in ready else 0)
+              for d, h in hosts.items() for b in h.blocks}
     view = EpochView.snapshot(tag, counts, {b: 0.0 for b in counts}, topology, table, rtt_min_s, tokens_per_demand,
                               price_t={d: hosts[d].t_tick for d in ready}, excluded=frozenset(excluded))
     t_clear = now()
@@ -683,6 +717,10 @@ async def exact_clear(epoch: int, held: list[HeldArrival], hosts: Mapping[str, D
     ages = [view.price_age_ms(r.domains if r else {b[0] for x in bid.routes for b in x.blocks}, now())
             for r, bid in zip(routes, bids)]
     jobs = [(r, bid.req_id, _route_stages(r, req, frag), req) for r, bid, (req, frag) in zip(routes, bids, items) if r]
+    if used is not None:
+        for r, *_ in jobs:
+            for b in r.blocks:
+                used[b] = used.get(b, 0) + 1
     got = await asyncio.to_thread(reserve_routes, jobs, hosts, tag, concurrent=True) if concurrent_reserve \
         else reserve_routes(jobs, hosts, tag)
     if (exc := next((x for x in got if isinstance(x, Exception)), None)) is not None:
@@ -703,4 +741,4 @@ async def exact_clear(epoch: int, held: list[HeldArrival], hosts: Mapping[str, D
         charged[bid.agent_id] = pay[bid.agent_id]  # VCG is per agent: logged once, on the record
         decisions.append(Decision(bid.req_id, route_id(route), None, None, None, stage_vms, age))
     return ExactClearing(tag, ready, t_clear, arrivals, decisions, alloc.prices, alloc.welfare, alloc.integral,
-                         alloc.solver, charged)
+                         alloc.solver, charged, counts, sub)

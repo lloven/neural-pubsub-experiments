@@ -129,3 +129,17 @@ def test_run_manifest_records_tokens_per_demand_and_curve_sha256(tmp_path):
     el.write_manifest(tmp_path / "run", m)
     assert el.read_manifest(tmp_path / "run") == m
     assert el.read_manifest(tmp_path / "nowhere") == {}
+
+
+def test_exa_line_carries_its_sub_clearing_index(tmp_path):
+    """EXA-I: several exa lines per tag, each with its sub index (0 = the tick clearing) and the counts it cleared
+    against; host lines and older exa lines read sub as None."""
+    rec = el.dataclasses.replace(_record(), domain="exa", sub=2, export={("C", "all"): 4})
+    log = el.EpochLog(tmp_path / "r1", "exa")
+    log.write(rec)
+    (back,) = el.read_epochs(tmp_path / "r1" / "epochs-exa.jsonl")
+    assert back == rec and back.sub == 2 and back.export == {("C", "all"): 4}
+    assert _record().sub is None
+    old = el.to_json(_record())
+    old.pop("sub")
+    assert el.from_json(old).sub is None

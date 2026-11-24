@@ -64,7 +64,7 @@ import logging
 import os
 import threading
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -242,8 +242,10 @@ class DomainConfig:
     # blocks' recipe sets, so a single-template run exports single-recipe blocks
     templates: tuple[str, ...] = tuple(TEMPLATES)
     diag: bool = False  # NPS_DIAG=1: per-epoch control-loop timing, diag-{domain}.jsonl (src.broker.diag)
+    exa_interval_s: Optional[float] = None  # EXA-I: clear every I s inside the epoch's window; None = Delta
 
     def __post_init__(self) -> None:
+        adm.exa_subs(self.clock.delta_s, self.exa_interval_s)  # I must be Delta / n
         if self.domain not in self.topology.edges and self.domain not in self.topology.clouds:
             raise ValueError(f"domain {self.domain!r} is not in the topology")
         unknown = set(self.templates) - set(TEMPLATES)
@@ -275,7 +277,14 @@ class DomainConfig:
                 "device_s_per_demand": self.device_s_per_demand, "light_s_per_demand": self.light_s_per_demand,
                 "cbba_max_rounds": self.cbba_max_rounds, "cbba_parallelism": self.cbba_parallelism,
                 "hba_seed": self.hba_seed, "hba_epoch_steps": self.hba_epoch_steps,
-                "stale_peer_epochs": self.stale_peer_epochs, "templates": list(self.templates)}
+                "stale_peer_epochs": self.stale_peer_epochs, "templates": list(self.templates),
+                "exa_interval_s": self.exa_interval_s}
+
+
+def _tag_of(key: tuple) -> int:
+    """The tag an EXA clearing (epoch k, sub j) reserves under: k + 1 at the tick clearing, k at a sub clearing."""
+    k, sub = key
+    return k if sub else k + 1
 
 
 # ------------------------------------------------------------------ hosts as the market code sees them
@@ -509,6 +518,7 @@ class DomainBroker:
         self._offered: dict[int, list] = defaultdict(lambda: [0, 0])  # epoch -> [cloud-bound, edge-only] arrivals
         self._waiters: dict[str, asyncio.Future] = {}  # batched arms: submits waiting for their decision
         self.ingress = adm.ExactIngress(c.clock.index)
+        self._exa_subs = adm.exa_subs(c.clock.delta_s, c.exa_interval_s)  # EXA-I sub offsets, () without I
         # every host
         self.segs: dict[str, SegmentRun] = {}
         self._skip: dict[str, set] = defaultdict(set)  # revocations that arrived before their segment
@@ -519,9 +529,12 @@ class DomainBroker:
         self._failed: set = set()  # parents released after a failure
         self._waiting: dict[str, list] = defaultdict(list)  # parent id -> [(SegmentRun, after stage ids)]
         self._ended: set = set()  # direct: segments ended here (a late report does not reopen one)
-        # clearer
-        self._bids: dict[int, dict[str, list]] = defaultdict(dict)
-        self._clearing: dict[int, asyncio.Future | None] = {}  # None once the epoch's bids are taken
+        # clearer, keyed by (epoch, sub)
+        self._bids: dict[tuple, dict[str, list]] = defaultdict(dict)
+        self._clearing: dict[tuple, asyncio.Future | None] = {}  # None once the key's bids are taken
+        self._finished: dict[tuple, asyncio.Event] = {}  # set when the key's clearing ended (its tag's next waits)
+        self._tag_lock: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)  # one clearing of a tag at a time
+        self._used: dict[int, Counter] = defaultdict(Counter)  # tag -> units its clearings awarded (EXA-I ledger)
         # CBBA
         self._cbba_in: dict[tuple, dict] = {}
         self._cbba_cv = threading.Condition()
@@ -775,6 +788,8 @@ class DomainBroker:
                 k = nxt
                 if probe is None or probe.done():
                     probe = asyncio.get_running_loop().create_task(self.probe_rtt())
+                if self._exa_subs and self.config.role == "edge" and self.flags.allocator == "exact":
+                    self._spawn(self._exa_sub_ticks(k))
                 await self.epoch_tick(k)
         finally:
             health.cancel()
@@ -1507,10 +1522,30 @@ class DomainBroker:
         """Tick k + 1 at an edge: send the held epoch-k arrivals to the clearer, launch the awards."""
         if k < 0:
             return
-        held = self._take_held(k)
+        await self._exa_bid(k, self._take_held(k))
+
+    async def _exa_sub_ticks(self, k: int) -> None:
+        """EXA-I at an edge: at start(k) + j x I post sub j of epoch k (none once the epoch is over)."""
+        clock = self.config.clock
+        for j, off in enumerate(self._exa_subs, 1):
+            t = clock.start(k) + off
+            while (wait := t - self.now()) > 0:
+                await asyncio.sleep(wait)
+            if clock.index(self.now()) != k:
+                return
+            self._spawn(self._exa_sub(k, j, t))
+
+    async def _exa_sub(self, k: int, j: int, t: float) -> None:
+        """Sub j of epoch k: the epoch-k requests held from before ``t``; fragments and skipped epochs wait for the
+        tick. An empty list still posts, so every clearing runs and logs."""
+        await self._exa_bid(k, self.ingress.take_before(k, t), j)
+
+    async def _exa_bid(self, k: int, held: list, sub: int = 0) -> None:
         items = {_req(h.request).req_id: h.request for h in held}
         body = {"epoch": k, "domain": self.domain,
                 "held": [{**enc_item(h.request), "t_arrival": h.t_arrival} for h in held]}
+        if sub:
+            body["sub"] = sub
         if self.config.clearer in self.stale_peers():  # the stale-peer rule: no bids to a silent clearer
             self._note_stale(self.stale_peers())
             for rid in items:
@@ -1520,7 +1555,7 @@ class DomainBroker:
             out = await self._post(self.url_of(self.config.clearer), "/v2/bids", body,
                                    timeout=self.config.http_timeout_s + self.config.clock.delta_s)
         except httpx.HTTPError as exc:  # the bids are lost: nothing was reserved for them
-            log.warning("%s: bids for epoch %d not cleared: %s", self.domain, k, exc)
+            log.warning("%s: bids for epoch %d (sub %d) not cleared: %s", self.domain, k, sub, exc)
             for rid in items:
                 self._resolve({"req_id": rid, "route_id": None, "reject_reason": "capacity"})
             return
@@ -1532,47 +1567,70 @@ class DomainBroker:
             self._resolve(x)
 
     async def clear_bids(self, body: Mapping) -> dict:
-        """The clearer: collect every edge's epoch-k bids (wait cap min(Delta / 4, 0.5 s)), clear once, answer each."""
+        """The clearer: collect every edge's bids of one (epoch, sub) (wait cap exa_wait_s of Delta at the tick, of I
+        at a sub), clear once, answer each."""
         if self.domain != self.config.clearer:
             raise HTTPException(409, f"{self.domain} is not the clearer")
         self._bind()
         k = body["epoch"]
+        key = (k, body.get("sub", 0))
         held = [adm.HeldArrival(dec_item(x), x["t_arrival"], k) for x in body["held"]]
-        if k in self._clearing and k not in self._bids:  # N-3, one clearing per epoch: these missed it, as lost bids
+        if key in self._clearing and key not in self._bids:  # N-3, one clearing per key: these missed it, lost bids
             return {"decisions": [{"req_id": _req(h.request).req_id, "route_id": None, "reject_reason": "capacity"}
                                   for h in held]}
-        self._bids[k][body["domain"]] = held
-        fut = self._clearing.get(k)
+        self._bids[key][body["domain"]] = held
+        fut = self._clearing.get(key)
         if fut is None:
-            fut = self._clearing[k] = asyncio.get_running_loop().create_future()
-            self._spawn(self._clear(k, fut))
+            fut = self._clearing[key] = asyncio.get_running_loop().create_future()
+            self._finished[key] = asyncio.Event()
+            self._spawn(self._clear(key, fut))
         clr = await fut
         mine = {_req(h.request).req_id for h in held}
         return {"decisions": [dataclasses.asdict(d) for d in clr.decisions if d.req_id in mine]}
 
-    async def _clear(self, k: int, fut: asyncio.Future) -> None:
+    async def _clear(self, key: tuple, fut: asyncio.Future) -> None:
+        """One clearing of (epoch k, sub j). Its tag (k + 1 at the tick, k at a sub) is cleared tick first, then sub 1,
+        2, ...: each waits for the previous clearing of its tag, if that one got bids, and holds the tag's lock."""
+        (k, sub), c, done = key, self.config, self._finished[key]
         loop = asyncio.get_running_loop()
-        end = loop.time() + adm.exa_wait_s(self.config.clock.delta_s)
-        while set(self._bids[k]) < set(self.topology.edges) and loop.time() < end:
+        end = loop.time() + adm.exa_wait_s(c.exa_interval_s if sub else c.clock.delta_s)
+        while set(self._bids[key]) < set(self.topology.edges) and loop.time() < end:
             await asyncio.sleep(0.002)
-        held = sorted((h for hs in self._bids.pop(k).values() for h in hs), key=lambda h: h.t_arrival)
-        self._clearing[k] = None  # k stays cleared (late bids are lost bids); its waiters hold the future, not the broker
+        held = sorted((h for hs in self._bids.pop(key).values() for h in hs), key=lambda h: h.t_arrival)
+        self._clearing[key] = None  # stays cleared (late bids are lost); its waiters hold the future, not the broker
+        tag = _tag_of(key)
+        prev = self._finished.get((k - 1, 0) if sub == 1 else (k, sub - 1)) if sub else None
         try:
-            with self.diag.span("clear"):  # the snapshot wait, menus, solve, payments and reservations
-                clr = await self._thread(self._exact_clear_sync, k, held)
-        except Exception as exc:  # noqa: BLE001 (every waiting ingress gets the error)
-            fut.set_exception(exc)
-            return
-        if self._exa_log is not None:
-            with self.diag.span("exa_write"):
-                self._exa_log.write(clr.record(self.config.run_id, self.domain_host.t_tick, self.config.clock.delta_s))
-        fut.set_result(clr)
+            if prev is not None:
+                await prev.wait()
+            async with self._tag_lock[tag]:
+                try:
+                    with self.diag.span("clear"):  # the snapshot wait, menus, solve, payments and reservations
+                        clr = await self._thread(self._exact_clear_sync, k, held, sub)
+                except Exception as exc:  # noqa: BLE001 (every waiting ingress gets the error)
+                    fut.set_exception(exc)
+                    return
+                if self._exa_log is not None:
+                    t_tick = c.clock.start(k) + sub * c.exa_interval_s if sub else self.domain_host.t_tick
+                    with self.diag.span("exa_write"):
+                        self._exa_log.write(clr.record(c.run_id, t_tick, c.clock.delta_s))
+            fut.set_result(clr)
+        finally:
+            done.set()
+            for x in [x for x in self._finished if _tag_of(x) < tag - 1]:  # f33b3d9: no state of past tags kept
+                del self._finished[x]
+            for d in (self._tag_lock, self._used):
+                for t in [t for t in d if t < tag - 1]:
+                    del d[t]
 
-    def _exact_clear_sync(self, k: int, held: list) -> adm.ExactClearing:
+    def _exact_clear_sync(self, k: int, held: list, sub: int = 0) -> adm.ExactClearing:
         c = self.config
+        tag = _tag_of((k, sub))
         return asyncio.run(adm.exact_clear(k, held, self._hosts(), self.topology, c.table, self.rtt_pairs_s(),
                                            tokens_per_demand=c.tokens_per_demand, delta_s=c.clock.delta_s,
-                                           now=self.now, excluded=self.stale_peers(), concurrent_reserve=True))
+                                           now=self.now, excluded=self.stale_peers(), concurrent_reserve=True,
+                                           tag=tag, sub=sub, used=self._used[tag],
+                                           wait_s=adm.exa_wait_s(c.exa_interval_s) if sub else None))
 
     # -------------------------------------------------------------- CBBA (V12 rulings 3-5: consensus over HTTP)
 
@@ -1902,6 +1960,8 @@ def config_from_args(argv=None, env: Mapping[str, str] = os.environ) -> tuple[Do
                     help="posted price cap g_max (env POSTED_CAP; tuned on tuning seeds, 12-PLAN V5 ruling 2)")
     ap.add_argument("--onset", type=float, default=float(env.get("POSTED_ONSET") or 0.0),
                     help="posted price congestion onset u_0 in [0, 1) (env POSTED_ONSET)")
+    ap.add_argument("--exa-interval", type=float, default=env.get("EXA_INTERVAL_S") or None,
+                    help="EXA-I clearing interval I in s, Delta / n (env EXA_INTERVAL_S; empty = Delta)")
     a = ap.parse_args(argv)
     if not 0.0 <= a.onset < 1.0 or a.max_factor < 1.0:
         ap.error(f"posted price: onset {a.onset} must be in [0, 1) and cap {a.max_factor} at least 1")
@@ -1930,6 +1990,10 @@ def config_from_args(argv=None, env: Mapping[str, str] = os.environ) -> tuple[Do
     peers = {d: url(v, peer_port) for d, v in broker_vm.items() if d != domain}
     self_url = a.self_url or url(a.vm, a.port)
     clock = EpochClock.from_env(env)
+    try:
+        adm.exa_subs(clock.delta_s, a.exa_interval)
+    except ValueError as exc:
+        ap.error(str(exc))
     vms = sorted({e.vm for e in topo.edges.values()} | {v for c in topo.clouds.values() for v in c.vms})
     paths = {vm: Path(a.capacity_dir) / f"{vm}.json" for vm in vms}
     p_star = {vm: float(json.loads(p.read_text())["p_star"]) for vm, p in paths.items()}
@@ -1943,7 +2007,8 @@ def config_from_args(argv=None, env: Mapping[str, str] = os.environ) -> tuple[Do
                        cbba_parallelism=float(env.get("CBBA_PARALLELISM") or 1.0),
                        hba_seed=int(env.get("HBA_SEED") or 0), templates=templates,
                        stale_peer_epochs=int(env.get("STALE_PEER_EPOCHS") or DEFAULT_STALE_PEER_EPOCHS),
-                       onset=a.onset, max_factor=a.max_factor, diag=env.get("NPS_DIAG") == "1")
+                       onset=a.onset, max_factor=a.max_factor, diag=env.get("NPS_DIAG") == "1",
+                       exa_interval_s=a.exa_interval)
     return cfg, a.port, a.host
 
 

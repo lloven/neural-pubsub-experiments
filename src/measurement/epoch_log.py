@@ -147,6 +147,9 @@ class EpochRecord:
     # G-c (planning/16 section 2 item 5): every change to the host's ledger O_v since the previous tick, in order,
     # each with its host-clock time: commit (stage id -> [vm, mean seconds]), complete, revoke, uncommit, release.
     ledger: list[dict] = field(default_factory=list)
+    # EXA-I (exa line only): the sub clearing's index j (start(k) + j x I), 0 for the tick clearing; None on host
+    # lines and older exa lines. The exa line's ``export`` is then the counts the clearing cleared against.
+    sub: Optional[int] = None
 
 
 REPLAY_FIELDS = ("epoch", "domain", "capacity_s", "outstanding_s", "residuals_s", "service_s", "recipes",

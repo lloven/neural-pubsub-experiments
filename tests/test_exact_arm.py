@@ -384,3 +384,68 @@ def test_a_reserve_that_raises_unwinds_the_awards_committed_beside_it(concurrent
     assert all(h.work.outstanding(v) == 0 for h in hosts.values() for v in h.vms)
     clock.t += hosts["E1"].ttl_s + 0.001  # a's E1 hold, taken before C's Reserve raised, lapses at its ttl
     assert all(h.budget_of(b) == h.counts[b] for h in hosts.values() for b in h.blocks)  # every unit back
+
+
+# ------------------------------------------------------------ EXA-I: clearing interval I inside the window Delta
+
+
+def test_exa_subs_are_the_sub_offsets_inside_the_epoch():
+    """Sub j of epoch k clears at start(k) + j x I, j = 1..n-1, if its bid wait and the margin end inside the epoch."""
+    assert adm.exa_subs(2.0, 0.5) == pytest.approx((0.5, 1.0, 1.5))
+    assert adm.exa_subs(4.0, 1.0) == pytest.approx((1.0, 2.0, 3.0))
+    assert adm.exa_subs(2.0, 1.0) == pytest.approx((1.0,))
+    # the end-of-epoch guard: 0.75 + exa_wait_s(0.25) + 0.25 > 1, so sub 3 never runs
+    assert adm.exa_subs(1.0, 0.25) == pytest.approx((0.25, 0.5))
+    assert adm.exa_subs(2.0, 2.0) == () and adm.exa_subs(2.0, None) == ()  # I = Delta (or unset): the tick only
+    for bad in (0.7, 0.0, -1.0, 3.0):  # not Delta / n for an integer n >= 1, or not positive
+        with pytest.raises(ValueError):
+            adm.exa_subs(2.0, bad)
+
+
+def test_take_before_takes_the_epochs_plain_arrivals_before_the_instant():
+    ingress = adm.ExactIngress(lambda t: 0 if t < 1002.0 else 1)
+    frag = adm.Fragment(offered("f1"), None, None, (), 0)
+    ingress.hold(offered("r1"), 1000.1)
+    ingress.hold(offered("r2"), 1000.6)
+    ingress.hold(offered("r3"), 1002.1)
+    ingress._held.append(adm.HeldArrival(frag, 1000.1, 0))  # an append held for the tick, as _run_arm does
+    assert [h.request.req_id for h in ingress.take_before(0, 1000.5)] == ["r1"]
+    assert ingress.take_before(0, 1000.5) == []
+    assert ingress.take_before(1, 1003.0)[0].request.req_id == "r3"
+    assert [h.request.req_id for h in ingress.take(0)] == ["r2", "f1"]  # the fragment clears at the tick only
+
+
+def test_exact_clear_sub_clears_the_remaining_units_under_its_own_tag():
+    """A sub clearing of epoch k reserves under tag k against export - used; every attempted award is counted."""
+    from collections import Counter
+
+    hosts, _, (table, rtt, clock) = federation(epoch=3)
+    export = {b: n for h in hosts.values() for b, n in h.counts.items()}
+    used = Counter({("C", "all"): export[("C", "all")] + 5, ("E1", "eo"): 1})
+    before = Counter(used)
+    remaining = {b: max(0, n - used[b]) for b, n in export.items()}
+    held = [adm.HeldArrival(offered("a"), clock.t, 3),  # cloud-bound: C has no units left
+            adm.HeldArrival(offered("b", template="ran_entangled"), clock.t, 3)]  # edge-only on E1/eo
+    out = _clear(held, hosts, clock, 3, table=table, rtt=rtt, tag=3, sub=2, used=used)
+    assert out.epoch == 3 and out.sub == 2 and out.export == remaining and out.export[("C", "all")] == 0
+    d = {x.req_id: x for x in out.decisions}
+    assert d["a"].route_id is None and d["a"].reject_reason == "capacity"
+    assert d["b"].route_id is not None
+    assert used == before + Counter(route_of_id(d["b"].route_id))  # the award's units, on top of the ledger
+    rec = out.record("t", 1234.5)
+    assert (rec.epoch, rec.sub, rec.t_tick, rec.export) == (3, 2, 1234.5, remaining)
+
+
+def route_of_id(route_id):
+    from src.broker.domain_broker import route_of
+    return route_of(route_id, TOPO).blocks
+
+
+def test_exact_clear_without_tag_or_ledger_is_todays_tick_clearing():
+    hosts, _, (table, rtt, clock) = federation(epoch=0)
+    for h in hosts.values():
+        h.tick(1)
+    out = _clear([adm.HeldArrival(offered("r1"), clock.t, 0)], hosts, clock, 0, table=table, rtt=rtt)
+    rec = out.record("t", clock.t)
+    assert out.epoch == rec.epoch == 1 and rec.sub == 0
+    assert rec.export == {b: n for h in hosts.values() for b, n in h.counts.items()}  # the tick export it cleared
