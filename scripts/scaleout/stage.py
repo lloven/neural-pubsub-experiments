@@ -674,7 +674,7 @@ def run_stage(rows, *, tokens_per_demand: float, kappa=None, opslog, progress=pr
     if any(r.get("lam_star") is None for r in rows):
         raise SystemExit("scaleout rows without lambda*_shape: rebuild them with --stage scaleout")
     session = f"NPS-scaleout-{int(time.time())}"
-    guard, stop, failures = threading.Lock(), threading.Event(), []
+    guard, stop, failures = threading.RLock(), threading.Event(), []
 
     def log(text: str) -> None:
         line = f"- {_stamp()} NPS scaleout: {text}"
@@ -696,13 +696,18 @@ def run_stage(rows, *, tokens_per_demand: float, kappa=None, opslog, progress=pr
     def lock_until() -> float:
         return time.time() + 60 * (state["pace"] * chain(left) + 15)
 
-    def write_locks() -> float:
+    def write_locks(strict: bool = False) -> float:
         end = lock_until()
         for vm in m.VMS:
-            m.write_lock(vm, session, end, dry_run=dry_run, start=t_lock)
+            try:
+                m.write_lock(vm, session, end, dry_run=dry_run, start=t_lock)
+            except Exception as e:  # noqa: BLE001 - a refresh that misses (an SSH timeout) leaves the older lock; the next refresh rewrites it
+                if strict:
+                    raise
+                log(f"lock refresh failed on {vm.name}, kept the previous lock: {e!r}")
         return end
 
-    write_locks()
+    write_locks(strict=True)
     n = sum(map(len, queues.values()))
     log(f"scaleout start: {n} runs ({len(rows) - n} done before) on {', '.join(f'{h} {len(q)}' for h, q in queues.items())}, "
         f"session {session}, rho x lambda*_shape per edge, tokens/demand {tokens_per_demand:g}, "
@@ -747,7 +752,12 @@ def run_stage(rows, *, tokens_per_demand: float, kappa=None, opslog, progress=pr
         def after(h: str, first: list) -> None:  # a pair's queue waits for its hosts' own queues
             for th in first:
                 th.join()
-            queue(h)
+            try:
+                queue(h)
+            except BaseException as e:  # an error outside run_one stops the stage, not just this queue
+                with guard:
+                    failures.append(f"{h} queue raised {e!r}")
+                stop.set()
 
         for h in queues:
             first = [threads[x] for x in members(h) if x in threads] if "+" in h else []

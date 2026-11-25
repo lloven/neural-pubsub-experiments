@@ -402,6 +402,34 @@ def test_driver_refuses_a_lock_owned_by_someone_else(cluster, tmp_path, rows):
     assert not cluster.runs and not any(c[0] == "lock" for c in cluster.calls)
 
 
+def test_a_failed_lock_refresh_after_a_run_is_logged_and_the_queues_go_on(cluster, tmp_path, rows, monkeypatch):
+    few = _few(rows, 2)
+    n = {"refresh": 0}
+
+    def lock(vm, s, end, dry_run=False, start=None):
+        if vm.name == "vm4" and cluster.runs:  # the initial lock lands; vm4's first refresh times out once
+            n["refresh"] += 1
+            if n["refresh"] == 1:
+                raise m.subprocess.CalledProcessError(255, "ssh vm4")
+        cluster.calls.append(("lock", vm.name, s, end, start))
+
+    monkeypatch.setattr(m, "write_lock", lock)
+    _drive(tmp_path, few, cluster)
+    assert len(cluster.runs) == len(few)
+    log = (tmp_path / "OPS.md").read_text()
+    assert "lock refresh failed on vm4" in log and "scaleout done" in log
+
+
+def test_an_error_outside_a_run_stops_the_stage_instead_of_ending_one_queue_silently(cluster, tmp_path, rows):
+    few = _few(rows, 2)
+    bad = next(r["run_id"] for r in few if r["venue"] == "vm2")
+    good = cluster.run_one
+    cluster.run_one = lambda r, **k: None if r["run_id"] == bad else good(r, **k)  # res.get raises in the queue
+    with pytest.raises(ts.StageStopped, match="vm2"):
+        _drive(tmp_path, few, cluster)
+    assert sum(c[0] == "unlock" for c in cluster.calls) == len(st.HOSTS)
+
+
 def test_resume_skips_runs_whose_vm_holds_a_completed_passing_run(cluster, tmp_path, rows, remote, monkeypatch):
     few = _few(rows, 2)
     done = few[0]
