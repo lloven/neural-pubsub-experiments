@@ -14,7 +14,11 @@ Epoch logs are merged by epoch index across the domain lines and the clearer's
   shortfall (12-PLAN V4 ruling (2)).
 - W_post: the posted rule replayed with fresh prices (every host's tick
   prices) in the logged arrival order, choose then reserve against the epoch
-  budget, as ``DomainHost.admit`` runs it; W_dep: what the arm admitted.
+  budget, as ``DomainHost.admit`` runs it; W_dep: what the arm admitted. The
+  rule is the run's own, read from the epoch lines' ``ALLOCATOR`` flag: DEPR's
+  random fit (its draw seeded by the request, so the re-run is the live
+  decision on the same state), DEPF's first fit, else DEP's price-routed rule
+  (DEP, an arm without a posted rule, a line from before the flag was logged).
 
 Identity: W*(F) - W_dep = exposure + rule + staleness, exposure = inner +
 certification. An EXA epoch has no posted rule: W_post is set to W_EXA, so its
@@ -83,7 +87,7 @@ from pathlib import Path
 
 from src.market import exact
 from src.market.ablation import Flags
-from src.market.allocators import EpochView, PostedAllocator
+from src.market.allocators import EpochView, PostedAllocator, PostedFirstFitAllocator, PostedRandomFitAllocator
 from src.market.export import cloud_count, stage_key
 from src.market.routes import TEMPLATES, Route, admissible_routes, is_laminar, load_topology, stage_class
 from src.measurement.epoch_log import Arrival, EpochRecord, MenuEntry, read_manifest, read_run
@@ -292,9 +296,16 @@ def _arrival_order(arrivals: Sequence[Arrival]) -> list[Arrival]:
     return sorted(arrivals, key=lambda a: math.inf if a.t_arrival is None else a.t_arrival)
 
 
+def posted_rule(ep: Epoch):
+    """The run's posted rule, from its epoch lines' flags (as ``DomainHost.admit`` picks it); DEP's otherwise."""
+    flags = Flags.from_env(next(iter(ep.hosts.values())).flags)
+    return (PostedRandomFitAllocator() if flags.depr else PostedFirstFitAllocator() if flags.depf
+            else PostedAllocator())
+
+
 def w_post(ep: Epoch, arrivals: Sequence[Arrival], counts: Mapping, tpd: float) -> tuple[float, set]:
-    """(welfare, admitted req ids) of the posted rule with fresh prices."""
-    view, budget, rule, won = _view(ep, counts, tpd), dict(counts), PostedAllocator(), set()
+    """(welfare, admitted req ids) of the run's posted rule with fresh prices."""
+    view, budget, rule, won = _view(ep, counts, tpd), dict(counts), posted_rule(ep), set()
     for a in _arrival_order(arrivals):
         r, _ = rule.choose(a, [route_of(m) for m in a.menu], view)
         if r is not None and all(budget.get(b, 0) > 0 for b in r.blocks):

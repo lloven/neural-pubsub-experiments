@@ -19,6 +19,7 @@ import pytest
 from scripts.replay import replay
 from src.broker import admission as adm
 from src.market import export, routes
+from src.market.ablation import Flags
 from src.measurement.epoch_log import EpochLog
 from src.workload.schedules import OfferedRequest
 from tests.test_export import TPD, _table
@@ -27,10 +28,10 @@ from tests.test_route_admission import RTT, TOPO, Clock
 TEMPLATES = list(routes.TEMPLATES)
 
 
-def _hosts(cap, clock, table, c_budget_s=adm.CLOUD_COUNT_BUDGET_S):
+def _hosts(cap, clock, table, c_budget_s=adm.CLOUD_COUNT_BUDGET_S, flags=Flags()):
     rec = export.block_recipes(TOPO, routes.TEMPLATES, TPD)
     return {d: adm.DomainHost(d, TOPO, cap, table, rec, tokens_per_demand=TPD, now=clock, run_id="t",
-                              count_budget_s=c_budget_s if d == "C" else None)
+                              count_budget_s=c_budget_s if d == "C" else None, flags=flags)
             for d in ("E1", "E2", "C")}
 
 
@@ -38,10 +39,12 @@ def _rtt_ms(d):
     return {next(iter(p - {d})): 1000 * s for p, s in RTT.items() if d in p}
 
 
-def logged_run(run_dir, *, cap, epochs=8, per_epoch=10, seed=0, completions=True, c_budget_s=adm.CLOUD_COUNT_BUDGET_S):
-    """A synthetic DEP run in process: ticks, posted admissions at both ingresses, completions inside epochs."""
+def logged_run(run_dir, *, cap, epochs=8, per_epoch=10, seed=0, completions=True, c_budget_s=adm.CLOUD_COUNT_BUDGET_S,
+               flags=Flags()):
+    """A synthetic DEP run in process (``flags``: its arm): ticks, posted admissions at both ingresses, completions
+    inside epochs."""
     rng, clock, table = random.Random(seed), Clock(), _table()
-    hosts = _hosts(cap, clock, table, c_budget_s)
+    hosts = _hosts(cap, clock, table, c_budget_s, flags)
     logs = {d: EpochLog(run_dir, d) for d in hosts}
     live, released = [], 0
     for k in range(epochs):
@@ -457,3 +460,69 @@ def test_w_f_offered_is_on_c_v_not_the_tick_residual(tmp_path):
     assert all(r.w_f_offered >= r.w_f - 1e-9 for r in results) and any(r.w_f_offered > r.w_f + 1e-9 for r in results)
     assert totals["w_f_offered"] == pytest.approx(sum(r.w_f_offered for r in results))
     assert totals["w_f_offered_brackets"] == 0
+
+
+# ---------------------------------------------------------------- W_post on the run's own posted rule
+
+
+def _set_allocator(run_dir, allocator):
+    """Rewrite every epoch line's ALLOCATOR flag (None: drop it, as a run dir from before the flag was logged)."""
+    import json
+
+    for path in run_dir.glob("epochs-*.jsonl"):
+        lines = [json.loads(x) for x in path.read_text().splitlines()]
+        for x in lines:
+            x["flags"].pop("ALLOCATOR", None)
+            if allocator is not None:
+                x["flags"]["ALLOCATOR"] = allocator
+        path.write_text("".join(json.dumps(x, sort_keys=True) + "\n" for x in lines))
+
+
+def _canon(totals):
+    import json
+
+    return json.dumps({k: v for k, v in totals.items() if k != "w_f_solve_s_median"}, sort_keys=True)  # wall clock
+
+
+@pytest.mark.parametrize("allocator", ["posted_random_fit", "posted_first_fit"])
+def test_w_post_reruns_the_runs_own_posted_rule(tmp_path, allocator):
+    """DEPR and DEPF: W_post re-runs the arm's own rule, so in process (every price fresh) staleness is zero, as DEP's;
+    DEP's price-routed rule on the same run decides otherwise (the test is not vacuous)."""
+    logged_run(tmp_path, cap=CAP, seed=5, per_epoch=14, flags=Flags(allocator=allocator))
+    results, totals = replay.replay_run(tmp_path, tokens_per_demand=TPD)
+    for r in results:
+        assert r.failures == [], (r.epoch, r.failures)  # V-1 W_post <= W*(P) among them
+        assert r.staleness == pytest.approx(0.0)
+        assert r.exposure + r.rule + r.staleness == pytest.approx(r.w_f - r.w_dep)
+        assert r.rule >= -1e-9
+    _set_allocator(tmp_path, "posted")
+    dep_rule = replay.replay_run(tmp_path, tokens_per_demand=TPD)[0]
+    assert any(abs(r.staleness) > 1e-9 for r in dep_rule)
+
+
+def test_w_post_rule_is_read_from_the_epoch_lines_flags():
+    """DEPR's random fit, DEPF's first fit; DEP, a line without ALLOCATOR and arms without a posted rule (MKT0) keep
+    DEP's price-routed rule."""
+    from src.market.allocators import PostedAllocator, PostedFirstFitAllocator, PostedRandomFitAllocator
+    from src.measurement.epoch_log import EpochRecord
+
+    for env, rule in (({"ALLOCATOR": "posted_random_fit"}, PostedRandomFitAllocator),
+                      ({"ALLOCATOR": "posted_first_fit"}, PostedFirstFitAllocator),
+                      ({"ALLOCATOR": "posted"}, PostedAllocator), ({}, PostedAllocator),
+                      ({"ALLOCATOR": "capacity_first_fit"}, PostedAllocator)):
+        ep = replay.Epoch(0, {"E1": EpochRecord("t", "E1", 0, 0.0, flags=env)})
+        assert type(replay.posted_rule(ep)) is rule, env
+
+
+def test_dep_run_and_a_run_dir_without_allocator_replay_as_dep(tmp_path):
+    """A DEP run's totals do not depend on whether ALLOCATOR was logged; a DEPR run dir stripped of the flag (a run
+    from before it was logged) replays exactly as DEP's rule."""
+    logged_run(tmp_path / "dep", cap=CAP, seed=5, per_epoch=14)
+    dep = _canon(replay.replay_run(tmp_path / "dep", tokens_per_demand=TPD)[1])
+    _set_allocator(tmp_path / "dep", None)
+    assert _canon(replay.replay_run(tmp_path / "dep", tokens_per_demand=TPD)[1]) == dep
+    logged_run(tmp_path / "depr", cap=CAP, seed=5, per_epoch=14, flags=Flags(allocator="posted_random_fit"))
+    _set_allocator(tmp_path / "depr", None)
+    old = _canon(replay.replay_run(tmp_path / "depr", tokens_per_demand=TPD)[1])
+    _set_allocator(tmp_path / "depr", "posted")
+    assert _canon(replay.replay_run(tmp_path / "depr", tokens_per_demand=TPD)[1]) == old
