@@ -742,8 +742,8 @@ def e_g(runs, root: Path, out: Path) -> dict:
     con = [paired(by_seed(per_run, "m_k_share_of_w_p", arm=a, dynamic_f=0.3),
                   by_seed(per_run, "m_k_share_of_w_p", arm=a, dynamic_f=0.1), f"M_K share of W*(P), f 0.3 minus 0.1, {a}")
            for a in ("DEP", "EXA")]
-    con += [paired(by_seed(per_run, "frag_priced_out_share", arm=a, dynamic_f=f),
-                   by_seed(per_run, "first_priced_out_share", arm=a, dynamic_f=f),
+    con += [paired(by_seed(per_run, "frag_rejected_share", arm=a, dynamic_f=f),
+                   by_seed(per_run, "first_rejected_share", arm=a, dynamic_f=f),
                    f"rejection share, appended minus first steps in the same epochs, {a} f {f:g}")
             for a in ("DEP", "EXA") for f in (0.1, 0.3)]
     write_csv(out / "E-G_contrasts.csv", con)
@@ -752,7 +752,7 @@ def e_g(runs, root: Path, out: Path) -> dict:
 
 def fragment_stats(run_dir) -> tuple[dict, dict]:
     """W5: appended steps (arrivals with a parent) against first steps arriving in the same epochs: count, admitted
-    share, and rejected share (``frag_priced_out_share``: any rejection; their price is fixed by the parent's route,
+    share, and rejected share (``frag_rejected_share``: any rejection; their price is fixed by the parent's route,
     so a rejection is a price or capacity refusal), plus the appended steps' completion delay from their arrival."""
     lines = list(epoch_lines(run_dir))
     t_m = t_measure(run_dir)
@@ -772,10 +772,10 @@ def fragment_stats(run_dir) -> tuple[dict, dict]:
     delay = [(done[i][1] - arr[i][1]["t_arrival"]) * 1000 for i in fr
              if done.get(i, (False,))[0] and arr[i][1].get("t_arrival")]
     revokes = sum(1 for r in lines for x in r.get("releases", []) if x.get("kind") == "revoke" and x["t"] >= t_m)
-    return ({"fragments": len(fr), "frag_admitted_share": 1 - rej(fr) if fr else None, "frag_priced_out_share": rej(fr),
+    return ({"fragments": len(fr), "frag_admitted_share": 1 - rej(fr) if fr else None, "frag_rejected_share": rej(fr),
              "frag_completed_share": sum(done.get(i, (False,))[0] for i in fr) / len(fr) if fr else None,
              "frag_delay_ms_mean": float(np.mean(delay)) if delay else None, "revokes": revokes},
-            {"first_in_frag_epochs": len(fi), "first_priced_out_share": rej(fi)})
+            {"first_in_frag_epochs": len(fi), "first_rejected_share": rej(fi)})
 
 
 def e_m(runs, root: Path, out: Path) -> dict:
