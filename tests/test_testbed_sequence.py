@@ -593,9 +593,11 @@ def test_w_delivered_is_the_value_completed_within_the_offered_deadline(tmp_path
 
 def test_gate_welfare_carries_w_f_offered_over_the_measured_epochs():
     r = lambda k, **kw: SimpleNamespace(epoch=k, **{"w_f": 10.0, "w_f_offered": 12.0, "w_dep": 8.0, "exposure": 1.0,
-                                                    "rule": 0.5, "staleness": 0.5, **kw})
+                                                    "rule": 0.5, "staleness": 0.5, "stale_peers": 0.0,
+                                                    "stale_own": 0.375, "stale_prices": 0.125, **kw})
     w = ts.run_welfare([r(0, w_f_offered=99.0), r(1), r(2)], k0=1)
-    assert w == {"w_f": 20.0, "w_f_offered": 24.0, "w_dep": 16.0, "exposure": 2.0, "rule": 1.0, "staleness": 1.0}
+    assert w == {"w_f": 20.0, "w_f_offered": 24.0, "w_dep": 16.0, "exposure": 2.0, "rule": 1.0, "staleness": 1.0,
+                 "stale_peers": 0.0, "stale_own": 0.75, "stale_prices": 0.25}
     assert ts.run_welfare([r(1, w_f_offered=None)], k0=1)["w_f_offered"] is None
 
 

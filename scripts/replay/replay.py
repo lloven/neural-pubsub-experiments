@@ -303,14 +303,19 @@ def posted_rule(ep: Epoch):
             else PostedAllocator())
 
 
-def w_post(ep: Epoch, arrivals: Sequence[Arrival], counts: Mapping, tpd: float) -> tuple[float, set]:
-    """(welfare, admitted req ids) of the run's posted rule with fresh prices."""
-    view, budget, rule, won = _view(ep, counts, tpd), dict(counts), posted_rule(ep), set()
+def w_post(ep: Epoch, arrivals: Sequence[Arrival], counts: Mapping, tpd: float, sees: str = "current") -> tuple[float, set]:
+    """(welfare, admitted req ids) of the run's posted rule with every domain's tick prices, admitting against one shared
+    budget per block in arrival order. ``sees`` is the counts the rule chooses on: "current" the shared budget left
+    (W_post), "own" the tick counts less its own ingress's admissions, "tick" the tick counts (as the live rule)."""
+    view, budget, rule, won, mine = _view(ep, counts, tpd), dict(counts), posted_rule(ep), set(), defaultdict(Counter)
     for a in _arrival_order(arrivals):
-        r, _ = rule.choose(a, [route_of(m) for m in a.menu], view)
+        seen = (budget if sees == "current" else counts if sees == "tick"
+                else {b: n - mine[a.origin][b] for b, n in counts.items()})
+        r, _ = rule.choose(a, [route_of(m) for m in a.menu], dataclasses.replace(view, counts=dict(seen)))
         if r is not None and all(budget.get(b, 0) > 0 for b in r.blocks):
             for b in r.blocks:
                 budget[b] -= 1
+                mine[a.origin][b] += 1
             won.add(a.req_id)
     return sum(a.value for a in arrivals if a.req_id in won), won
 
@@ -369,18 +374,23 @@ class EpochResult:
     w_f_bracket: bool = False  # W*(F) hit the time cap: LP upper bracket
     w_f_solve_s: float = 0.0
     failures: list[str] = field(default_factory=list)
-    staleness_by_age: dict[str, float] = field(default_factory=dict)  # price-age bin -> share of W_post - W_dep
+    staleness_by_age: dict[str, float] = field(default_factory=dict)  # price-age bin -> share of W_post_tick - W_dep
     v1_overcommit: bool = False  # v1's scalar admits a set that does not pack
 
     outside_proved_region: bool = False  # SL2: W*(P) and the terms below are None (not applicable)
     w_f_offered: float | None = None  # W*(F) at the offered deadline on C_v (outside the identity)
     w_f_offered_bracket: bool = False
+    w_post_own: float | None = None  # the posted rule choosing on the tick counts less its own ingress's admissions
+    w_post_tick: float | None = None  # ... on the tick counts, as the live rule decides
 
     exposure = property(lambda s: _minus(s.w_f, s.w_p))
     inner = property(lambda s: _minus(s.w_f, s.w_p_exact))
     certification = property(lambda s: _minus(s.w_p_exact, s.w_p))
     rule = property(lambda s: _minus(s.w_p, s.w_post))
     staleness = property(lambda s: _minus(s.w_post, s.w_dep))
+    stale_peers = property(lambda s: _minus(s.w_post, s.w_post_own))  # the other ingress brokers' admissions unseen
+    stale_own = property(lambda s: _minus(s.w_post_own, s.w_post_tick))  # its own admissions since the tick unseen
+    stale_prices = property(lambda s: _minus(s.w_post_tick, s.w_dep))  # prices as of each peer's Export, timing
 
 
 def _minus(a, b):
@@ -470,13 +480,16 @@ def replay_epoch(ep: Epoch, tpd: float, time_limit_s: float | None = None, topol
     alloc = exact.solve_welfare(bids, counts)
     wp, wpx = alloc.welfare, exact.solve_welfare(bids, counts_x).welfare
     wdep = sum(value[r] for r in admitted)
-    wpost, post_won = (wdep, set(admitted)) if line else w_post(ep, arrivals, counts, tpd)
+    wpost = wdep if line else w_post(ep, arrivals, counts, tpd)[0]
     res = EpochResult(ep.epoch, "EXA" if line else "DEP", wf, wp, wpx, wpost, wdep,
                       all(f for h in ep.hosts.values() for f in h.export_exact.values()), bracket, solve_s)
     res.w_f_offered, res.w_f_offered_bracket = w_star_f_offered(ep, arrivals, tpd, topology, time_limit_s)
+    tick_won = set(admitted) if line else w_post(ep, arrivals, counts, tpd, "tick")[1]
+    res.w_post_own = wdep if line else w_post(ep, arrivals, counts, tpd, "own")[0]
+    res.w_post_tick = sum(value[r] for r in tick_won)
     age = {d.req_id: d.price_age_ms for d in decisions}
     for a in arrivals:
-        share = a.value * ((a.req_id in post_won) - (a.req_id in admitted))
+        share = a.value * ((a.req_id in tick_won) - (a.req_id in admitted))
         if share:
             k = age_bin(age.get(a.req_id))
             res.staleness_by_age[k] = res.staleness_by_age.get(k, 0.0) + share
@@ -529,7 +542,7 @@ def replay_epoch(ep: Epoch, tpd: float, time_limit_s: float | None = None, topol
 
 
 SUMMED = ("w_f", "w_f_offered", "w_p", "w_p_exact", "w_post", "w_dep", "exposure", "inner", "certification", "rule",
-          "staleness")
+          "staleness", "w_post_own", "w_post_tick", "stale_peers", "stale_own", "stale_prices")
 
 
 def replay_run(run_dir, tokens_per_demand: float | None = None, time_limit_s: float | None = None,

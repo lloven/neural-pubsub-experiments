@@ -86,7 +86,7 @@ def test_identities_on_logged_run_with_inepoch_completions(tmp_path):
     for r in results:
         assert r.failures == [], (r.epoch, r.failures)
         assert r.w_dep <= r.w_p + 1e-9 <= r.w_f + 2e-9  # V-1
-        assert r.staleness == pytest.approx(0.0)  # in process every price is fresh: the replayed rule is the live one
+        assert r.stale_prices == pytest.approx(0.0)  # in process every price is fresh: on the tick counts the replay is the live rule
     assert totals["w_f"] > totals["w_dep"] > 0  # binding, not vacuous
     assert totals["epochs_failed"] == 0
 
@@ -371,7 +371,7 @@ def test_staleness_split_by_price_age(tmp_path):
     logged_run(tmp_path, cap=CAP, epochs=2)
     ep = replay.load_epochs(tmp_path)[0]
     r = replay.replay_epoch(ep, TPD)
-    assert sum(r.staleness_by_age.values()) == pytest.approx(r.staleness) == pytest.approx(0.0)
+    assert sum(r.staleness_by_age.values()) == pytest.approx(r.stale_prices) == pytest.approx(0.0)
     # Doctor epoch 0: E1's admissions became rejections taken on 1.5 s old prices.
     e1 = ep.hosts["E1"]
     lost = {d.req_id for d in e1.decisions if d.route_id}
@@ -379,10 +379,10 @@ def test_staleness_split_by_price_age(tmp_path):
     stale = [dataclasses.replace(d, route_id=None, price_paid=None, reject_reason="priced_out", price_age_ms=1500.0)
              if d.req_id in lost else d for d in e1.decisions]
     r2 = replay.replay_epoch(dataclasses.replace(ep, hosts={**ep.hosts, "E1": dataclasses.replace(e1, decisions=stale)}), TPD)
-    assert r2.staleness > 0
-    assert r2.staleness_by_age == pytest.approx({"1000-2000": r2.staleness})
+    assert r2.stale_prices > 0
+    assert r2.staleness_by_age == pytest.approx({"1000-2000": r2.stale_prices})
     _, totals = replay.replay_run(tmp_path, tokens_per_demand=TPD)
-    assert sum(totals["staleness_by_price_age_ms"].values()) == pytest.approx(totals["staleness"])
+    assert sum(totals["staleness_by_price_age_ms"].values()) == pytest.approx(totals["stale_prices"])
 
 
 def test_sl2_run_replays_wstar_f_and_marks_p_not_applicable(tmp_path):
@@ -486,18 +486,34 @@ def _canon(totals):
 
 @pytest.mark.parametrize("allocator", ["posted_random_fit", "posted_first_fit"])
 def test_w_post_reruns_the_runs_own_posted_rule(tmp_path, allocator):
-    """DEPR and DEPF: W_post re-runs the arm's own rule, so in process (every price fresh) staleness is zero, as DEP's;
-    DEP's price-routed rule on the same run decides otherwise (the test is not vacuous)."""
+    """DEPR and DEPF: the replay re-runs the arm's own rule. On the tick counts (as the live rule decides) and in process
+    (every price fresh) it admits what the run admitted; DEP's price-routed rule on the same run decides otherwise (the
+    test is not vacuous)."""
     logged_run(tmp_path, cap=CAP, seed=5, per_epoch=14, flags=Flags(allocator=allocator))
     results, totals = replay.replay_run(tmp_path, tokens_per_demand=TPD)
     for r in results:
         assert r.failures == [], (r.epoch, r.failures)  # V-1 W_post <= W*(P) among them
-        assert r.staleness == pytest.approx(0.0)
+        assert r.stale_prices == pytest.approx(0.0)
         assert r.exposure + r.rule + r.staleness == pytest.approx(r.w_f - r.w_dep)
         assert r.rule >= -1e-9
     _set_allocator(tmp_path, "posted")
     dep_rule = replay.replay_run(tmp_path, tokens_per_demand=TPD)[0]
-    assert any(abs(r.staleness) > 1e-9 for r in dep_rule)
+    assert any(abs(r.stale_prices) > 1e-9 for r in dep_rule)
+
+
+@pytest.mark.parametrize("allocator", ["posted_random_fit", "posted_first_fit"])
+def test_w_post_decides_on_the_current_shared_budget(tmp_path, allocator):
+    """W_post (Model: every ingress knows the current budgets) chooses on the shared budget left after the earlier
+    admissions of the epoch, so a request whose origin block filled since the tick overflows instead of being refused;
+    the staleness term splits into peers' admissions unseen, the ingress's own admissions since the tick unseen, and
+    the rest (prices, timing), summing to W_post - W_dep."""
+    logged_run(tmp_path, cap=CAP, seed=5, per_epoch=14, flags=Flags(allocator=allocator))
+    results, totals = replay.replay_run(tmp_path, tokens_per_demand=TPD)
+    for r in results:
+        assert r.stale_peers + r.stale_own + r.stale_prices == pytest.approx(r.staleness)
+        assert r.w_post <= r.w_p + 1e-9
+    assert any(r.w_post > r.w_post_tick + 1e-9 for r in results)
+    assert totals["stale_own"] + totals["stale_peers"] + totals["stale_prices"] == pytest.approx(totals["staleness"])
 
 
 def test_w_post_rule_is_read_from_the_epoch_lines_flags():

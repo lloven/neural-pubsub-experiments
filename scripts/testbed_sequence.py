@@ -364,7 +364,7 @@ def non_vacuity(row, rep, recs, *, arm, rho, expected_epochs, edges, r5=None) ->
     return fail
 
 
-WELFARE = ("w_f", "w_f_offered", "w_dep", "exposure", "rule", "staleness")
+WELFARE = ("w_f", "w_f_offered", "w_dep", "exposure", "rule", "staleness", "stale_peers", "stale_own", "stale_prices")
 
 
 def run_welfare(results, k0: int) -> dict:
