@@ -505,15 +505,16 @@ def test_w_post_reruns_the_runs_own_posted_rule(tmp_path, allocator):
 def test_w_post_decides_on_the_current_shared_budget(tmp_path, allocator):
     """W_post (Model: every ingress knows the current budgets) chooses on the shared budget left after the earlier
     admissions of the epoch, so a request whose origin block filled since the tick overflows instead of being refused;
-    the staleness term splits into peers' admissions unseen, the ingress's own admissions since the tick unseen, and
-    the rest (prices, timing), summing to W_post - W_dep."""
-    logged_run(tmp_path, cap=CAP, seed=5, per_epoch=14, flags=Flags(allocator=allocator))
+    the staleness term splits into counts the ingress could not see and the rest (prices, timing). A run on the tick
+    counts (ROOM=tick, as runs that predate the switch) loses welfare to the counts channel."""
+    logged_run(tmp_path, cap=CAP, seed=5, per_epoch=14, flags=Flags(allocator=allocator, room="tick"))
     results, totals = replay.replay_run(tmp_path, tokens_per_demand=TPD)
     for r in results:
-        assert r.stale_peers + r.stale_own + r.stale_prices == pytest.approx(r.staleness)
+        assert r.stale_counts + r.stale_prices == pytest.approx(r.staleness)
+        assert r.stale_prices == pytest.approx(0.0)  # in process every price is fresh
         assert r.w_post <= r.w_p + 1e-9
-    assert any(r.w_post > r.w_post_tick + 1e-9 for r in results)
-    assert totals["stale_own"] + totals["stale_peers"] + totals["stale_prices"] == pytest.approx(totals["staleness"])
+    assert totals["stale_counts"] > 1e-9
+    assert totals["stale_counts"] + totals["stale_prices"] == pytest.approx(totals["staleness"])
 
 
 def test_w_post_rule_is_read_from_the_epoch_lines_flags():

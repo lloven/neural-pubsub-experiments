@@ -94,7 +94,9 @@ def test_fed0_offers_origin_route_only():
     for i, (o, t) in enumerate([("E1", "ran_entangled"), ("E2", "cqi_chain"), ("E2", "ran_entangled")]):
         a, d = hosts[o].admit(offered(f"m{i}", template=t, origin=o), view, hosts)
         assert all(m.route_id.split("/")[2] == o for m in a.menu) and len(a.menu) == 1
-    # The value test still applies.
+    # The value test still applies (fresh hosts: the requests above spent E2's live budget).
+    hosts = hosts_with(Flags(federation="off"), cap={**CAP, "vm3": 3.0, "vm4": 3.0})
+    view = view_of(hosts)
     assert hosts["E2"].admit(offered("p", origin="E2", value=0.0), view, hosts)[1].reject_reason == "priced_out"
 
 
@@ -205,7 +207,7 @@ def test_switches_recorded_in_flags_and_log(tmp_path):
     on_disk = json.loads((tmp_path / "flags.json").read_text())
     assert on_disk == {"ALLOCATOR": "capacity_first_fit", "FEDERATION": "on", "RESERVATION_LEDGER": "on",
                        "GOVERNANCE": "off", "PRICES": "fixed", "ARM": "", "DATA_PLANE": "direct",
-                       "CENTRE_DOMAIN": "third_party"}
+                       "CENTRE_DOMAIN": "third_party", "ROOM": "live"}
     hosts = hosts_with(flags)
     rec = hosts["C"].tick(1)
     assert rec.flags == flags.record() and rec.reserve_prices == hosts["C"].reserve_prices
@@ -257,13 +259,14 @@ def test_each_flag_changes_only_its_component():
     base = hosts_with(cap={**CAP, "vm3": 3.0, "vm4": 3.0})
     for r in (offered("w1"), offered("w2", origin="E2")):  # never released: congestion at tick 1
         base[r.origin].admit(r, view_of(base), base)
-    ref = _components(Flags(), base)
-    own = {Flags(allocator="capacity_first_fit"): {"rule"},
-           Flags(allocator="posted_first_fit"): {"rule"},
-           Flags(federation="off"): {"menus", "view_prices"},
-           Flags(reservation_ledger="off"): {"ledger"},
-           Flags(governance="off"): {"menus"},
-           Flags(prices="fixed"): {"prices", "view_prices"}}
+    ref = _components(Flags(room="tick"), base)  # on the tick counts the allocator switches decide apart here
+    own = {Flags(allocator="capacity_first_fit", room="tick"): {"rule"},
+           Flags(allocator="posted_first_fit", room="tick"): {"rule"},
+           Flags(federation="off", room="tick"): {"menus", "view_prices"},
+           Flags(reservation_ledger="off", room="tick"): {"ledger"},
+           Flags(governance="off", room="tick"): {"menus"},
+           Flags(prices="fixed", room="tick"): {"prices", "view_prices"},
+           Flags(): {"rule"}}  # ROOM=live: the room test reads the live budget
     for flags, named in own.items():
         got = _components(flags, base)
         changed = {k for k in ref if got[k] != ref[k]}

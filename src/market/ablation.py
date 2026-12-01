@@ -37,6 +37,7 @@ _VALUES = {
     "prices": ("posted", "fixed"),
     "data_plane": ("direct", "broker"),
     "centre_domain": ("third_party", "host"),
+    "room": ("live", "tick"),
 }
 
 
@@ -55,6 +56,10 @@ class Flags:
     # read by the analysis only: "third_party" (headline; every message to the centre crosses) or "host" (the
     # centre counts as the domain of its VM, a sensitivity view)
     centre_domain: str = "third_party"
+    # The counts a posted rule's room test reads: "live" = its own blocks' current budget and a peer's last Export less
+    # its own admissions onto it, re-choosing after a refusal; "tick" = the tick counts, a refusal rejects (the rule
+    # of runs that predate the switch, whose logs carry no ROOM).
+    room: str = "live"
 
     def __post_init__(self) -> None:
         for name, allowed in _VALUES.items():
@@ -75,6 +80,7 @@ class Flags:
     depr = property(lambda self: self.allocator == "posted_random_fit")
     fed0 = property(lambda self: self.federation == "off")
     led0 = property(lambda self: self.reservation_ledger == "off")
+    tick_room = property(lambda self: self.room == "tick")
     gov0 = property(lambda self: self.governance == "off")
     px0 = property(lambda self: self.prices == "fixed")
     sl = property(lambda self: self.arm == "SL2")

@@ -330,3 +330,31 @@ def test_failed_commit_unwinds_every_host(fail):
     for h in hosts.values():
         assert all(h.work.outstanding(v) == 0 for v in h.vms) and not any("r1" in s for s in h.live.values())
     assert not e1._holds and e1.budget == before["E1"]
+
+
+@pytest.mark.parametrize("allocator", ["DEPR", "DEPF"])
+def test_posted_rule_decides_on_the_live_budget_and_overflows(allocator):
+    """Model: the origin edge's route if its blocks still have budget, else one route at another edge with budget. The
+    ingress reads its own blocks' live budget (not the tick count), so a request arriving after the origin block filled
+    within the epoch overflows instead of being refused."""
+    from src.market.allocators import PostedFirstFitAllocator, PostedRandomFitAllocator
+    rule = PostedRandomFitAllocator() if allocator == "DEPR" else PostedFirstFitAllocator()
+    hosts, view, _ = federation()
+    assert view.counts[("E1", "cb")] == 1
+    _, d1 = hosts["E1"].admit(offered("r1"), view, hosts, allocator=rule)
+    assert d1.route_id == "cqi_chain/E1/E1/cb"
+    _, d2 = hosts["E1"].admit(offered("r2"), view, hosts, allocator=rule)  # same tick view: E1 cb now spent
+    assert d2.route_id == "cqi_chain/E1/E2/cb" and d2.reject_reason is None
+
+
+def test_posted_rule_retries_after_a_peer_refusal():
+    """A peer block the ingress believed open but another ingress has spent refuses the Reserve; the ingress drops that
+    block from its view and chooses again among the remaining routes (here none: a capacity rejection, no hold left)."""
+    from src.market.allocators import PostedRandomFitAllocator
+    hosts, view, _ = federation()
+    hosts["E1"].admit(offered("r1"), view, hosts, allocator=PostedRandomFitAllocator())  # E1 cb spent
+    for i in range(hosts["E2"].budget[("E2", "cb")]):  # E2's own ingress spends E2 cb, unseen by E1's view
+        assert hosts["E2"].reserve(("E2", "cb"), f"x{i}", 0)[0] is not None
+    _, d = hosts["E1"].admit(offered("r2"), view, hosts, allocator=PostedRandomFitAllocator())
+    assert d.route_id is None and d.reject_reason == "capacity"
+    assert not any(x.req_id == "r2" for h in hosts.values() for x in h._holds.values())

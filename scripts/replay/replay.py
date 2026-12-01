@@ -303,20 +303,33 @@ def posted_rule(ep: Epoch):
             else PostedAllocator())
 
 
+def room_seen(ep: Epoch) -> str:
+    """What the run's ingress read in its room test: "live" (its own blocks' current budget, a peer's last Export less
+    its own admissions onto it) or "tick" (the tick counts; runs whose logs carry no ROOM predate the switch)."""
+    return next(iter(ep.hosts.values())).flags.get("ROOM") or "tick"
+
+
 def w_post(ep: Epoch, arrivals: Sequence[Arrival], counts: Mapping, tpd: float, sees: str = "current") -> tuple[float, set]:
     """(welfare, admitted req ids) of the run's posted rule with every domain's tick prices, admitting against one shared
     budget per block in arrival order. ``sees`` is the counts the rule chooses on: "current" the shared budget left
-    (W_post), "own" the tick counts less its own ingress's admissions, "tick" the tick counts (as the live rule)."""
+    (W_post), "live" its origin's blocks current and a peer's tick count less its own ingress's admissions onto it,
+    "tick" the tick counts."""
     view, budget, rule, won, mine = _view(ep, counts, tpd), dict(counts), posted_rule(ep), set(), defaultdict(Counter)
     for a in _arrival_order(arrivals):
         seen = (budget if sees == "current" else counts if sees == "tick"
-                else {b: n - mine[a.origin][b] for b, n in counts.items()})
-        r, _ = rule.choose(a, [route_of(m) for m in a.menu], dataclasses.replace(view, counts=dict(seen)))
-        if r is not None and all(budget.get(b, 0) > 0 for b in r.blocks):
-            for b in r.blocks:
-                budget[b] -= 1
-                mine[a.origin][b] += 1
-            won.add(a.req_id)
+                else {b: budget[b] if b[0] == a.origin else n - mine[a.origin][b] for b, n in counts.items()})
+        v = dataclasses.replace(view, counts=dict(seen))
+        while (r := rule.choose(a, [route_of(m) for m in a.menu], v)[0]) is not None:
+            refused = next((b for b in r.blocks if budget.get(b, 0) <= 0), None)
+            if refused is None:
+                for b in r.blocks:
+                    budget[b] -= 1
+                    mine[a.origin][b] += 1
+                won.add(a.req_id)
+                break
+            if sees != "live":  # the tick rule rejects on a refusal; "current" never meets one
+                break
+            v.counts[refused] = 0  # as the live ingress: the refused block leaves its view and it chooses again
     return sum(a.value for a in arrivals if a.req_id in won), won
 
 
@@ -374,23 +387,21 @@ class EpochResult:
     w_f_bracket: bool = False  # W*(F) hit the time cap: LP upper bracket
     w_f_solve_s: float = 0.0
     failures: list[str] = field(default_factory=list)
-    staleness_by_age: dict[str, float] = field(default_factory=dict)  # price-age bin -> share of W_post_tick - W_dep
+    staleness_by_age: dict[str, float] = field(default_factory=dict)  # price-age bin -> share of W_post_seen - W_dep
     v1_overcommit: bool = False  # v1's scalar admits a set that does not pack
 
     outside_proved_region: bool = False  # SL2: W*(P) and the terms below are None (not applicable)
     w_f_offered: float | None = None  # W*(F) at the offered deadline on C_v (outside the identity)
     w_f_offered_bracket: bool = False
-    w_post_own: float | None = None  # the posted rule choosing on the tick counts less its own ingress's admissions
-    w_post_tick: float | None = None  # ... on the tick counts, as the live rule decides
+    w_post_seen: float | None = None  # the posted rule choosing on the counts the run's ingress saw (room_seen)
 
     exposure = property(lambda s: _minus(s.w_f, s.w_p))
     inner = property(lambda s: _minus(s.w_f, s.w_p_exact))
     certification = property(lambda s: _minus(s.w_p_exact, s.w_p))
     rule = property(lambda s: _minus(s.w_p, s.w_post))
     staleness = property(lambda s: _minus(s.w_post, s.w_dep))
-    stale_peers = property(lambda s: _minus(s.w_post, s.w_post_own))  # the other ingress brokers' admissions unseen
-    stale_own = property(lambda s: _minus(s.w_post_own, s.w_post_tick))  # its own admissions since the tick unseen
-    stale_prices = property(lambda s: _minus(s.w_post_tick, s.w_dep))  # prices as of each peer's Export, timing
+    stale_counts = property(lambda s: _minus(s.w_post, s.w_post_seen))  # admissions the ingress could not see
+    stale_prices = property(lambda s: _minus(s.w_post_seen, s.w_dep))  # prices as of each peer's Export, timing
 
 
 def _minus(a, b):
@@ -484,12 +495,11 @@ def replay_epoch(ep: Epoch, tpd: float, time_limit_s: float | None = None, topol
     res = EpochResult(ep.epoch, "EXA" if line else "DEP", wf, wp, wpx, wpost, wdep,
                       all(f for h in ep.hosts.values() for f in h.export_exact.values()), bracket, solve_s)
     res.w_f_offered, res.w_f_offered_bracket = w_star_f_offered(ep, arrivals, tpd, topology, time_limit_s)
-    tick_won = set(admitted) if line else w_post(ep, arrivals, counts, tpd, "tick")[1]
-    res.w_post_own = wdep if line else w_post(ep, arrivals, counts, tpd, "own")[0]
-    res.w_post_tick = sum(value[r] for r in tick_won)
+    seen_won = set(admitted) if line else w_post(ep, arrivals, counts, tpd, room_seen(ep))[1]
+    res.w_post_seen = sum(value[r] for r in seen_won)
     age = {d.req_id: d.price_age_ms for d in decisions}
     for a in arrivals:
-        share = a.value * ((a.req_id in tick_won) - (a.req_id in admitted))
+        share = a.value * ((a.req_id in seen_won) - (a.req_id in admitted))
         if share:
             k = age_bin(age.get(a.req_id))
             res.staleness_by_age[k] = res.staleness_by_age.get(k, 0.0) + share
@@ -542,7 +552,7 @@ def replay_epoch(ep: Epoch, tpd: float, time_limit_s: float | None = None, topol
 
 
 SUMMED = ("w_f", "w_f_offered", "w_p", "w_p_exact", "w_post", "w_dep", "exposure", "inner", "certification", "rule",
-          "staleness", "w_post_own", "w_post_tick", "stale_peers", "stale_own", "stale_prices")
+          "staleness", "w_post_seen", "stale_counts", "stale_prices")
 
 
 def replay_run(run_dir, tokens_per_demand: float | None = None, time_limit_s: float | None = None,

@@ -215,6 +215,7 @@ class DomainHost:
         self._left: dict[str, float] = {}  # block arms: tick residual C_v - O_v(k) minus the epoch's commits (F-1)
         self._committed_in: dict[str, int] = {}  # req_id -> the epoch whose budget its commit spent
         self._s: dict = {}
+        self._taken: Counter = Counter()
 
     # ------------------------------------------------------------------ tick
 
@@ -264,6 +265,7 @@ class DomainHost:
         released, self._released = self._released, []
         ledger, self._ledger = self._ledger, []
         self.epoch, self.counts, self.budget, self.prices = epoch, counts, dict(counts), prices
+        self._taken = Counter()  # this ingress's admissions onto peers' blocks since the tick
         self._left = residuals(self.capacity, self.work)
         self.reserve_prices = reserve
         self.t_tick = self.now()
@@ -454,15 +456,29 @@ class DomainHost:
             menu = view.menu(probe, admissible_routes(request, self.topology, gov0=gov0, fed0=fed0))
             uncapped = view.menu(probe, admissible_routes(request, self.topology, gov0=True, fed0=fed0))
         arrival = dataclasses.replace(probe, menu=[MenuEntry(route_id(r), r.blocks) for r in menu])
-        route, why = allocator.choose(probe, menu, view, uncapped)
-        age = view.price_age_ms(route.domains if route else {b[0] for r in menu for b in r.blocks}, self.now())
-        if route is not None:
+        live = view if self.flags.led0 or self.flags.tick_room else dataclasses.replace(view, counts=self._live_counts(view))
+        while True:  # choose on the live budget; a refused block leaves the view and the rule chooses again
+            route, why = allocator.choose(probe, menu, live, uncapped)
+            age = view.price_age_ms(route.domains if route else {b[0] for r in menu for b in r.blocks}, self.now())
+            if route is None:
+                break
             stages = _route_stages(route, request, frag)
-            stage_vms, why = reserve_route(route, request.req_id, view.epoch, hosts, stages, request)
+            stage_vms, why, refused = _reserve_route(route, request.req_id, view.epoch, hosts, stages, request)
             if why is None:
+                for b in route.blocks:
+                    if b[0] != self.domain:
+                        self._taken[b] += 1
                 paid = route_price(route, view.prices) if allocator.priced else None
                 return arrival, Decision(request.req_id, route_id(route), paid, None, None, stage_vms, age)
+            if why != "capacity" or refused is None or live is view:
+                break
+            live.counts[refused] = 0
         return arrival, Decision(request.req_id, None, None, None, why, price_age_ms=age)
+
+    def _live_counts(self, view: EpochView) -> dict:
+        """The counts the ingress decides on: its own blocks' live budget, a peer's block at the peer's last Export less
+        this ingress's own admissions onto it since (the peer's other admissions stay unseen until its next Export)."""
+        return {b: self.budget_of(b) if b[0] == self.domain else n - self._taken[b] for b, n in view.counts.items()}
 
 
 def would_be_violations(arrivals, decisions) -> int:
@@ -477,15 +493,20 @@ def reserve_route(route: Route, req_id: str, epoch: int, hosts: Mapping[str, Dom
 
     ``request`` lets every host on the route re-check its sovereignty cap (off under GOV0).
     """
+    return _reserve_route(route, req_id, epoch, hosts, stages, request)[:2]
+
+
+def _reserve_route(route, req_id, epoch, hosts, stages, request=None):
+    """``reserve_route`` plus the block whose host refused the Reserve (None if the refusal came at Commit)."""
     held = []
     for b in route.blocks:
         hid, why = hosts[b[0]].reserve(b, req_id, epoch, request=request, route=route)
         if hid is None:
             for h, x, _ in held:
                 h.abort(x)
-            return None, why or "capacity"
+            return None, why or "capacity", b
         held.append((hosts[b[0]], hid, b[0]))
-    return _commit_all(held, stages, req_id)
+    return (*_commit_all(held, stages, req_id), None)
 
 
 def reserve_routes(jobs, hosts: Mapping[str, DomainHost], epoch: int, *, concurrent: bool = False) -> list:
