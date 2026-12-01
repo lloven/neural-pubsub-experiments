@@ -80,6 +80,10 @@ ARM_HYPOTHESIS = {
     "LED0": "LED0: over-commitment above zero", "GOV0": "GOV0: violations above zero, welfare cost of residency",
     "PX0": "PX0: welfare below DEP in W1's high-rate segment",
     "SL2": "SL2: more control-plane messages per request than DEP (protocol fact only)",
+    "DEPR-SPLIT0": "DEPR-SPLIT0: the edge's F2 counts split equally, not by offered shares: the split rule's share "
+                   "of the exposure loss",
+    "DEPR-SL": "DEPR-SL: DEPR with stage items in DEPR's origin-first order: only the item varies (outside the "
+               "proved region)",
     "B1C": "B1-continuous: B1-v2 with within-epoch reuse of freed capacity, same route menu; the cost of epoch "
            "accounting, compared with B1-v2 on realised welfare on the shared offered sequence, never against "
            "the per-epoch W*(F) (12-PLAN BINDING ruling 2)",
@@ -128,7 +132,7 @@ def _faulted(row: dict) -> dict:
 def _row(experiment, arm, seed, *, workload="W0", rho=1.0, deadline="tight", dynamic_f=0.0, mix="uniform",
          fault="none", refresh="default", clouds=1, edges_per_cloud=2, delta=TESTBED_DELTA, exa_interval=None, wan_rtt_ms=None, kappa=None, misreport="none", knob="", cap=None, onset=None, parallelism=None,
          seed_role="evaluation", venue="testbed", short=False, hypothesis=None, ledger=None) -> dict:
-    outside = arm == "SL2"
+    outside = arm in ("SL2", "DEPR-SL")  # stage items: outside the proved region
     parts = [experiment, arm, f"{workload}-rho{rho:g}", deadline]
     parts += [f"f{dynamic_f:g}"] * (workload == "W5") + [mix] * (mix != "uniform") + [fault] * (fault != "none")
     parts += ["refresh4x"] * (refresh == "4x") + [f"K{clouds}M{edges_per_cloud}", f"D{delta:g}"] * (experiment == "E-S")
@@ -424,12 +428,22 @@ RTT_EXPERIMENT = "E-R"
 RTT_ARMS, RTT_SWEEP_MS, RTT_RHO = ("DEPR", "EXA"), (2.0, 80.0), 1.3
 
 
+#: The E-B ablations of DEPR added after the rebase (runner arms of the same name): measured on the cell and seeds of
+#: DEPR's other E-B ablations (the rebase's DEPF ablations as DEPR: E-B's GOV0, LED0 and FED0 cell).
+EXTENSION_ABLATIONS = ("DEPR-SPLIT0", "DEPR-SL")
+
+
 def build_extension(delta: float, order_seed: int = CAMPAIGN_ORDER_SEED) -> list[dict]:
-    """The extension stage's evaluation rows at *delta*: E-R, seed blocks ascending, each shuffled."""
+    """The extension stage's evaluation rows at *delta*: E-R and the new E-B ablations of DEPR, seed blocks
+    ascending, each shuffled."""
     rows = [_row(RTT_EXPERIMENT, arm, seed, rho=RTT_RHO, delta=delta, wan_rtt_ms=x, ledger="",
                  hypothesis=f"WAN round trip {x:g} ms on every domain pair: how {arm}'s welfare and its gap to the "
                             f"other arm move with the propagation delay")
             for arm, x, seed in product(RTT_ARMS, RTT_SWEEP_MS, EVALUATION_SEEDS)]
+    kw, seeds = next((kw, seeds) for exp, arm, kw, seeds in _testbed_cells() if exp == "E-B" and arm == "GOV0")
+    rows += [_row("E-B", arm, seed, hypothesis=f"component ablation on DEPR against DEPR's E-A cell (same seeds): "
+                  f"{ARM_HYPOTHESIS[arm]}", **{"delta": delta, **kw})
+             for arm in EXTENSION_ABLATIONS for seed in seeds]
     return _ordered(rows, order_seed)
 
 

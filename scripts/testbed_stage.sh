@@ -11,8 +11,8 @@
 # at --epoch-s, kappa.yaml for the rows without their own, and tuned.yaml; also writes rebase.order.yaml), binding
 # (E-P, evaluation seeds, full length: DEPR, DEP, B1 and EXA at W0 rho 0.8 and 1.3 at kappa.yaml's kappa_bind, at
 # --epoch-s and tuned.yaml; also writes binding.order.yaml), extension (evaluation seeds, full length: E-R, DEPR and EXA
-# at W0 rho 1.3 with every WAN pair at 2 and 80 ms, at --epoch-s, kappa.yaml and tuned.yaml; also writes
-# extension.order.yaml).
+# at W0 rho 1.3 with every WAN pair at 2 and 80 ms, and the E-B ablations DEPR-SPLIT0 and DEPR-SL on DEPR's E-B cell
+# and seeds, at --epoch-s, kappa.yaml and tuned.yaml; also writes extension.order.yaml).
 # Writes the stage's rows to $NPS_STAGE_DIR/STAGE.csv unless that file exists (default results/stages); the kappa
 # rows (DEPR at cap 20, every development seed) run at the driver's --epoch-s over $NPS_KAPPA_GRID (default
 # experiment_matrix_v2.KAPPA_GRID); the tuning and pilot rows carry

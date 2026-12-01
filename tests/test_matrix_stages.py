@@ -497,3 +497,23 @@ def test_cli_and_driver_take_the_extension_stage(tmp_path):
         ts.check_stage_rows("extension", [{**rows[0], "seed": 1}], epoch_s=1.5)
     text = (Path(mx.__file__).parent / "testbed_stage.sh").read_text()
     assert "extension)" in text or "|extension" in text
+
+
+def test_extension_adds_the_new_depr_ablations_on_the_cell_and_seeds_of_depr_s_e_b_ablations():
+    """E-B: DEPR-SPLIT0 (the equal F2 split) and DEPR-SL (DEPR with stage items) on the cell and seeds of DEPR's
+    other E-B ablations (the rebase's DEPF ablations as DEPR), so the campaign measures them; DEPR-SL is outside the
+    proved region and labelled so in its run id."""
+    from collections import Counter
+
+    eb = [r for r in mx.build_extension(1.5) if r["experiment"] == "E-B"]
+    depr = [r for r in mx.as_depr(mx.build_rebase(1.5)) if r["experiment"] == "E-B" and r["arm"] == "DEPR-GOV0"]
+    cell = lambda r: (r["workload"], r["rho"], r["deadline"], r["delta"], r["kappa"], r["seed_role"])  # noqa: E731
+    assert Counter(r["arm"] for r in eb) == {"DEPR-SPLIT0": len(depr), "DEPR-SL": len(depr)}
+    assert {cell(r) for r in eb} == {cell(r) for r in depr}
+    for a in ("DEPR-SPLIT0", "DEPR-SL"):
+        assert sorted(r["seed"] for r in eb if r["arm"] == a) == sorted(r["seed"] for r in depr)
+    sl = [r for r in eb if r["arm"] == "DEPR-SL"]
+    assert all(r["outside_proved_region"] and r["run_id"].endswith("_outside-region") for r in sl)
+    assert not any(r["outside_proved_region"] for r in eb if r["arm"] == "DEPR-SPLIT0")
+    assert all(m.matrix_refusal(r) is None and r["arm"] in m.MATRIX_CONFIG for r in eb)
+    assert len({r["run_id"] for r in mx.build_extension(1.5)}) == 40 + 2 * len(depr)
