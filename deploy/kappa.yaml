@@ -1,12 +1,44 @@
-# kappa calibration (scripts.testbed_sequence analyze --stage kappa): the smallest kappa with DEP priced_out
-# under the target at W0 rho 0.8. Read by experiment_matrix_v2 --kappa-file for the tuning, pilot and campaign rows.
+# kappa calibration (scripts.testbed_sequence analyze --stage kappa), DEPR at W0 rho 0.8 on the
+# development seeds: kappa, the smallest grid value with mean priced_out under the target (every row's
+# operating point); kappa_bind, the largest with mean priced_out at least the binding target (the E-P rows).
+# Read by experiment_matrix_v2 --kappa-file.
 kappa: 4.0
 target_priced_out: 0.02
-priced_out: 0.007647058823529412
+priced_out: 0.009821569358424523
+kappa_bind: 2.0
+bind_target_priced_out: 0.1
+bind_priced_out: 0.1750123621549239
 run_ids:
-- KAPPA_DEP_k4_D1.5_seed-1
-- KAPPA_DEP_k6_D1.5_seed-1
-- KAPPA_DEP_k8_D1.5_seed-1
-- KAPPA_DEP_k12_D1.5_seed-1
-- KAPPA_DEP_k16_D1.5_seed-1
-- KAPPA_DEP_k24_D1.5_seed-1
+- KAPPA_DEPR_k0.25_D1.5_seed-1
+- KAPPA_DEPR_k0.25_D1.5_seed-2
+- KAPPA_DEPR_k0.25_D1.5_seed-3
+- KAPPA_DEPR_k0.5_D1.5_seed-1
+- KAPPA_DEPR_k0.5_D1.5_seed-2
+- KAPPA_DEPR_k0.5_D1.5_seed-3
+- KAPPA_DEPR_k1_D1.5_seed-1
+- KAPPA_DEPR_k1_D1.5_seed-2
+- KAPPA_DEPR_k1_D1.5_seed-3
+- KAPPA_DEPR_k2_D1.5_seed-1
+- KAPPA_DEPR_k2_D1.5_seed-2
+- KAPPA_DEPR_k2_D1.5_seed-3
+- KAPPA_DEPR_k3_D1.5_seed-1
+- KAPPA_DEPR_k3_D1.5_seed-2
+- KAPPA_DEPR_k3_D1.5_seed-3
+- KAPPA_DEPR_k4_D1.5_seed-1
+- KAPPA_DEPR_k4_D1.5_seed-2
+- KAPPA_DEPR_k4_D1.5_seed-3
+- KAPPA_DEPR_k6_D1.5_seed-1
+- KAPPA_DEPR_k6_D1.5_seed-2
+- KAPPA_DEPR_k6_D1.5_seed-3
+- KAPPA_DEPR_k8_D1.5_seed-1
+- KAPPA_DEPR_k8_D1.5_seed-2
+- KAPPA_DEPR_k8_D1.5_seed-3
+- KAPPA_DEPR_k12_D1.5_seed-1
+- KAPPA_DEPR_k12_D1.5_seed-2
+- KAPPA_DEPR_k12_D1.5_seed-3
+- KAPPA_DEPR_k16_D1.5_seed-1
+- KAPPA_DEPR_k16_D1.5_seed-2
+- KAPPA_DEPR_k16_D1.5_seed-3
+- KAPPA_DEPR_k24_D1.5_seed-1
+- KAPPA_DEPR_k24_D1.5_seed-2
+- KAPPA_DEPR_k24_D1.5_seed-3
