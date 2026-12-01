@@ -439,3 +439,61 @@ def test_cli_as_depr_takes_a_stage_csv_from_before_a_column_existed(tmp_path):
     depf = [r for r in rows if r["arm"].split("-")[0] == "DEPF"]
     assert len(got) == len(depf) and {r["lam_star"] for r in got} == {""}
     assert all({k for k in cols if a[k] != b[k]} == {"arm", "run_id", "hypothesis"} for a, b in zip(depf, got))
+
+
+# ------------------------------------------------------------------ the extension stage: the WAN round-trip sweep (E-R)
+
+
+def test_rtt_sweep_is_depr_and_exa_at_a_national_and_a_long_wan_round_trip_on_evaluation_seeds():
+    """E-R: DEPR and EXA at W0 tight rho 1.3, evaluation seeds 101-110, with every domain pair's emulated round trip
+    at about 3 ms (2 ms shaped plus the testbed's 0.53-1.06 ms base: the measured national path's 2.90 ms) and at
+    80 ms (above the 40 ms maximum of deploy/wan.yaml); a new experiment id."""
+    from collections import Counter
+
+    rows = mx.build_extension(delta=1.5)
+    er = [r for r in rows if r["experiment"] == mx.RTT_EXPERIMENT]
+    assert mx.RTT_EXPERIMENT not in {e for e, *_ in mx._cells(True)} | {
+        "TUNE", "KAPPA", "KNEE", "PILOT", "SMOKE", "STR", "E-K", mx.BINDING_EXPERIMENT}
+    assert Counter((r["arm"], r["wan_rtt_ms"]) for r in er) == {(a, x): 10 for a in ("DEPR", "EXA")
+                                                                for x in mx.RTT_SWEEP_MS}
+    assert min(mx.RTT_SWEEP_MS) == 2.0 and max(mx.RTT_SWEEP_MS) > 40.0
+    assert {(r["workload"], r["rho"], r["deadline"], r["delta"], r["seed_role"], r["minutes"]) for r in er} == {
+        ("W0", 1.3, "tight", 1.5, "evaluation", mx.RUN_MIN)}
+    assert {r["seed"] for r in er} == set(mx.EVALUATION_SEEDS)
+    ids = {r["run_id"] for r in er}
+    assert len(ids) == 40 and f"{mx.RTT_EXPERIMENT}_DEPR_W0-rho1.3_tight_rtt80_seed-101" in ids
+    assert not ids & {r["run_id"] for r in mx.build_campaign(1.5) + mx.build_rebase(1.5) + mx.build_binding(1.5, 1.0)}
+    assert all(m.matrix_refusal(r) is None for r in rows)
+    assert all(r["wan_rtt_ms"] is None for r in mx.build_campaign(1.5))  # every other row: deploy/wan.yaml
+
+
+def test_wan_rtt_column_roundtrips_and_an_older_csv_without_it_loads(tmp_path):
+    import csv
+
+    rows = mx.build_extension(delta=1.5)[:2] + mx.build_campaign(1.5)[:1]
+    mx.write_csv(rows, tmp_path / "x.csv")
+    assert [r["wan_rtt_ms"] for r in mx.read_matrix(tmp_path / "x.csv")] == [r["wan_rtt_ms"] for r in rows]
+    old = tmp_path / "old.csv"
+    with open(old, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=[c for c in mx.FIELDS if c != "wan_rtt_ms"], extrasaction="ignore")
+        w.writeheader()
+        w.writerows(mx.build_campaign(1.5)[:1])
+    assert mx.read_matrix(old)[0].get("wan_rtt_ms") is None
+
+
+def test_cli_and_driver_take_the_extension_stage(tmp_path):
+    from scripts import testbed_sequence as ts
+
+    (tmp_path / "t.yaml").write_text("posted_cap: 20.0\nposted_onset: 0.0\ncbba_parallelism: 64.0\n")
+    (tmp_path / "k.yaml").write_text("kappa: 4.0\n")
+    out = tmp_path / "extension.csv"
+    mx.main(["--stage", "extension", "--epoch-s", "1.5", "--tuned", str(tmp_path / "t.yaml"), "--kappa-file",
+             str(tmp_path / "k.yaml"), "--out", str(out)])
+    rows = mx.read_matrix(out)
+    assert [r["run_id"] for r in rows] == [r["run_id"] for r in mx.build_extension(1.5)]
+    assert {(r["kappa"], r["cap"], r["delta"]) for r in rows} == {(4.0, 20.0, 1.5)}
+    ts.check_stage_rows("extension", rows, epoch_s=1.5)
+    with pytest.raises(SystemExit, match="seeds"):
+        ts.check_stage_rows("extension", [{**rows[0], "seed": 1}], epoch_s=1.5)
+    text = (Path(mx.__file__).parent / "testbed_stage.sh").read_text()
+    assert "extension)" in text or "|extension" in text

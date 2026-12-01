@@ -100,11 +100,11 @@ MISREPORT_FRACTION = 0.2
 HBA_NOTE = "consensus warm-up before the measurement window, excluded from measured epochs (V4c ruling 2)"
 
 FIELDS = ("run_id", "experiment", "arm", "workload", "rho", "deadline", "dynamic_f", "mix", "fault", "refresh",
-          "brokers", "clouds", "edges_per_cloud", "lam_star", "delta", "exa_interval", "kappa", "misreport", "misreport_fraction", "knob", "cap", "onset", "parallelism", "seed", "seed_role", "venue", "warmup_s",
+          "brokers", "clouds", "edges_per_cloud", "lam_star", "delta", "exa_interval", "wan_rtt_ms", "kappa", "misreport", "misreport_fraction", "knob", "cap", "onset", "parallelism", "seed", "seed_role", "venue", "warmup_s",
           "measurement_s", "fault_at_s", "fault_s", "minutes", "outside_proved_region", "ledger_rows", "hypothesis",
           "notes")
 _INT = {"brokers", "clouds", "edges_per_cloud", "seed", "warmup_s", "measurement_s"}
-_FLOAT = {"rho", "lam_star", "delta", "exa_interval", "kappa", "misreport_fraction", "dynamic_f", "cap", "onset", "parallelism", "minutes", "fault_at_s",
+_FLOAT = {"rho", "lam_star", "delta", "exa_interval", "wan_rtt_ms", "kappa", "misreport_fraction", "dynamic_f", "cap", "onset", "parallelism", "minutes", "fault_at_s",
           "fault_s"}
 #: A fault fires FAULT_AT of the way into the measurement window and lasts FAULT_FOR of it (a kill: the recovery
 #: observed), so the heal and the recovery both fall inside; at least FAULT_TAIL_S of the window follows.
@@ -126,7 +126,7 @@ def _faulted(row: dict) -> dict:
 
 
 def _row(experiment, arm, seed, *, workload="W0", rho=1.0, deadline="tight", dynamic_f=0.0, mix="uniform",
-         fault="none", refresh="default", clouds=1, edges_per_cloud=2, delta=TESTBED_DELTA, exa_interval=None, kappa=None, misreport="none", knob="", cap=None, onset=None, parallelism=None,
+         fault="none", refresh="default", clouds=1, edges_per_cloud=2, delta=TESTBED_DELTA, exa_interval=None, wan_rtt_ms=None, kappa=None, misreport="none", knob="", cap=None, onset=None, parallelism=None,
          seed_role="evaluation", venue="testbed", short=False, hypothesis=None, ledger=None) -> dict:
     outside = arm == "SL2"
     parts = [experiment, arm, f"{workload}-rho{rho:g}", deadline]
@@ -139,6 +139,8 @@ def _row(experiment, arm, seed, *, workload="W0", rho=1.0, deadline="tight", dyn
     if parallelism is not None:
         parts.append(f"par{parallelism:g}")
     parts += [f"lie-{misreport}"] * (misreport != "none")
+    if wan_rtt_ms is not None:  # every domain pair's emulated round trip (E-R)
+        parts.append(f"rtt{wan_rtt_ms:g}")
     parts += [f"seed-{seed}"] + ["outside-region"] * outside
     ledger = LEDGER.get(experiment, "") if ledger is None else ledger
     if experiment == "E-A" and arm == "B1":
@@ -149,7 +151,7 @@ def _row(experiment, arm, seed, *, workload="W0", rho=1.0, deadline="tight", dyn
     return _faulted({"run_id": "_".join(parts), "experiment": experiment, "arm": arm, "workload": workload, "rho": rho,
             "deadline": deadline, "dynamic_f": dynamic_f, "mix": mix, "fault": fault, "refresh": refresh,
             "brokers": clouds * (edges_per_cloud + 1), "clouds": clouds, "edges_per_cloud": edges_per_cloud, "lam_star": None,
-            "delta": delta, "exa_interval": exa_interval, "kappa": kappa, "misreport": misreport, "misreport_fraction": MISREPORT_FRACTION, "knob": knob, "cap": cap, "onset": onset, "parallelism": parallelism,
+            "delta": delta, "exa_interval": exa_interval, "wan_rtt_ms": wan_rtt_ms, "kappa": kappa, "misreport": misreport, "misreport_fraction": MISREPORT_FRACTION, "knob": knob, "cap": cap, "onset": onset, "parallelism": parallelism,
             "seed": seed, "seed_role": seed_role, "venue": venue, "warmup_s": 120 if short else 240,
             "measurement_s": 300 if short else 600, "minutes": SHORT_MIN if short else RUN_MIN,
             "outside_proved_region": outside, "ledger_rows": ledger, "hypothesis": hyp,
@@ -414,6 +416,23 @@ def build_binding(delta: float, kappa_bind: float, order_seed: int = CAMPAIGN_OR
     return _ordered(rows, order_seed)
 
 
+#: E-R, the WAN round-trip sweep: the posted rule (DEPR) and the central exact clearer (EXA) at W0 tight rho 1.3 on
+#: the evaluation seeds, full length, with every domain pair's emulated round trip set to each RTT_SWEEP_MS value in
+#: place of deploy/wan.yaml's 20-40 ms: 2 ms shaped, which on the testbed's 0.53-1.06 ms base RTT is the measured
+#: national path's 2.90 ms mean, and 80 ms, twice the table's maximum.
+RTT_EXPERIMENT = "E-R"
+RTT_ARMS, RTT_SWEEP_MS, RTT_RHO = ("DEPR", "EXA"), (2.0, 80.0), 1.3
+
+
+def build_extension(delta: float, order_seed: int = CAMPAIGN_ORDER_SEED) -> list[dict]:
+    """The extension stage's evaluation rows at *delta*: E-R, seed blocks ascending, each shuffled."""
+    rows = [_row(RTT_EXPERIMENT, arm, seed, rho=RTT_RHO, delta=delta, wan_rtt_ms=x, ledger="",
+                 hypothesis=f"WAN round trip {x:g} ms on every domain pair: how {arm}'s welfare and its gap to the "
+                            f"other arm move with the propagation delay")
+            for arm, x, seed in product(RTT_ARMS, RTT_SWEEP_MS, EVALUATION_SEEDS)]
+    return _ordered(rows, order_seed)
+
+
 def as_depr(rows: list[dict]) -> list[dict]:
     """DEPR in place of DEPF: every DEPF row and ablation on DEPF of a stage's rows, again as DEPR with
     every other field the same (so DEPR pairs with DEPF by seed); the other arms' rows are left out."""
@@ -527,7 +546,7 @@ def main(argv=None) -> None:
     ap.add_argument("--tuning", action="store_true", help="emit only the tuning cells (refuses evaluation seeds)")
     ap.add_argument("--seeds", type=int, nargs="+", default=None, help="tuning seeds (default TUNING_SEEDS)")
     ap.add_argument("--stage", choices=["smoke", "knee", "kappa", "pilot", "campaign", "scaleout", "strengthen",
-                                        "rebase", "binding"],
+                                        "rebase", "binding", "extension"],
                     help="emit one stage's rows")
     ap.add_argument("--knee-delta", type=float, default=TESTBED_DELTA, help="knee rows at this Delta (fixed-point rerun)")
     ap.add_argument("--epoch-s", type=float, default=None, help="the Delta the rows run at: required for the kappa stage; the label of the tuning and pilot rows")
@@ -553,7 +572,7 @@ def main(argv=None) -> None:
         return
     if a.seeds and not a.tuning:
         ap.error("--seeds applies to --tuning only; evaluation seeds are fixed")
-    calibrated = a.tuning or a.stage in ("pilot", "campaign", "scaleout", "strengthen", "rebase", "binding") or (not a.stage and a.variant != "minimal-smoke")  # campaign rows too
+    calibrated = a.tuning or a.stage in ("pilot", "campaign", "scaleout", "strengthen", "rebase", "binding", "extension") or (not a.stage and a.variant != "minimal-smoke")  # campaign rows too
     if a.kappa is not None and not calibrated:
         ap.error("--kappa applies to the tuning, pilot and campaign rows only")
     kappa = None
@@ -565,9 +584,9 @@ def main(argv=None) -> None:
         else:
             ap.error(f"{a.kappa_file} missing: run and analyze the kappa stage, or pass --kappa explicitly")
     if a.stage:
-        if a.stage in ("kappa", "campaign", "strengthen", "rebase", "binding") and a.epoch_s is None:
+        if a.stage in ("kappa", "campaign", "strengthen", "rebase", "binding", "extension") and a.epoch_s is None:
             ap.error(f"--stage {a.stage} needs --epoch-s (the Delta the stage runs at)")
-        if a.stage in ("campaign", "scaleout", "rebase", "binding") and not a.tuned:
+        if a.stage in ("campaign", "scaleout", "rebase", "binding", "extension") and not a.tuned:
             ap.error(f"--stage {a.stage} needs --tuned (deploy/tuned.yaml)")
         kw = {"knee": {"delta": a.knee_delta}, "kappa": {"delta": a.epoch_s, "kappas": tuple(a.kappa_grid)},
               "pilot": {"delta": a.epoch_s or TESTBED_DELTA}, "strengthen": {"delta": a.epoch_s, "kappa": kappa}}
@@ -583,13 +602,14 @@ def main(argv=None) -> None:
         else:
             rows = (build_campaign(a.epoch_s, a.order_seed) if a.stage == "campaign"
                     else build_rebase(a.epoch_s, a.order_seed) if a.stage == "rebase"
+                    else build_extension(a.epoch_s, a.order_seed) if a.stage == "extension"
                     else build_stage(a.stage, **kw.get(a.stage, {})))
         if kappa is not None:
             rows = apply_kappa(rows, kappa)
         if a.tuned:
             rows = apply_tuned(rows, load_tuned(a.tuned))
         write_csv(rows, a.out)
-        if a.stage in ("campaign", "rebase", "binding"):
+        if a.stage in ("campaign", "rebase", "binding", "extension"):
             side = a.out.with_suffix(".order.yaml")
             side.write_text(f"# run order of {a.out.name}: seed blocks ascending, each shuffled by one "
                             f"random.Random(order_seed)\norder_seed: {a.order_seed}\nrows: {len(rows)}\n")

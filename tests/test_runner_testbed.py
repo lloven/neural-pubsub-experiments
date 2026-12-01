@@ -279,3 +279,45 @@ def test_results_are_collected_after_the_cluster_stops(tmp_path, monkeypatch):
                  workload_env={"LAM_STAR": "6", "KAPPA": "1"}, results_subdir="v2", wan_emulation=False,
                  session="NPS-knee-1", arm="DEP", v2=True)
     assert order.index("fetch_inference_metrics") < order.index("stop_cluster") < order.index("collect_results")
+
+
+def test_a_row_with_a_wan_rtt_shapes_every_pair_at_it_and_tells_the_brokers_and_generators(tmp_path, monkeypatch):
+    """E-R: the row's round trip replaces deploy/wan.yaml's for every domain pair: the tc delay tables (rtt / 2 at
+    each end), the generators' deadlines (--wan-rtt-ms) and the centralised placer (WAN_RTT_MS); a row without one
+    keeps deploy/wan.yaml."""
+    got = []
+    monkeypatch.setattr(m, "run_single", lambda **k: got.append(k) or {"status": "completed"})
+    row = next(r for r in mx.build_extension(1.5) if r["wan_rtt_ms"] == 80.0)
+    m.run_row(row, lam_star="6", kappa="1.0", epoch_s=1.5)
+    k = got[0]
+    assert k["extra_env"]["WAN_RTT_MS"] == "80" and k["workload_env"]["WAN_RTT_MS"] == "80"
+    cmd = m._build_edge_generator_cmd(run_id="r", results_subdir="v2", seed=101, warmup_s=1, measurement_s=1,
+                                      origin="E1", t0=0.0, epoch_t0=0.0, epoch_s=1.5, workload_env=k["workload_env"])
+    assert "--wan-rtt-ms 80 " in cmd
+    plain = m._build_edge_generator_cmd(run_id="r", results_subdir="v2", seed=101, warmup_s=1, measurement_s=1,
+                                        origin="E1", t0=0.0, epoch_t0=0.0, epoch_s=1.5,
+                                        workload_env={"LAM_STAR": "6", "KAPPA": "1"})
+    assert "--wan-rtt-ms" not in plain
+    wan = m.load_wan(rtt_ms=80.0)
+    assert {v["rtt_ms"] for v in wan["pairs"].values()} == {80.0}
+    assert {d["delay_ms"] for t in m.delay_tables(wan).values() for d in t.values()} == {40.0}
+    assert m.load_wan() == m.load_wan(rtt_ms=None)
+    got.clear()
+    m.run_row(mx.build_campaign(1.5)[0], lam_star="6", kappa="1.0", epoch_s=1.5)
+    assert "WAN_RTT_MS" not in got[0]["extra_env"] and "WAN_RTT_MS" not in got[0]["workload_env"]
+
+
+def test_compose_broker_reads_the_runs_wan_rtt():
+    import yaml
+    broker = yaml.safe_load((m.DEPLOY_DIR / "docker-compose.vm.yaml").read_text())["services"]["broker"]
+    assert "WAN_RTT_MS=${WAN_RTT_MS:-}" in broker["environment"]
+
+
+def test_the_centralised_placer_and_the_generator_read_the_runs_wan_rtt(tmp_path):
+    from src.broker import b1_v2
+
+    wan = m.DEPLOY_DIR / "wan.yaml"
+    assert set(b1_v2.rtt_min_from_wan(wan, rtt_ms=80.0).values()) == {0.08}
+    assert b1_v2.rtt_min_from_wan(wan, rtt_ms=None) == b1_v2.rtt_min_from_wan(wan)
+    assert set(b1_v2.wan_rtt_ms({"WAN_RTT_MS": "80"}) for _ in (0,)) == {80.0}
+    assert b1_v2.wan_rtt_ms({"WAN_RTT_MS": ""}) is None and b1_v2.wan_rtt_ms({}) is None

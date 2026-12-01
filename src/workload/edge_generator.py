@@ -128,7 +128,7 @@ def offered_from_deploy(args) -> list:
     models = load_models_yaml(d / "models.yaml").stage_types
     table = service_table_from_curves({vm: d / "capacity" / f"{vm}.json" for vm in vms}, models,
                                       args.tokens_per_demand)
-    rtt = rtt_min_from_wan(d / "wan.yaml")
+    rtt = rtt_min_from_wan(d / "wan.yaml", getattr(args, "wan_rtt_ms", None))
     # ponytail: deadlines read the configured WAN table, as the centralised placer does; the measured minima are
     # per run, and M-3 fixes deadlines per deployment.
     service = EpochView.snapshot(0, {}, {}, topo, table, rtt, args.tokens_per_demand,
@@ -161,6 +161,8 @@ def _parse_args(argv=None):
     p.add_argument("--misreport", default="none", choices=list(ws.MISREPORT_FACTORS),
                    help="agent misreport mode of the seeded misreporting agents (truthful: none)")
     p.add_argument("--misreport-fraction", type=float, default=0.2, help="share of agents marked as misreporting")
+    p.add_argument("--wan-rtt-ms", type=float, default=None,
+                   help="every domain pair's round trip in place of wan.yaml's (E-R; the run's tc tables carry it)")
     p.add_argument("--warmup", type=float, default=0.0)
     p.add_argument("--duration", type=float, required=True, help="measurement seconds after the warm-up")
     p.add_argument("--t0", type=float, required=True, help="absolute start of the offered clock (both edges)")

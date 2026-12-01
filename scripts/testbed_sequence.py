@@ -75,14 +75,14 @@ def core0_warnings(doc) -> list[str]:
 def check_stage_rows(stage: str, rows, epoch_s: float) -> None:
     """Knee rows run at their own Delta (the fixed-point rerun has its own rows), as every kappa, tuning and pilot row at --epoch-s; the pilot runs at the tuned
     posted cap, onset and CBBA parallelism (ruling R4)."""
-    if stage in ("knee", "kappa", "tuning", "pilot", "campaign", "strengthen", "rebase", "binding") and any(abs(r["delta"] - epoch_s) > 1e-9 for r in rows):
+    if stage in ("knee", "kappa", "tuning", "pilot", "campaign", "strengthen", "rebase", "binding", "extension") and any(abs(r["delta"] - epoch_s) > 1e-9 for r in rows):
         raise SystemExit(f"{stage} rows are at Delta {sorted({r['delta'] for r in rows})} s, --epoch-s is {epoch_s}")
-    if stage in ("pilot", "campaign", "scaleout", "strengthen", "rebase", "binding") and any(r[k] is None for r in rows for k in ("cap", "onset", "parallelism")):
+    if stage in ("pilot", "campaign", "scaleout", "strengthen", "rebase", "binding", "extension") and any(r[k] is None for r in rows for k in ("cap", "onset", "parallelism")):
         raise SystemExit(f"{stage} rows lack the tuned values: build them with --tuned deploy/tuned.yaml")
     roles = {r["seed_role"] for r in rows}
     if stage == "scaleout" and len(roles) > 1:
         raise SystemExit(f"a scaleout stage is all development or all evaluation rows, not {sorted(roles)}")
-    if stage in ("campaign", "scaleout", "rebase", "binding") and not (stage == "scaleout" and roles == {"development"}):
+    if stage in ("campaign", "scaleout", "rebase", "binding", "extension") and not (stage == "scaleout" and roles == {"development"}):
         from scripts.experiment_matrix_v2 import check_campaign_seeds
         try:
             check_campaign_seeds(rows)
@@ -916,7 +916,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="run one stage's rows from VM1 (hold the lock, gate every run, stop on failure)")
-    r.add_argument("--stage", required=True, choices=["smoke", "knee", "kappa", "pilot", "tuning", "campaign", "scaleout", "strengthen", "rebase", "binding"])
+    r.add_argument("--stage", required=True, choices=["smoke", "knee", "kappa", "pilot", "tuning", "campaign", "scaleout", "strengthen", "rebase", "binding", "extension"])
     r.add_argument("--matrix", type=Path, required=True)
     r.add_argument("--select", default=None, help="Python expression over a row's columns")
     r.add_argument("--lam-star", default=None, help="the knee (required except scaleout: its rows carry lambda*_shape)")
@@ -932,7 +932,7 @@ def main(argv=None) -> int:
     g = sub.add_parser("gate", help="gate one run directory (in the platform image)")
     g.add_argument("run_dir", type=Path)
     a = sub.add_parser("analyze", help="print a stage's decision quantities from its runs' gates.json")
-    a.add_argument("--stage", required=True, choices=["smoke", "knee", "kappa", "pilot", "tuning", "campaign", "scaleout", "strengthen", "rebase", "binding"])
+    a.add_argument("--stage", required=True, choices=["smoke", "knee", "kappa", "pilot", "tuning", "campaign", "scaleout", "strengthen", "rebase", "binding", "extension"])
     a.add_argument("--matrix", type=Path, required=True)
     a.add_argument("--results", type=Path, default=m.RESULTS_BASE / m.MATRIX_SUBDIR)
     a.add_argument("--tuned-out", type=Path, default=DEPLOY / "tuned.yaml", help="tuning: where the tuned file goes")
@@ -964,7 +964,8 @@ def main(argv=None) -> int:
             analyze_kappa(rows, args.results, kappa_path=args.kappa_out)
         else:
             {"knee": analyze_knee, "pilot": analyze_pilot, "campaign": analyze_campaign,
-             "scaleout": analyze_campaign, "rebase": analyze_campaign, "binding": analyze_campaign}.get(args.stage, analyze_simple)(rows, args.results)
+             "scaleout": analyze_campaign, "rebase": analyze_campaign, "binding": analyze_campaign,
+             "extension": analyze_campaign}.get(args.stage, analyze_simple)(rows, args.results)
         return 0
     if args.tuned:
         from scripts.experiment_matrix_v2 import apply_tuned, load_tuned

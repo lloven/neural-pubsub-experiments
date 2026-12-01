@@ -10,7 +10,9 @@
 # row bar the E-D rows already run, the E-B ablations on DEPF, and DEPF and MKT0 over kappa 1 and 2 at W0 rho 1.5 (E-K),
 # at --epoch-s, kappa.yaml for the rows without their own, and tuned.yaml; also writes rebase.order.yaml), binding
 # (E-P, evaluation seeds, full length: DEPR, DEP, B1 and EXA at W0 rho 0.8 and 1.3 at kappa.yaml's kappa_bind, at
-# --epoch-s and tuned.yaml; also writes binding.order.yaml).
+# --epoch-s and tuned.yaml; also writes binding.order.yaml), extension (evaluation seeds, full length: E-R, DEPR and EXA
+# at W0 rho 1.3 with every WAN pair at 2 and 80 ms, at --epoch-s, kappa.yaml and tuned.yaml; also writes
+# extension.order.yaml).
 # Writes the stage's rows to $NPS_STAGE_DIR/STAGE.csv unless that file exists (default results/stages); the kappa
 # rows (DEPR at cap 20, every development seed) run at the driver's --epoch-s over $NPS_KAPPA_GRID (default
 # experiment_matrix_v2.KAPPA_GRID); the tuning and pilot rows carry
@@ -48,7 +50,7 @@ case $stage in
     kappa) matrix=(--stage kappa --epoch-s "$(argval --epoch-s "$@")" ${NPS_KAPPA_GRID:+--kappa-grid $NPS_KAPPA_GRID}) ;;
     scaleout) matrix=(--stage scaleout --tuned "${NPS_TUNED:-$root/deploy/tuned.yaml}" "${kappa_file[@]}") ;;
     binding) matrix=(--stage binding --epoch-s "$(argval --epoch-s "$@")" --tuned "${NPS_TUNED:-$root/deploy/tuned.yaml}" --kappa-file "${NPS_KAPPA:-$root/deploy/kappa.yaml}") ;;
-    pilot|campaign|strengthen|rebase) matrix=(--stage "$stage" --epoch-s "$(argval --epoch-s "$@")" --tuned "${NPS_TUNED:-$root/deploy/tuned.yaml}" "${kappa_file[@]}") ;;
+    pilot|campaign|strengthen|rebase|extension) matrix=(--stage "$stage" --epoch-s "$(argval --epoch-s "$@")" --tuned "${NPS_TUNED:-$root/deploy/tuned.yaml}" "${kappa_file[@]}") ;;
     *) matrix=(--stage "$stage") ;;
 esac
 if [ ! -f "$csv" ]; then

@@ -249,3 +249,20 @@ def test_es_w4_origin_shift_falls_inside_the_short_measured_window(tmp_path):
     assert share(w, mid) > 0.7 and share(mid, w + m) < 0.3  # E1 0.8 then 0.2, both inside the measured window
     full = ws.workload("W4", 4.0, warmup_s=240.0, measurement_s=600.0)["origin_share"]
     assert full.at(539.9)["E1"] == 0.8 and full.at(540.0)["E1"] == 0.2
+
+
+def test_a_run_wan_rtt_sets_every_pairs_round_trip_in_the_deadlines(tmp_path):
+    """E-R: --wan-rtt-ms replaces deploy/wan.yaml's round trips (M-3 deadlines read them): at 80 ms a deadline whose
+    best route crosses domains grows, at 2 ms it shrinks; one served at the origin's edge keeps its own."""
+    root = Path(__file__).resolve().parents[1]
+    d = tmp_path / "deploy"
+    d.mkdir()
+    for name, src in (("topology.yaml", "deploy/topology.yaml"), ("wan.yaml", "deploy/wan.yaml"),
+                      ("models.yaml", "deploy/local/models.yaml"), ("capacity", "deploy/local/capacity")):
+        (d / name).symlink_to(root / src)
+    base = ["--origin", "E1", "--seed", "3", "--lam-star", "4", "--kappa", "1", "--duration", "20", "--t0", "0",
+            "--epoch-t0", "0", "--out-dir", str(tmp_path), "--deploy-dir", str(d)]
+    dl = {x: [r.deadline_ms for r in eg.offered_from_deploy(eg._parse_args(base + (["--wan-rtt-ms", x] if x else [])))]
+          for x in (None, "2", "80")}
+    assert all(a <= b <= c for a, b, c in zip(dl["2"], dl[None], dl["80"]))
+    assert sum(a < b < c for a, b, c in zip(dl["2"], dl[None], dl["80"])) > len(dl[None]) / 4

@@ -202,8 +202,9 @@ def _vm_domains() -> dict[str, str]:
     return dom
 
 
-def load_wan(path: Path | None = None) -> dict:
-    """deploy/wan.yaml: round-trip times per domain pair, every pair named."""
+def load_wan(path: Path | None = None, rtt_ms: float | None = None) -> dict:
+    """deploy/wan.yaml: round-trip times per domain pair, every pair named; ``rtt_ms`` (a row's ``wan_rtt_ms``, E-R)
+    sets every pair's round trip."""
     import yaml
     path = Path(path or WAN_FILE)
     doc = yaml.safe_load(path.read_text())
@@ -218,6 +219,8 @@ def load_wan(path: Path | None = None) -> dict:
         if not isinstance(v, dict) or not isinstance(v.get("rtt_ms"), (int, float)) \
                 or v["rtt_ms"] <= 0:
             raise ValueError(f"{path}: {k}.rtt_ms must be a positive number")
+    if rtt_ms is not None:
+        doc = {**doc, "pairs": {k: {**v, "rtt_ms": float(rtt_ms)} for k, v in pairs.items()}}
     return doc
 
 
@@ -387,11 +390,12 @@ class _Heartbeat:
             self._t.join(timeout=10)
 
 
-def shape_wan(dry_run: bool = False) -> dict:
-    """Install deploy/wan.yaml's delay table on every VM; returns the run record."""
-    wan = load_wan()
+def shape_wan(dry_run: bool = False, rtt_ms: float | None = None) -> dict:
+    """Install deploy/wan.yaml's delay table (every pair at ``rtt_ms`` if given) on every VM; returns the run
+    record."""
+    wan = load_wan(rtt_ms=rtt_ms)
     tables = delay_tables(wan)
-    record = {"pairs": wan["pairs"], "jitter_ms": wan.get("jitter_ms", 0),
+    record = {"pairs": wan["pairs"], "jitter_ms": wan.get("jitter_ms", 0), "wan_rtt_ms": rtt_ms,
               "tables": tables, "readback": {}}
     for vm in VMS:
         if dry_run:
@@ -1199,7 +1203,8 @@ def _build_edge_generator_cmd(
         f"--origin {origin} --broker-url {broker_url} --seed {seed} "
         f"--workload {env.get('WORKLOAD', 'W0')} --lam-star {env['LAM_STAR']} --rho {env.get('RHO', '1.0')} "
         f"--dynamic-f {env.get('DYNAMIC_F', '0.0')} --kappa {env['KAPPA']} --deadline {env.get('DEADLINE', 'tight')} "
-        + (f"--template {env['TEMPLATE']} " if env.get("TEMPLATE") else "") +
+        + (f"--template {env['TEMPLATE']} " if env.get("TEMPLATE") else "")
+        + (f"--wan-rtt-ms {env['WAN_RTT_MS']} " if env.get("WAN_RTT_MS") else "") +
         f"--misreport {env.get('MISREPORT', 'none')} --misreport-fraction {env.get('MISREPORT_FRACTION', '0.2')} "
         f"--warmup {warmup_s} --duration {measurement_s} --t0 {t0} --epoch-t0 {epoch_t0} --epoch-s {epoch_s} "
         f"--tokens-per-demand {tokens_per_demand or TOKENS_PER_DEMAND} "
@@ -1453,13 +1458,14 @@ def run_single(
     if not dry_run:
         set_aside_stale_run_dirs(results_subdir, run_id)
     run_dir = RESULTS_BASE / results_subdir / run_id
+    wan_rtt = float(extra_env["WAN_RTT_MS"]) if extra_env.get("WAN_RTT_MS") else None  # E-R: every pair's RTT
     manifest = {"run_id": run_id, "config": config, "seed": seed, "arm": arm,
                 "placement_mode": placement_mode, "governance_config": governance_config,
                 "compose_file": compose_file, "warmup_s": warmup_s,
                 "measurement_s": measurement_s, "commit": _git_commit(),
                 "epoch_t0": float(extra_env["EPOCH_T0"]),
                 "epoch_s": float(extra_env.get("EPOCH_S", EPOCH_S)),
-                "outside_proved_region": outside, "deadline": deadline, "status": "started",
+                "outside_proved_region": outside, "deadline": deadline, "wan_rtt_ms": wan_rtt, "status": "started",
                 "t_start": time.time()}
     record_run_inference(
         manifest, tokens_per_demand=float(extra_env.get(
@@ -1492,7 +1498,7 @@ def run_single(
             start_tc_agents(dry_run=dry_run)
         with _Heartbeat(dry_run=dry_run or not wan_emulation):
             if wan_emulation:
-                wan_record = shape_wan(dry_run=dry_run)
+                wan_record = shape_wan(dry_run=dry_run, rtt_ms=wan_rtt)
                 if not dry_run:
                     import json
                     run_dir = RESULTS_BASE / results_subdir / run_id
@@ -1769,6 +1775,8 @@ def run_row(r: dict, *, lam_star, kappa, epoch_s: float = EPOCH_S, tokens_per_de
         workload_env["TEMPLATE"] = r["mix"]
     extra_env = {"WORKER_COMPUTE_BACKEND": "endpoint", "EPOCH_S": str(float(epoch_s)),
                  "WORKER_INFERENCE_TOKENS_PER_DEMAND": str(float(tokens_per_demand))}
+    if r.get("wan_rtt_ms") is not None:  # E-R: the tc tables, the generators' deadlines and the centralised placer
+        workload_env["WAN_RTT_MS"] = extra_env["WAN_RTT_MS"] = f"{r['wan_rtt_ms']:g}"
     # a tuning cell's own value, or the tuned value the row carries (deploy/tuned.yaml, ruling R4)
     if r["parallelism"] is not None:
         extra_env["CBBA_PARALLELISM"] = str(r["parallelism"])

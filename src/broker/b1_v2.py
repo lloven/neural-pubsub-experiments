@@ -533,10 +533,16 @@ def service_table_from_curves(curve_paths: Mapping[str, object], stage_models: M
     return table
 
 
-def rtt_min_from_wan(path) -> dict[frozenset, float]:
-    """deploy/wan.yaml round trips (ms) as the menu's RTT minima in seconds, keyed by domain pair."""
+def rtt_min_from_wan(path, rtt_ms: float | None = None) -> dict[frozenset, float]:
+    """deploy/wan.yaml round trips (ms) as the menu's RTT minima in seconds, keyed by domain pair; ``rtt_ms`` (the
+    run's ``WAN_RTT_MS``, E-R) sets every pair's."""
     pairs = (yaml.safe_load(Path(path).read_text()) or {}).get("pairs") or {}
-    return {frozenset(k.split("-")): v["rtt_ms"] / 1000.0 for k, v in pairs.items()}
+    return {frozenset(k.split("-")): (v["rtt_ms"] if rtt_ms is None else rtt_ms) / 1000.0 for k, v in pairs.items()}
+
+
+def wan_rtt_ms(env: Mapping[str, str] = os.environ) -> float | None:
+    """The run's every-pair round trip (``WAN_RTT_MS``; empty or unset: deploy/wan.yaml's table)."""
+    return float(env["WAN_RTT_MS"]) if env.get("WAN_RTT_MS") else None
 
 
 def placer_from_env(mode: str, env: Mapping[str, str] = os.environ) -> CentralisedPlacer:
@@ -556,7 +562,7 @@ def placer_from_env(mode: str, env: Mapping[str, str] = os.environ) -> Centralis
     # RTT minima: the centre's probes (observe_rtt); wan.yaml only for a pair the centre's host does not cross
     return CentralisedPlacer(
         topo, p_star, float(env.get("EPOCH_S", "2.0")), service_table_from_curves(paths, models, tpd),
-        rtt_min_from_wan(env.get("WAN_FILE", "deploy/wan.yaml")), tpd, mode=mode,
+        rtt_min_from_wan(env.get("WAN_FILE", "deploy/wan.yaml"), wan_rtt_ms(env)), tpd, mode=mode,
         gov0=Flags.from_env(env).gov0,
         light_s_per_demand=float(env.get("WORKER_LIGHT_MS_PER_DEMAND", "100.0")) / 1000.0,
         stale_peer_epochs=int(env.get("STALE_PEER_EPOCHS") or DEFAULT_STALE_PEER_EPOCHS))
