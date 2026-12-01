@@ -143,3 +143,26 @@ def test_fragment_stats_skips_a_clearing_logged_before_the_first_tick(tmp_path):
         f.write(json.dumps({"epoch": 9, "domain": "E1", "t_tick": None, "arrivals": []}) + "\n")
     frag, first = ca.fragment_stats(d)
     assert frag["fragments"] == 0
+
+
+def test_rounds_per_epoch_is_the_logged_consensus_round_count(tmp_path):
+    """E-C's ``rounds_per_epoch``: the mean over measured epochs of CBBA's logged ``control.rounds``, not the count of
+    distinct decision exchanges (tasks, reserve, alive, commit) on the wire."""
+    import json
+
+    from scripts.campaign_analysis import traffic_per_request
+    from src.measurement import traffic
+    from src.measurement.epoch_log import EpochLog, EpochRecord
+
+    (tmp_path / "gen-E1.json").write_text(json.dumps({"t0": 10.0, "warmup": 0.0, "epoch_t0": 10.0, "epoch_s": 1.0}))
+    for dom in ("E1", "E2"):
+        for k, n in ((0, 3), (1, 2)):
+            EpochLog(tmp_path, dom).write(EpochRecord("R", dom, k, 0.0, control={"arm": "cbba", "rounds": n}))
+    log = traffic.TrafficLog(tmp_path, "E1", "cbba", epoch_of=lambda t: int(t), now=lambda: 0.0)
+    for k in (0, 1):
+        for kind in ("/cbba/round", "/v2/reserve", "/v2/alive", "/v2/commit", "/v2/bids"):
+            log._write({"t": 0.0, "epoch": k, "tag": "", "arm": "cbba", "sender": "E1", "receiver": "E2",
+                        "kind": kind, "plane": "control", "dir": "req", "bytes": 1, "fields_top": 1, "fields_leaf": 1,
+                        "req_id": "", "key": "x"})
+    log.close()
+    assert traffic_per_request(tmp_path, 10)["rounds_per_epoch"] == 2.5

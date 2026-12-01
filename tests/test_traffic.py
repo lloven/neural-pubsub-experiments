@@ -217,12 +217,12 @@ def test_traffic_summary_per_epoch_and_per_arm(tmp_path):
     s = traffic_summary(tmp_path)
     e0, e1 = s["epochs"]
     assert e0 == {"arm": "DEP", "epoch": 0, "messages": 4, "bytes": 290, "fields_leaf": 10, "fields_top": 5,
-                  "rounds": 2, "data_messages": 1, "data_bytes": 500, "control_messages_in_domain": 5,
+                  "rounds": 0, "data_messages": 1, "data_bytes": 500, "control_messages_in_domain": 5,
                   "messages_all": 5, "bytes_all": 395}
     assert e1["messages"] == 1 and e1["rounds"] == 0 and e1["bytes"] == 100
     a = s["arms"]["DEP"]
     assert a["epochs"] == 2 and a["messages_mean"] == 2.5 and a["messages_median"] == 2.5
-    assert a["bytes_mean"] == 195.0 and a["rounds_mean"] == 1.0
+    assert a["bytes_mean"] == 195.0 and a["rounds_mean"] == 0.0  # DEP runs no consensus: reserve/commit are no rounds
     assert traffic_summary(tmp_path, k0=1)["arms"]["DEP"]["epochs"] == 1
     # per kind, crossing domains, per epoch (requests counted, request and reply bytes summed)
     assert a["by_kind"]["control /v2/export"] == {"messages": 1.5, "bytes": 155.0}
@@ -230,6 +230,33 @@ def test_traffic_summary_per_epoch_and_per_arm(tmp_path):
     assert "control /v2/submit" not in a["by_kind"]
     assert a["by_kind"]["control /health"] == {"messages": 0.5, "bytes": 52.5}
     assert traffic_summary(tmp_path, exclude_kinds=())["epochs"][0]["messages"] == 5
+
+
+def test_traffic_summary_rounds_are_the_logged_consensus_rounds(tmp_path):
+    """``rounds`` per epoch is the consensus round count each agent logs (CBBA ``control.rounds``, HBA
+    ``control.cbra_steps``), never the count of distinct decision exchanges on the wire (reserve, alive, commit, the
+    hormone round and task posts are no consensus rounds)."""
+    from scripts.analyze_v2 import traffic_summary
+    from src.measurement.epoch_log import EpochLog, EpochRecord
+
+    _gen(tmp_path)
+    for arm, field_ in (("cbba", "rounds"), ("hba", "cbra_steps")):
+        d = tmp_path / arm
+        d.mkdir()
+        _gen(d)
+        for dom in ("E1", "E2"):
+            for k, n in ((0, 3), (1, 0)):
+                EpochLog(d, dom).write(EpochRecord("R", dom, k, 0.0, control={"arm": arm, field_: n}))
+        log = traffic.TrafficLog(d, "E1", arm, epoch_of=lambda t: int(t), now=lambda: 0.0)
+        for kind, key in (("/cbba/round", "1"), ("/hba/round", "h"), ("/v2/reserve", "a"), ("/v2/alive", "a"),
+                          ("/v2/commit", "a"), ("/v2/bids", "t")):
+            log._write({"t": 0.0, "epoch": 0, "tag": "", "arm": arm, "sender": "E1", "receiver": "E2", "kind": kind,
+                        "plane": "control", "dir": "req", "bytes": 1, "fields_top": 1, "fields_leaf": 1,
+                        "req_id": "", "key": key})
+        log.close()
+        s = traffic_summary(d)
+        assert [e["rounds"] for e in s["epochs"]] == [3, 0], arm
+        assert s["arms"][arm]["rounds_mean"] == 1.5
 
 
 def test_traffic_summary_k0_from_the_warmup(tmp_path):

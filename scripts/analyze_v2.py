@@ -160,9 +160,9 @@ def misreport_gain(rows: Iterable[Mapping], n_boot: int = 5000, seed: int = 0) -
 
 # ------------------------------------------------------------------ cross-domain information (12-PLAN section 13 item 2)
 
-#: The control exchanges between an arrival and its decision; each distinct (kind, key) crossing a domain boundary in
-#: an epoch is one round (parallel calls to several hosts are one round). Exports are per epoch, not per decision.
-DECISION_KINDS = ("/v2/bids", "/cbba/round", "/hba/round", "/v2/reserve", "/v2/alive", "/v2/commit", "/v2/submit")
+#: The consensus round count each batched baseline logs per epoch (``EpochRecord.control``): CBBA's rounds
+#: (``CbbaClearing.rounds``), HBA's CBRA steps (``HbaClearing.cbra_steps``). Arms without consensus log neither: 0.
+ROUND_FIELDS = ("rounds", "cbra_steps")
 TRAFFIC_METRICS = ("messages", "bytes", "fields_leaf", "fields_top", "rounds", "data_messages", "data_bytes",
                    "control_messages_in_domain", "messages_all", "bytes_all")
 #: Kinds out of the headline counts: RTT and health probing is network measurement every arm could do (the market
@@ -192,7 +192,8 @@ def traffic_summary(run_dir, k0: int | None = None, k1: int | None = None, *,
 
     Per epoch, over messages whose sender and receiver domains differ and whose kind is not in ``exclude_kinds``:
     ``messages`` (control requests), ``bytes``, ``fields_leaf`` and ``fields_top`` (control requests and replies),
-    ``rounds`` (``DECISION_KINDS``), ``data_messages`` and ``data_bytes`` (worker-to-worker stage hand-offs,
+    ``rounds`` (consensus rounds: the most any domain logs in ``control``, ``ROUND_FIELDS``; the agents run them
+    in lockstep), ``data_messages`` and ``data_bytes`` (worker-to-worker stage hand-offs,
     requests); ``control_messages_in_domain`` counts control requests inside domains too; ``messages_all`` and
     ``bytes_all`` are ``messages`` and ``bytes`` over every kind. Every epoch with a tick line or a message is a
     row (zeros included). Per arm (the manifest's, else the CSV's): the mean and median of each metric over the
@@ -218,9 +219,11 @@ def traffic_summary(run_dir, k0: int | None = None, k1: int | None = None, *,
             rows += list(csv.DictReader(f))
     arm = read_manifest(run_dir).get("arm") or next((r["arm"] for r in rows), "")
     inside = lambda k: k >= k0 and (k1 is None or k <= k1)  # noqa: E731
-    per = {k: dict.fromkeys(TRAFFIC_METRICS, 0) for k in sorted({r.epoch for r in read_run(run_dir)
-                                                                 if r.domain != "exa" and inside(r.epoch)})}
-    rounds: dict[int, set] = defaultdict(set)
+    recs = [r for r in read_run(run_dir) if r.domain != "exa" and inside(r.epoch)]
+    per = {k: dict.fromkeys(TRAFFIC_METRICS, 0) for k in sorted({r.epoch for r in recs})}
+    rounds: dict[int, int] = defaultdict(int)
+    for r in recs:
+        rounds[r.epoch] = max(rounds[r.epoch], *(int(r.control.get(f) or 0) for f in ROUND_FIELDS))
     kinds: dict[str, list] = defaultdict(lambda: [0, 0])  # "plane kind" -> [requests, bytes] crossing domains
     for r in rows:
         k = int(r["epoch"])
@@ -248,9 +251,7 @@ def traffic_summary(run_dir, k0: int | None = None, k1: int | None = None, *,
         e["bytes"] += int(r["bytes"])
         e["fields_leaf"] += int(r["fields_leaf"])
         e["fields_top"] += int(r["fields_top"])
-        if req and r["kind"] in DECISION_KINDS:
-            rounds[k].add((r["kind"], r["key"]))
-    epochs = [{"arm": arm, "epoch": k, **e, "rounds": len(rounds[k])} for k, e in sorted(per.items())]
+    epochs = [{"arm": arm, "epoch": k, **e, "rounds": rounds[k]} for k, e in sorted(per.items())]
     summ = {"epochs": len(epochs), "centre_domain": centre, "exclude_kinds": sorted(excluded)}
     for m in TRAFFIC_METRICS:
         v = [e[m] for e in epochs]

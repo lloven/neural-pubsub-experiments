@@ -586,7 +586,8 @@ def e_b(runs, root: Path, out: Path) -> dict:
 
 def traffic_per_request(run_dir, offered: float) -> dict:
     """Cross-domain control messages and bytes in the measured epochs per offered request
-    (``analyze_v2.traffic_summary``; health probes excluded as there)."""
+    (``analyze_v2.traffic_summary``; health probes excluded as there), and the mean consensus rounds per measured
+    epoch (CBBA's logged ``control.rounds``, HBA's ``control.cbra_steps``; 0 for arms without consensus)."""
     from scripts import analyze_v2 as av
 
     t = av.traffic_summary(run_dir)

@@ -113,6 +113,13 @@ def cbra(r: np.ndarray, adj: np.ndarray, p: HbaParams, rng: np.random.Generator,
          exchange=None) -> tuple[np.ndarray, int]:
     """Algorithm 2 lines 3-4: Algorithm 1 steps while the average consensus error exceeds eps_bar.
 
+    The source (Wu and Schranz, TCC 14(1), p. 84, Algorithm 2) reads: "2 for t <- 1 to T_final do / 3 while
+    ||C-bar|| > eps-bar do / 4 Apply the CBRA strategy in Algorithm 1;", and Sec. IV-C: "The CBRA strategy is
+    implemented in the edge layer until ||C-bar|| is smaller than the threshold eps-bar." The disturbance d_i(t) enters
+    only through (2), r_i(t+1) = r_i(t) + T (d_i(t) + u_i(t)), which Algorithm 1 line 10 applies ("Apply the consensus
+    protocol (54)"). So the error is tested before any step, and once the pools are within eps_bar an iteration takes
+    no step and draws no disturbance: the source defines no pool motion outside the CBRA loop.
+
     Distributed (``me`` and ``exchange``, the broker's ``POST /hba/round``): agent ``me`` owns row ``me``;
     ``exchange(step, row)`` sends it to every agent and returns {agent index: row} of that step (step 0 before
     the first update). Every agent then holds every row, so all take the same stopping decision; with a shared
