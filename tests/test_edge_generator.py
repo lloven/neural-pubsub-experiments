@@ -206,3 +206,20 @@ def test_w5_events_reach_a_live_pipeline_so_the_realised_share_is_f(f):
         else:
             hit += 1
     assert hit / len(seq) == pytest.approx(f, abs=0.02)
+
+
+def test_request_rows_carry_the_offered_request_with_its_true_value_and_deadline():
+    """The replay rebuilds W*(F) offered from the generator log (common to every arm of a seed, EXA included), on
+    the TRUE value and deadline: every request row carries the request's fields and its true value and deadline;
+    under a misreport the row's true and reported values differ."""
+    seq = [r for r in _seq(duration_s=10.0) if r.origin == "E1"][:4]
+    reported, truth = ws.misreport(seq, seed=3, mode="value", fraction=1.0)
+    for s, tr in ((seq, None), (reported, truth)):
+        ft = FakeTime(0.0)
+        post = Poster(ft, lambda body: {"status": "decided", "decision": {"route_id": None}, "t_admit": None})
+        rows = ft.run(eg.run_edge("E1", s, post, t0=0.0, now=ft.now, sleep=ft.sleep, truth=tr))
+        for row, r in zip(rows, seq):
+            assert (row["agent_id"], row["template"], row["origin"], row["sovereign"]) == (
+                r.agent_id, r.template, r.origin, r.sovereign)
+            assert (row["true_value"], row["true_deadline_ms"]) == (r.value, r.deadline_ms)
+    assert all(row["reported_value"] == pytest.approx(1.5 * row["true_value"]) for row in rows)

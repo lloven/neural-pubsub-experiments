@@ -462,6 +462,87 @@ def test_w_f_offered_is_on_c_v_not_the_tick_residual(tmp_path):
     assert totals["w_f_offered_brackets"] == 0
 
 
+def write_gen(run_dir, arrivals, true_scale=1.0):
+    """The two generators' records of a ``logged_run`` (epoch clock t0 1000 s, 2 s epochs): one request row per
+    offered request at its arrival time, its true value ``true_scale`` x the value the brokers logged."""
+    import json
+
+    for o in ("E1", "E2"):
+        (run_dir / f"gen-{o}.json").write_text(json.dumps({"origin": o, "t0": 1000.0, "warmup": 0.0,
+                                                           "epoch_t0": 1000.0, "epoch_s": 2.0}))
+        (run_dir / f"gen-{o}.jsonl").write_text("".join(json.dumps(
+            {"kind": "request", "req_id": a.req_id, "agent_id": a.agent_id, "template": a.template, "origin": o,
+             "sovereign": a.sovereign, "t_offered": a.t_arrival, "true_value": true_scale * a.value,
+             "reported_value": a.value, "true_deadline_ms": a.deadline_ms, "reported_deadline_ms": a.deadline_ms})
+            + "\n" for a in arrivals if a.origin == o))
+
+
+def _logged_arrivals(run_dir):
+    return [a for e in replay.load_epochs(run_dir) for h in e.hosts.values() for a in h.arrivals]
+
+
+def test_w_f_offered_is_common_to_two_arms_of_a_seed_with_a_silent_domain(tmp_path):
+    """W*(F) offered is one optimum per seed: built from the generator log (the offered requests, whichever arm
+    logged them), menus over every topology domain and capacity C_v, so a domain silent for an epoch (a skipped
+    tick, a killed broker) in one arm's run leaves it unchanged. E-E broker_kill seed 101 had B1 7,787.6 against
+    DEPR 13,720.5 when the menus were built over the domains that ticked."""
+    import json
+
+    for arm, flags in (("dep", Flags()), ("depr", Flags(allocator="posted_random_fit"))):
+        logged_run(tmp_path / arm, cap=CAP, epochs=4, seed=5, flags=flags)
+    arrivals = _logged_arrivals(tmp_path / "dep")
+    p = tmp_path / "depr" / "epochs-E2.jsonl"
+    lines = [json.loads(x) for x in p.read_text().splitlines()]
+    p.write_text("".join(json.dumps(r) + "\n" for r in lines if r["epoch"] != 2))  # E2 silent in epoch 2
+    tot = {}
+    for arm in ("dep", "depr"):
+        write_gen(tmp_path / arm, arrivals)
+        _, tot[arm] = replay.replay_run(tmp_path / arm, tokens_per_demand=TPD, topology=TOPO)
+    assert tot["dep"]["w_f_offered_by_epoch"] == pytest.approx(tot["depr"]["w_f_offered_by_epoch"])
+    assert sorted(tot["dep"]["w_f_offered_by_epoch"]) == [0, 1, 2, 3]
+    assert tot["dep"]["w_f_offered"] == pytest.approx(tot["depr"]["w_f_offered"]) and tot["dep"]["w_f_offered"] > 0
+    # Without the generator log (the logged arrivals over the domains that ticked) the silent epoch differs.
+    for arm in ("dep", "depr"):
+        for g in (tmp_path / arm).glob("gen-*"):
+            g.unlink()
+    old = {arm: replay.replay_run(tmp_path / arm, tokens_per_demand=TPD, topology=TOPO)[1]["w_f_offered"]
+           for arm in ("dep", "depr")}
+    assert old["depr"] < old["dep"] - 1e-6
+
+
+def test_w_f_offered_uses_the_true_values_of_the_generator_log(tmp_path):
+    """E-M: the brokers log the reported values; W*(F) offered is the optimum with the TRUE values (here twice the
+    reported ones, so the optimum doubles)."""
+    logged_run(tmp_path, cap=CAP, epochs=2, seed=5)
+    arrivals = _logged_arrivals(tmp_path)
+    write_gen(tmp_path, arrivals)
+    _, truthful = replay.replay_run(tmp_path, tokens_per_demand=TPD, topology=TOPO)
+    write_gen(tmp_path, arrivals, true_scale=2.0)
+    _, doubled = replay.replay_run(tmp_path, tokens_per_demand=TPD, topology=TOPO)
+    assert doubled["w_f_offered"] == pytest.approx(2.0 * truthful["w_f_offered"]) and truthful["w_f_offered"] > 0
+
+
+def test_every_bracketed_epoch_carries_its_milp_gap(tmp_path, monkeypatch):
+    """A W*(F) solve that hits the time cap returns the LP bound; the epoch then carries the gap between that bound
+    and the best integral solution found (the empty allocation at worst), so a share is bounded both ways."""
+    real = replay.milp
+
+    def capped(c, *, integrality, **kw):
+        out = real(c, integrality=integrality, **kw)
+        if integrality.any():  # the integral program "times out" with its optimum as the incumbent
+            return dataclasses.replace(out, status=1) if dataclasses.is_dataclass(out) else type(out)(
+                {**out, "status": 1})
+        return out
+
+    monkeypatch.setattr(replay, "milp", capped)
+    logged_run(tmp_path, cap=CAP, epochs=2, seed=5)
+    results, totals = replay.replay_run(tmp_path, tokens_per_demand=TPD, topology=TOPO)
+    assert results and all(r.w_f_bracket and r.w_f_offered_bracket for r in results)
+    for r in results:
+        assert r.w_f_gap is not None and r.w_f_gap >= -1e-9 and r.w_f_offered_gap is not None
+    assert totals["w_f_offered_gap"] == pytest.approx(sum(r.w_f_offered_gap for r in results))
+
+
 # ---------------------------------------------------------------- W_post on the run's own posted rule
 
 

@@ -41,11 +41,20 @@ the epoch's leaf family laminar and the LP vertex integral; V-6 per-block
 admissions within the count, the admitted mix packs on the tick residuals,
 logged counts within the exact count.
 
-W*(F) offered (``w_f_offered``, outside the identity): W*(F) on the same logged arrivals at their offered
-deadline (``deadline_orig_ms`` when logged, else ``deadline_ms``), menus rebuilt on the tick estimates (as
-SL2's) over the domains that ticked, on the full capacity C_v. A batched arm (EXA, CBBA, HBA) logs the deadline
-left at its clearing and builds its menus on it, and every arm's residual carries its own in-flight load, so
-W*(F) is not a common benchmark across arms; W*(F) offered is.
+W*(F) offered (``w_f_offered``, outside the identity): one optimum per seed, common to every arm. With the
+generators' logs (``gen-*.jsonl`` request rows carrying the request), its instance per epoch is the requests
+OFFERED in that epoch (by offer time on the epoch clock), at their TRUE value and deadline (E-M logs the reported
+ones at the brokers), whichever arm logged them (EXA logs its bids at the clearing epoch, a dead broker none);
+menus are rebuilt on the default (federated, governed) menu over every domain of the run, a domain silent in the
+epoch taking its nearest line's estimates; capacity is the full C_v. Totals carry ``w_f_offered_by_epoch``, every
+offered epoch included. Without request rows (older runs, in-process fixtures): the epoch's logged arrivals at their
+offered deadline (``deadline_orig_ms`` when logged, else ``deadline_ms``) over the domains that ticked. A W5
+fragment arises at run time and keeps its logged menu. A batched arm (EXA, CBBA, HBA) logs the deadline left at
+its clearing and builds its menus on it, and every arm's residual carries its own in-flight load, so W*(F) is not
+a common benchmark across arms; W*(F) offered is.
+
+A W*(F) solve that hits the time cap returns the LP bound (a bracket) and logs ``w_f_gap`` / ``w_f_offered_gap``:
+the LP bound minus the best integral solution found (the empty allocation at worst).
 
 SL2 (12-PLAN ruling 3): an SL2 epoch (stage items, no counts) replays W*(F) only, on the route-level menus
 rebuilt from the logged arrivals on the tick snapshot (the region every arm is measured against), and the
@@ -176,7 +185,8 @@ def route_recipes(route: Route, arrival: Arrival, tpd: float) -> dict[str, Count
 
 def w_star_f(arrivals: Sequence[Arrival], hosts: Mapping[str, EpochRecord], tpd: float,
              fixed: Mapping[str, str | None] | None = None, time_limit_s: float | None = None):
-    """(value, bracket, solve_s); value None if ``fixed`` (req_id -> route_id) does not pack."""
+    """(value, bracket, solve_s, gap); value None if ``fixed`` (req_id -> route_id) does not pack. A time cap returns
+    the LP bound (bracket True) and its gap to the best integral solution found; gap is None otherwise."""
     cols = [(a, route_of(m)) for a in arrivals for m in a.menu if all(b[0] in hosts for b in m.blocks)]
     vms = [(d, v) for d in sorted(hosts) for v in sorted(hosts[d].capacity_s)]
     vm_row = {dv: i for i, dv in enumerate(vms)}
@@ -205,29 +215,32 @@ def w_star_f(arrivals: Sequence[Arrival], hosts: Mapping[str, EpochRecord], tpd:
             lo[j] = hi[j] = float(fixed.get(a.req_id) == "/".join(r.key))
         if any(rid is not None and not any(a.req_id == q and "/".join(r.key) == rid for a, r in cols)
                for q, rid in fixed.items()):
-            return None, False, 0.0
+            return None, False, 0.0, None
     c = np.concatenate([-np.array([a.value for a, _ in cols]), np.zeros(ny)])
     cons = [LinearConstraint(A_req, -np.inf, 1.0), LinearConstraint(A_link, 0.0, 0.0),
             LinearConstraint(A_vm, -np.inf, res_v)]
     if nx == 0:
-        return 0.0, False, 0.0
+        return 0.0, False, 0.0, None
     t0 = time.perf_counter()
     opts = {} if time_limit_s is None else {"time_limit": time_limit_s}
     out = milp(c, constraints=cons, integrality=np.ones(nx + ny), bounds=Bounds(lo, hi), options=opts)
     if out.status == 0:
-        return -float(out.fun), False, time.perf_counter() - t0
+        return -float(out.fun), False, time.perf_counter() - t0, None
     if out.status == 2:
-        return None, False, time.perf_counter() - t0
+        return None, False, time.perf_counter() - t0, None
     if out.status == 1:  # time cap: the LP relaxation bounds W*(F) from above
         lp = milp(c, constraints=cons, integrality=np.zeros(nx + ny), bounds=Bounds(lo, hi))
-        return -float(lp.fun), True, time.perf_counter() - t0
+        best = 0.0 if out.fun is None or fixed is not None else -float(out.fun)  # the empty allocation is feasible
+        return -float(lp.fun), True, time.perf_counter() - t0, -float(lp.fun) - best
     raise RuntimeError(f"W*(F) milp failed: {out.message}")
 
 
-def offered_arrivals(ep: Epoch, arrivals: Sequence[Arrival], tpd: float, topology) -> list[Arrival]:
-    """The arrivals at their offered deadline, menus rebuilt on the tick estimates over the domains that ticked
-    (as ``replay_sl2_epoch``). A fragment keeps its logged menu (its one route is its parent's)."""
-    flags = Flags.from_env(next(iter(ep.hosts.values())).flags)
+def offered_arrivals(ep: Epoch, arrivals: Sequence[Arrival], tpd: float, topology, flags: Flags | None = None
+                     ) -> list[Arrival]:
+    """The arrivals at their offered deadline, menus rebuilt on the tick estimates over the domains with a line
+    (as ``replay_sl2_epoch``), on ``flags``' menu (default: the run's). A fragment keeps its logged menu (its one
+    route is its parent's)."""
+    flags = flags or Flags.from_env(next(iter(ep.hosts.values())).flags)
     view = _view(ep, {}, tpd)
     ticked = set(ep.hosts)  # a domain that skipped this tick has no line and no capacity in the epoch
     out = []
@@ -242,11 +255,53 @@ def offered_arrivals(ep: Epoch, arrivals: Sequence[Arrival], tpd: float, topolog
 
 
 def w_star_f_offered(ep: Epoch, arrivals: Sequence[Arrival], tpd: float, topology,
-                     time_limit_s: float | None = None) -> tuple[float, bool]:
-    """(W*(F) offered, bracket): W*(F) on the offered-deadline menus and the full capacity C_v."""
+                     time_limit_s: float | None = None, flags: Flags | None = None) -> tuple[float, bool, float | None]:
+    """(W*(F) offered, bracket, gap): W*(F) on the offered-deadline menus and the full capacity C_v."""
     full = {d: dataclasses.replace(h, residuals_s=dict(h.capacity_s)) for d, h in ep.hosts.items()}
-    wf, bracket, _ = w_star_f(offered_arrivals(ep, arrivals, tpd, topology), full, tpd, time_limit_s=time_limit_s)
-    return wf, bracket
+    wf, bracket, _, gap = w_star_f(offered_arrivals(ep, arrivals, tpd, topology, flags), full, tpd,
+                                   time_limit_s=time_limit_s)
+    return wf, bracket, gap
+
+
+def offered_log(run_dir) -> dict[int, list[Arrival]] | None:
+    """Epoch -> the requests offered in it, from the generators' request rows: offer time on the epoch clock, the
+    TRUE value and deadline, no menu. None if a generator log is missing or predates the request fields."""
+    run_dir = Path(run_dir)
+    gens = [json.loads(p.read_text()) for p in sorted(run_dir.glob("gen-*.json"))]
+    rows = [r for p in sorted(run_dir.glob("gen-*.jsonl")) for r in map(json.loads, p.read_text().splitlines())
+            if r.get("kind") == "request"]
+    if not gens or not rows or any("template" not in r or "true_value" not in r for r in rows):
+        return None
+    t0, dt = gens[0]["epoch_t0"], gens[0]["epoch_s"]
+    out: dict[int, list[Arrival]] = defaultdict(list)
+    for r in rows:
+        out[math.floor((r["t_offered"] - t0) / dt + 1e-9)].append(Arrival(
+            r["req_id"], r["agent_id"], r["template"], r["origin"], r["true_value"], r["true_deadline_ms"],
+            r["sovereign"], [], t_arrival=r["t_offered"]))
+    return dict(out)
+
+
+def common_offered(epochs: Sequence[Epoch], offered: Mapping[int, list[Arrival]], tpd: float, topology,
+                   time_limit_s: float | None = None) -> dict[int, tuple[float, bool, float | None]]:
+    """Epoch -> (W*(F) offered, bracket, gap) on the offered requests (``offered_log``) plus the W5 fragments the
+    run logged in the epoch, over every domain with a line in the run: a domain silent in the epoch takes its
+    nearest line (the last before, else the first after), so the instance is common to every arm of a seed."""
+    lines: dict[str, list[tuple[int, EpochRecord]]] = defaultdict(list)
+    for e in epochs:
+        for d, h in e.hosts.items():
+            lines[d].append((e.epoch, h))
+    by = {e.epoch: e for e in epochs}
+    out = {}
+    for k in sorted(offered):
+        hosts = {d: (by[k].hosts[d] if k in by and d in by[k].hosts
+                     else next((h for j, h in reversed(ls) if j <= k), ls[0][1])) for d, ls in lines.items()}
+        ep = Epoch(k, hosts)
+        frags = {}
+        if k in by:
+            for line in (*by[k].hosts.values(), *by[k].clearings):
+                frags.update({a.req_id: a for a in line.arrivals if a.stages is not None or a.parent_id is not None})
+        out[k] = w_star_f_offered(ep, [*offered[k], *frags.values()], tpd, topology, time_limit_s, Flags())
+    return out
 
 
 # ---------------------------------------------------------------- W*(P)
@@ -393,6 +448,8 @@ class EpochResult:
     outside_proved_region: bool = False  # SL2: W*(P) and the terms below are None (not applicable)
     w_f_offered: float | None = None  # W*(F) at the offered deadline on C_v (outside the identity)
     w_f_offered_bracket: bool = False
+    w_f_gap: float | None = None  # bracketed W*(F): LP bound minus the best integral solution found
+    w_f_offered_gap: float | None = None
     w_post_seen: float | None = None  # the posted rule choosing on the counts the run's ingress saw (room_seen)
 
     exposure = property(lambda s: _minus(s.w_f, s.w_p))
@@ -419,7 +476,8 @@ def is_central(ep: Epoch) -> bool:
     return central_arm(ep) is not None
 
 
-def replay_central_epoch(ep: Epoch, tpd: float, time_limit_s: float | None = None, topology=None) -> EpochResult:
+def replay_central_epoch(ep: Epoch, tpd: float, time_limit_s: float | None = None, topology=None,
+                         offered: bool = True) -> EpochResult:
     arm = central_arm(ep)
     arrivals = [a for h in ep.hosts.values() for a in h.arrivals]
     value = {a.req_id: a.value for a in arrivals}
@@ -427,10 +485,11 @@ def replay_central_epoch(ep: Epoch, tpd: float, time_limit_s: float | None = Non
     wdep = sum(value[r] for r in admitted)
     if arm == "b1_continuous":  # within-epoch reuse: never measured against the per-epoch W*(F)
         return EpochResult(ep.epoch, arm, None, None, None, None, wdep, True)
-    wf, bracket, solve_s = w_star_f(arrivals, ep.hosts, tpd, time_limit_s=time_limit_s)
-    res = EpochResult(ep.epoch, arm, wf, None, None, None, wdep, True, bracket, solve_s)
-    res.w_f_offered, res.w_f_offered_bracket = w_star_f_offered(ep, arrivals, tpd, topology or load_topology(TOPOLOGY),
-                                                                time_limit_s)
+    wf, bracket, solve_s, gap = w_star_f(arrivals, ep.hosts, tpd, time_limit_s=time_limit_s)
+    res = EpochResult(ep.epoch, arm, wf, None, None, None, wdep, True, bracket, solve_s, w_f_gap=gap)
+    if offered:
+        res.w_f_offered, res.w_f_offered_bracket, res.w_f_offered_gap = w_star_f_offered(
+            ep, arrivals, tpd, topology or load_topology(TOPOLOGY), time_limit_s)
     if wdep > wf + TOL:
         res.failures.append(f"V-1 W_dep {wdep:.6g} > W*(F) {wf:.6g}")
     menus = {(a.req_id, m.route_id) for a in arrivals for m in a.menu}
@@ -446,7 +505,8 @@ def is_sl2(ep: Epoch) -> bool:
     return any(h.outside_proved_region for h in ep.hosts.values())
 
 
-def replay_sl2_epoch(ep: Epoch, tpd: float, topology, time_limit_s: float | None = None) -> EpochResult:
+def replay_sl2_epoch(ep: Epoch, tpd: float, topology, time_limit_s: float | None = None,
+                     offered: bool = True) -> EpochResult:
     """W*(F) on the route-level menus of the logged arrivals (deadline-feasible on the tick snapshot) and W_SL2."""
     flags = Flags.from_env(next(iter(ep.hosts.values())).flags)
     view = _view(ep, {}, tpd)  # ponytail: default light/device s per demand, as the deployment's defaults
@@ -457,9 +517,12 @@ def replay_sl2_epoch(ep: Epoch, tpd: float, topology, time_limit_s: float | None
                 for a in logged]
     value = {a.req_id: a.value for a in arrivals}
     wdep = sum(value[d.req_id] for h in ep.hosts.values() for d in h.decisions if d.route_id is not None)
-    wf, bracket, solve_s = w_star_f(arrivals, ep.hosts, tpd, time_limit_s=time_limit_s)
-    res = EpochResult(ep.epoch, "SL2", wf, None, None, None, wdep, True, bracket, solve_s, outside_proved_region=True)
-    res.w_f_offered, res.w_f_offered_bracket = w_star_f_offered(ep, logged, tpd, topology, time_limit_s)
+    wf, bracket, solve_s, gap = w_star_f(arrivals, ep.hosts, tpd, time_limit_s=time_limit_s)
+    res = EpochResult(ep.epoch, "SL2", wf, None, None, None, wdep, True, bracket, solve_s, outside_proved_region=True,
+                      w_f_gap=gap)
+    if offered:
+        res.w_f_offered, res.w_f_offered_bracket, res.w_f_offered_gap = w_star_f_offered(ep, logged, tpd, topology,
+                                                                                         time_limit_s)
     return res
 
 
@@ -472,12 +535,14 @@ def bids_and_counts(ep: Epoch) -> tuple[list[Arrival], dict]:
     return arrivals, {b: (n if d in ready else 0) for d, h in ep.hosts.items() for b, n in h.export.items()}
 
 
-def replay_epoch(ep: Epoch, tpd: float, time_limit_s: float | None = None, topology=None) -> EpochResult:
+def replay_epoch(ep: Epoch, tpd: float, time_limit_s: float | None = None, topology=None,
+                 offered: bool = True) -> EpochResult:
+    """``offered`` False: W*(F) offered is left to the caller (``replay_run``'s common instance)."""
     topology = topology or load_topology(TOPOLOGY)
     if is_sl2(ep):
-        return replay_sl2_epoch(ep, tpd, topology, time_limit_s)
+        return replay_sl2_epoch(ep, tpd, topology, time_limit_s, offered)
     if is_central(ep):
-        return replay_central_epoch(ep, tpd, time_limit_s, topology)
+        return replay_central_epoch(ep, tpd, time_limit_s, topology, offered)
     line = ep.exa
     arrivals, counts = bids_and_counts(ep)
     decisions = list(line.decisions) if line else [d for h in ep.hosts.values() for d in h.decisions]
@@ -486,15 +551,17 @@ def replay_epoch(ep: Epoch, tpd: float, time_limit_s: float | None = None, topol
     value = {a.req_id: a.value for a in arrivals}
     admitted = {d.req_id: d.route_id for d in decisions if d.route_id is not None}
 
-    wf, bracket, solve_s = w_star_f(arrivals, ep.hosts, tpd, time_limit_s=time_limit_s)
+    wf, bracket, solve_s, gap = w_star_f(arrivals, ep.hosts, tpd, time_limit_s=time_limit_s)
     bids = _bids(arrivals)
     alloc = exact.solve_welfare(bids, counts)
     wp, wpx = alloc.welfare, exact.solve_welfare(bids, counts_x).welfare
     wdep = sum(value[r] for r in admitted)
     wpost = wdep if line else w_post(ep, arrivals, counts, tpd)[0]
     res = EpochResult(ep.epoch, "EXA" if line else "DEP", wf, wp, wpx, wpost, wdep,
-                      all(f for h in ep.hosts.values() for f in h.export_exact.values()), bracket, solve_s)
-    res.w_f_offered, res.w_f_offered_bracket = w_star_f_offered(ep, arrivals, tpd, topology, time_limit_s)
+                      all(f for h in ep.hosts.values() for f in h.export_exact.values()), bracket, solve_s, w_f_gap=gap)
+    if offered:
+        res.w_f_offered, res.w_f_offered_bracket, res.w_f_offered_gap = w_star_f_offered(ep, arrivals, tpd, topology,
+                                                                                         time_limit_s)
     seen_won = set(admitted) if line else w_post(ep, arrivals, counts, tpd, room_seen(ep))[1]
     res.w_post_seen = sum(value[r] for r in seen_won)
     age = {d.req_id: d.price_age_ms for d in decisions}
@@ -551,7 +618,7 @@ def replay_epoch(ep: Epoch, tpd: float, time_limit_s: float | None = None, topol
     return res
 
 
-SUMMED = ("w_f", "w_f_offered", "w_p", "w_p_exact", "w_post", "w_dep", "exposure", "inner", "certification", "rule",
+SUMMED = ("w_f", "w_f_offered", "w_f_gap", "w_f_offered_gap", "w_p", "w_p_exact", "w_post", "w_dep", "exposure", "inner", "certification", "rule",
           "staleness", "w_post_seen", "stale_counts", "stale_prices")
 
 
@@ -568,14 +635,24 @@ def replay_run(run_dir, tokens_per_demand: float | None = None, time_limit_s: fl
         raise ValueError(f"{run_dir}: no tokens_per_demand in the run manifest and none given")
     epochs = load_epochs(run_dir)
     topology = topology or load_topology(TOPOLOGY)
-    results = [replay_epoch(ep, tpd, time_limit_s, topology) for ep in epochs]
+    offered = offered_log(run_dir)
+    results = [replay_epoch(ep, tpd, time_limit_s, topology, offered=offered is None) for ep in epochs]
     totals = {k: sum(x for r in results if (x := getattr(r, k)) is not None) for k in SUMMED}
+    if offered is not None:  # one instance per seed, every offered epoch (lines or none)
+        common = common_offered(epochs, offered, tpd, topology, time_limit_s)
+        for r in results:
+            if r.epoch in common:
+                r.w_f_offered, r.w_f_offered_bracket, r.w_f_offered_gap = common[r.epoch]
+        totals.update(w_f_offered=sum(w for w, _, _ in common.values()),
+                      w_f_offered_gap=sum(g for _, _, g in common.values() if g is not None))
+        totals["w_f_offered_by_epoch"] = {k: w for k, (w, _, _) in common.items()}
     sl2 = any(r.outside_proved_region for r in results)
     central = {r.arm for r in results} & set(CENTRAL_ARMS)
     if sl2 or central:  # no counts: W*(P) and every term measured against it are not applicable
-        totals.update({k: "n/a" for k in SUMMED if k not in ("w_f", "w_f_offered", "w_dep")})
+        totals.update({k: "n/a" for k in SUMMED if k not in ("w_f", "w_f_offered", "w_f_gap", "w_f_offered_gap",
+                                                              "w_dep")})
     if "b1_continuous" in central:  # realised welfare only
-        totals["w_f"] = totals["w_f_offered"] = "n/a"
+        totals["w_f"] = totals["w_f_offered"] = totals["w_f_gap"] = totals["w_f_offered_gap"] = "n/a"
     totals.update(outside_proved_region=sl2, w_f_minus_w_dep="n/a" if totals["w_f"] == "n/a"
                   else totals["w_f"] - totals["w_dep"])
     by_age: dict[str, float] = defaultdict(float)
@@ -588,7 +665,8 @@ def replay_run(run_dir, tokens_per_demand: float | None = None, time_limit_s: fl
         epochs=len(results), epochs_failed=sum(bool(r.failures) for r in results),
         gate_failures=dict(Counter(f.split()[0] for r in results for f in r.failures)),
         fallback_epochs=sum(not r.export_exact for r in results), w_f_brackets=sum(r.w_f_bracket for r in results),
-        w_f_offered_brackets=sum(r.w_f_offered_bracket for r in results),
+        w_f_offered_brackets=(sum(b for _, b, _ in common.values()) if offered is not None
+                              else sum(r.w_f_offered_bracket for r in results)),
         w_f_solve_s_median=statistics.median([r.w_f_solve_s for r in results]) if results else 0.0)
     if hindsight_k:
         from scripts.replay import hindsight as hs

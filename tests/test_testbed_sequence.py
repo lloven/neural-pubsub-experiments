@@ -654,6 +654,30 @@ def test_gate_welfare_carries_w_f_offered_over_the_measured_epochs():
     assert ts.run_welfare([r(1, w_f_offered=None)], k0=1)["w_f_offered"] is None
 
 
+def test_w_delivered_uses_the_true_value_and_deadline_of_the_generator_log(tmp_path):
+    """E-M: the brokers log the reported value and deadline; W_delivered counts the TRUE value of a request
+    completed within its TRUE deadline (the generator's ``true_value`` / ``true_deadline_ms``)."""
+    from src.measurement.epoch_log import Arrival, EpochLog, EpochRecord
+
+    (tmp_path / "gen-E1.jsonl").write_text("\n".join(json.dumps(
+        {"kind": "request", "req_id": q, "t_offered": 10.0, "true_value": tv, "true_deadline_ms": td})
+        for q, tv, td in (("inflated", 2.0, 1000.0), ("urgent", 4.0, 1000.0))) + "\n")
+    done = [{"event": "complete", "req_id": q, "success": True, "t": 10.8} for q in ("inflated", "urgent")]
+    EpochLog(tmp_path, "E1").write(EpochRecord("t", "E1", 5, 10.0, segments=done, arrivals=[
+        Arrival("inflated", "inflated", "cqi_chain", "E1", 3.0, 1000.0, False, []),  # value x 1.5 reported
+        Arrival("urgent", "urgent", "cqi_chain", "E1", 4.0, 750.0, False, [])]))  # deadline x 0.75 reported
+    o = ts._run_outcomes(tmp_path, t_measure=0.0)
+    assert o["completed"] == 2 and o["w_delivered"] == pytest.approx(6.0)
+
+
+def test_gate_welfare_takes_w_f_offered_from_every_offered_epoch_when_the_replay_has_them():
+    """With the generator log the replay's W*(F) offered covers every offered epoch, those without a line too (a
+    killed centre): the run's welfare sums that per-epoch map over the measured epochs."""
+    r = lambda k: SimpleNamespace(epoch=k, **{x: 1.0 for x in ts.WELFARE})
+    w = ts.run_welfare([r(0), r(1)], k0=1, offered_by_epoch={0: 99.0, 1: 5.0, 2: 7.0})
+    assert w["w_f_offered"] == pytest.approx(12.0) and w["w_dep"] == pytest.approx(1.0)
+
+
 def test_rebase_rows_must_be_tuned_evaluation_rows_at_the_drivers_delta():
     rows = mx.build_rebase(delta=1.5)
     with pytest.raises(SystemExit, match="tuned"):

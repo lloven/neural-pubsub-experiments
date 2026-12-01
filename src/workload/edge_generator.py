@@ -68,14 +68,17 @@ class W5Events:
 async def run_edge(origin: str, requests, post: Post, *, t0: float, now=time.time,
                    sleep=asyncio.sleep, truth=None) -> list[dict]:
     """Post *origin*'s requests at ``t0 + r.t`` (one task each, so a slow reply delays no arrival) and their
-    W5 events; returns one log row per request and per fired event, in request order. ``truth``
-    (``schedules.misreport``) adds each request's true and reported value and deadline to its row."""
+    W5 events; returns one log row per request and per fired event, in request order. A request row carries the
+    request (agent, template, origin, sovereignty) and its true value and deadline, from which the replay rebuilds
+    W*(F) offered; ``truth`` (``schedules.misreport``: *requests* are then the reported ones) supplies the true and
+    reported value and deadline."""
     w5 = W5Events(post, now=now, sleep=sleep)
 
     async def one(r: ws.OfferedRequest) -> list[dict]:
         await sleep(max(0.0, t0 + r.t - now()))
         row = {"kind": "request", "req_id": r.req_id, "t_sent": now(), "t_offered": t0 + r.t,
-               **(truth or {}).get(r.req_id, {})}
+               "agent_id": r.agent_id, "template": r.template, "origin": r.origin, "sovereign": r.sovereign,
+               "true_value": r.value, "true_deadline_ms": r.deadline_ms, **(truth or {}).get(r.req_id, {})}
         try:
             reply = await post({"request": enc_request(r), "wait": True})
         except Exception as exc:  # noqa: BLE001 - a failed post is a logged outcome, not a generator crash

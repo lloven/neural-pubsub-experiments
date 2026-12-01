@@ -256,6 +256,9 @@ def _run_outcomes(run_dir, t_measure: float) -> dict:
         values.update({a.req_id: a.value for a in rec.arrivals})
         done.update({e["req_id"]: (bool(e["success"]), float(e["t"])) for e in rec.segments
                      if e.get("event") == "complete"})
+    # E-M: the brokers log the reported value and deadline; the generator logs the true ones
+    values.update({r["req_id"]: r["true_value"] for r in reqs if "true_value" in r})
+    deadlines.update({r["req_id"]: r["true_deadline_ms"] for r in reqs if "true_deadline_ms" in r})
     return outcomes(reqs, deadlines, done, t_measure, values)
 
 
@@ -367,12 +370,15 @@ def non_vacuity(row, rep, recs, *, arm, rho, expected_epochs, edges, r5=None) ->
 WELFARE = ("w_f", "w_f_offered", "w_dep", "exposure", "rule", "staleness", "stale_counts", "stale_prices")
 
 
-def run_welfare(results, k0: int) -> dict:
-    """The replay's welfare terms summed over the measured epochs; None where an epoch has none (not applicable)."""
+def run_welfare(results, k0: int, offered_by_epoch=None) -> dict:
+    """The replay's welfare terms summed over the measured epochs; None where an epoch has none (not applicable).
+    ``offered_by_epoch`` (the replay's ``w_f_offered_by_epoch``, every offered epoch) supplies W*(F) offered."""
     out = {}
     for k in WELFARE:
         xs = [getattr(r, k) for r in results if r.epoch >= k0]
         out[k] = sum(xs) if xs and None not in xs else None
+    if offered_by_epoch is not None:
+        out["w_f_offered"] = sum(w for k, w in offered_by_epoch.items() if int(k) >= k0)
     return out
 
 
@@ -431,7 +437,7 @@ def gate_run(run_dir) -> dict:
     stalls = [w for v in rep.values() if isinstance(v, dict) for w in v.get("warnings", [])]
     k0 = row["k0"]
     run_out = _run_outcomes(run_dir, t_measure)
-    welfare = {**run_welfare(results, k0), "w_delivered": run_out.pop("w_delivered")}
+    welfare = {**run_welfare(results, k0, totals.get("w_f_offered_by_epoch")), "w_delivered": run_out.pop("w_delivered")}
     out = {"run_id": man.get("run_id", run_dir.name), "arm": arm, "seed": man.get("seed"), "status": man.get("status"),
            "minutes": (man["t_end"] - man["t_start"]) / 60 if "t_end" in man else None,
            "tokens_per_demand": man.get("tokens_per_demand"), "epoch_s": man["epoch_s"], "replay_s": replay_s,
