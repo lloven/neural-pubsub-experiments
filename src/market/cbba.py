@@ -40,7 +40,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from typing import Callable, Hashable, Sequence
 
-from src.market.allocators import EpochView
+from src.market.allocators import EpochView, empty_menu_reason
 from src.market.defaults import DEFAULT_MAX_ROUNDS
 from src.market.routes import TEMPLATES, Route, Topology, admissible_routes, tier_segments
 from src.measurement.epoch_log import Decision
@@ -282,6 +282,6 @@ class CbbaAllocator:
         if self.menu(view, request):
             return "capacity"
         if _is_fragment(request):
-            return "deadline"
-        uncapped = view.menu(request, admissible_routes(request, self.topology, gov0=True, fed0=self.fed0))
-        return "sovereignty" if uncapped else "deadline"
+            return empty_menu_reason(view, request, [request.route])
+        full = admissible_routes(request, self.topology, gov0=True, fed0=self.fed0)
+        return "residency" if view.menu(request, full) else empty_menu_reason(view, request, full)

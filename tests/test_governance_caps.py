@@ -21,7 +21,7 @@ def test_centralised_arm_refuses_violation(mode):
     while p.place(f"fill{i}", dag, request(origin="E2", sovereign=True))[1] is None:
         i += 1
     plan, why = p.place("tagged", dag, request(origin="E2", sovereign=True))
-    assert plan is None and why == "sovereignty", "vm1 had room: the cap, not capacity, refused it"
+    assert plan is None and why == "residency", "vm1 had room: the cap, not capacity, refused it"
     plan, why = p.place("untagged", dag, request(origin="E2"))
     assert why is None and {plan[s] for s in edge} == {"vm1"}
     gov0 = placer(mode, gov0=True, p_star={"vm1": 50, "vm2": 1, "vm3": 50, "vm4": 50})

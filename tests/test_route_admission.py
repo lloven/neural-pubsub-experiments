@@ -9,6 +9,7 @@ stage gets its VM when it enters O_v.
 from collections import defaultdict
 from pathlib import Path
 
+import dataclasses
 import pytest
 
 from src.broker import admission as adm
@@ -182,7 +183,10 @@ def test_reject_reasons_recorded():
     reasons["priced_out"] = hosts["E1"].admit(offered("p", value=0.0), view, hosts)[1]
     reasons["deadline"] = hosts["E1"].admit(offered("d", deadline_ms=1.0), view, hosts)[1]
     # Sovereign from E2: its own edge has no room, E1 has; the cap removed the only feasible route.
-    reasons["sovereignty"] = hosts["E2"].admit(offered("s", origin="E2", sovereign=True), view, hosts)[1]
+    reasons["residency"] = hosts["E2"].admit(offered("s", origin="E2", sovereign=True), view, hosts)[1]
+    # Every route of E1's cloud-bound request crosses C; C silent past the stale-peer rule empties the menu.
+    stale = dataclasses.replace(view, excluded=frozenset({"C"}))
+    reasons["stale_peer"] = hosts["E1"].admit(offered("x"), stale, hosts)[1]
     for h in hosts.values():
         h.tick(1)  # the hosts moved on; the ingress still reserves under tag 0
     reasons["epoch_skew"] = hosts["E1"].admit(offered("k"), view, hosts)[1]
@@ -190,7 +194,11 @@ def test_reject_reasons_recorded():
     reasons["capacity"] = zero["E1"].admit(offered("c"), zview, zero)[1]
     for want, d in reasons.items():
         assert d.reject_reason == want and d.route_id is None and d.price_paid is None
-    assert set(reasons) == set(adm.REJECT_REASONS)
+    assert set(reasons) <= set(adm.REJECT_REASONS)
+    # The taxonomy the paper states: also a Reserve lost in transport, an arrival of a skipped epoch, and an EXA
+    # bid the clearing did not award (tests: test_domain_broker, test_exact_arm).
+    assert set(adm.REJECT_REASONS) == set(reasons) | {"transport", "epoch_skipped", "not_awarded"}
+    assert "sovereignty" not in adm.REJECT_REASONS
     # Nothing leaked: no live pipeline, no O_v, no hold anywhere.
     for h in list(hosts.values()) + list(zero.values()):
         assert not h._holds and not any(h.live.values())
@@ -257,9 +265,9 @@ def test_host_refuses_sovereignty_violation():
     for b in route.blocks:
         h = hosts[b[0]]
         before = dict(h.budget)
-        assert h.reserve(b, req.req_id, 0, request=req, route=route) == (None, "sovereignty")
+        assert h.reserve(b, req.req_id, 0, request=req, route=route) == (None, "residency")
         assert h.budget == before and not h._holds
-    assert adm.reserve_route(route, req.req_id, 0, hosts, {}, request=req) == (None, "sovereignty")
+    assert adm.reserve_route(route, req.req_id, 0, hosts, {}, request=req) == (None, "residency")
     assert all(not h._holds and not any(h.live.values()) for h in hosts.values())
     # A non-sovereign request on the same route, and a sovereign one on its own edge, pass.
     ok, ok_route = _off_origin(sovereign=False)
@@ -358,3 +366,17 @@ def test_posted_rule_retries_after_a_peer_refusal():
     _, d = hosts["E1"].admit(offered("r2"), view, hosts, allocator=PostedRandomFitAllocator())
     assert d.route_id is None and d.reject_reason == "capacity"
     assert not any(x.req_id == "r2" for h in hosts.values() for x in h._holds.values())
+
+
+def test_a_menu_emptied_by_a_stale_peer_is_stale_peer_not_deadline():
+    """The stale-peer rule removes every route crossing a silent peer from the menu: the reject is ``stale_peer``;
+    a menu no route of which meets the deadline stays ``deadline``."""
+    from src.market.allocators import empty_menu_reason
+
+    hosts, view, _ = federation()
+    stale = dataclasses.replace(view, excluded=frozenset({"C"}))
+    rs = routes.admissible_routes(offered("x"), TOPO)
+    assert stale.menu(offered("x"), rs) == [] and empty_menu_reason(stale, offered("x"), rs) == "stale_peer"
+    assert empty_menu_reason(stale, offered("d", deadline_ms=1.0), rs) == "deadline"
+    assert hosts["E1"].admit(offered("x"), stale, hosts)[1].reject_reason == "stale_peer"
+    assert hosts["E1"].admit(offered("d", deadline_ms=1.0), stale, hosts)[1].reject_reason == "deadline"

@@ -99,7 +99,7 @@ def plan(request, view: EpochView, prices: Mapping[str, Mapping[str, float]], re
         cands = ["local"] if tier == "local" else [parent] if tier == "cloud" else (edges[:1] if capped else edges)
         ok = [d for d in cands if fits(d)]
         if not ok:
-            why = "sovereignty" if tier == "edge" and any(fits(d) for d in edges if d not in cands) else "capacity"
+            why = "residency" if tier == "edge" and any(fits(d) for d in edges if d not in cands) else "capacity"
             return SlPlan(where, price, why)
         if depr and tier == "edge":
             d = origin if origin in ok else rng.choice(sorted(ok))

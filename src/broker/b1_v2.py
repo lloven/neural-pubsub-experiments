@@ -202,7 +202,7 @@ class CentralisedPlacer:
                 if got == "capacity":
                     uncapped = self.candidates("edge", request, capped=False)
                     if len(uncapped) > 1 and not isinstance(self._plan(dag, request, uncapped), str):
-                        got = "sovereignty"
+                        got = "residency"
                 return None, got
         else:
             if edge is not None:
@@ -220,7 +220,7 @@ class CentralisedPlacer:
                 off = [e for e in self.topology.edges if e not in menu]
                 if edge is None and off and any(not isinstance(self._plan(dag, request, [self.topology.edges[e].vm]),
                                                                str) for e in off):
-                    return None, "sovereignty"
+                    return None, "residency"
                 return None, "capacity"
             # B1: the route with the earliest estimated end (menu order breaks ties); RR: the next one with room.
             got = min(ok, key=lambda t: t[2]) if self.mode != "rr_global" else ok[0]
@@ -228,7 +228,7 @@ class CentralisedPlacer:
                 self._rr["route"] += 1
         plan, commit, _, used = got
         if not self.gov0 and cap_violations(dag, plan, request, self.topology):
-            return None, "sovereignty"
+            return None, "residency"
         for tier, n in used.items():
             self._rr[tier] += n
         self.ledger.commit(pipeline_id, commit)

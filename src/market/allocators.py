@@ -13,6 +13,7 @@ the host-side reservation lives in ``src.broker.admission``.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import random
 from collections import defaultdict
@@ -24,7 +25,12 @@ from src.market.pricing import route_price
 from src.market.routes import TEMPLATES, Block, Route, Topology, stage_class
 from src.workload.schedules import critical_path_s, route_rtt_s
 
-REJECT_REASONS = ("epoch_skew", "priced_out", "deadline", "capacity", "sovereignty")
+#: Every reject reason a v2 decision logs: a Reserve under a stale tag; the value below the route's posted price;
+#: no route meets the deadline; no menu route has room; the residency cap removed the only route with room; every
+#: deadline-feasible route crosses a stale peer; a Reserve call lost in transport; an arrival of a skipped epoch
+#: whose deadline lapsed; an EXA bid with room the welfare solve did not award.
+REJECT_REASONS = ("epoch_skew", "priced_out", "deadline", "capacity", "residency", "stale_peer", "transport",
+                  "epoch_skipped", "not_awarded")
 DEFAULT_LIGHT_S_PER_DEMAND = 0.1  # WORKER_LIGHT_MS_PER_DEMAND default, 100 ms
 
 
@@ -89,11 +95,20 @@ class Allocator(Protocol):
     def allocate(self, view: EpochView) -> dict[str, Route | None]: ...
 
 
-def _no_room(menu: list[Route], uncapped, room) -> str:
-    """Reject reason when no menu route has room: the cap removed the only feasible route, or none fits."""
+def empty_menu_reason(view: EpochView, request, routes) -> str:
+    """Why *routes* leave an empty snapshot menu: ``stale_peer`` if one of them meets the deadline but crosses a
+    stale peer, else ``deadline``."""
+    if view.excluded and EpochView.menu(dataclasses.replace(view, excluded=frozenset()), request, routes):
+        return "stale_peer"
+    return "deadline"
+
+
+def _no_room(menu: list[Route], uncapped, room, empty: str = "deadline") -> str:
+    """Reject reason when no menu route has room: the cap removed the only feasible route, or none fits; an empty
+    menu takes *empty* (``empty_menu_reason``)."""
     if any(room(r) for r in uncapped if r not in menu):
-        return "sovereignty"
-    return "capacity" if menu else "deadline"
+        return "residency"
+    return "capacity" if menu else empty
 
 
 class PostedAllocator:
@@ -102,12 +117,13 @@ class PostedAllocator:
     priced = True
 
     def choose(self, request, menu: list[Route], view: EpochView,
-               uncapped: list[Route] = ()) -> tuple[Route | None, str | None]:
-        """``menu`` and ``uncapped`` are snapshot menus with and without the residency cap."""
+               uncapped: list[Route] = (), empty: str = "deadline") -> tuple[Route | None, str | None]:
+        """``menu`` and ``uncapped`` are snapshot menus with and without the residency cap; ``empty``: the reason
+        of an empty menu."""
         room = lambda r: all(view.counts.get(b, 0) > 0 for b in r.blocks)
         feasible = [r for r in menu if room(r)]
         if not feasible:
-            return None, _no_room(menu, uncapped, room)
+            return None, _no_room(menu, uncapped, room, empty)
         best = min(feasible, key=lambda r: (route_price(r, view.prices), view.latency_ms(r, request)))
         if route_price(best, view.prices) > request.value:
             return None, "priced_out"
@@ -121,10 +137,10 @@ class CapacityFirstFitAllocator:
     priced = False
 
     def choose(self, request, menu: list[Route], view: EpochView,
-               uncapped: list[Route] = ()) -> tuple[Route | None, str | None]:
+               uncapped: list[Route] = (), empty: str = "deadline") -> tuple[Route | None, str | None]:
         room = lambda r: all(view.counts.get(b, 0) > 0 for b in r.blocks)
         feasible = self._order(request, [r for r in menu if room(r)])
-        return (feasible[0], None) if feasible else (None, _no_room(menu, uncapped, room))
+        return (feasible[0], None) if feasible else (None, _no_room(menu, uncapped, room, empty))
 
     def _order(self, request, feasible: list[Route]) -> list[Route]:
         return sorted(feasible, key=lambda r: r.edge != request.origin)
@@ -137,8 +153,8 @@ class PostedFirstFitAllocator(CapacityFirstFitAllocator):
     priced = True
 
     def choose(self, request, menu: list[Route], view: EpochView,
-               uncapped: list[Route] = ()) -> tuple[Route | None, str | None]:
-        route, why = super().choose(request, menu, view, uncapped)
+               uncapped: list[Route] = (), empty: str = "deadline") -> tuple[Route | None, str | None]:
+        route, why = super().choose(request, menu, view, uncapped, empty)
         if route is not None and route_price(route, view.prices) > request.value:
             return None, "priced_out"
         return route, why

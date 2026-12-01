@@ -14,7 +14,7 @@ import pytest
 from src.broker import admission as adm
 from src.market import exact
 from src.market.routes import Route
-from tests.test_route_admission import TOPO, Clock, federation, offered
+from tests.test_route_admission import CAP, TOPO, Clock, federation, offered
 
 BLOCKS = [("E1", "cb"), ("E1", "eo"), ("E2", "cb"), ("E2", "eo"), ("C", "all")]
 
@@ -449,3 +449,21 @@ def test_exact_clear_without_tag_or_ledger_is_todays_tick_clearing():
     rec = out.record("t", clock.t)
     assert out.epoch == rec.epoch == 1 and rec.sub == 0
     assert rec.export == {b: n for h in hosts.values() for b, n in h.counts.items()}  # the tick export it cleared
+
+
+def test_exa_logs_an_unawarded_bid_with_room_not_awarded_and_a_stale_menu_stale_peer():
+    """An EXA bid whose menu had room but which the welfare solve did not award was not priced out by a posted
+    price (EXA posts none): it is ``not_awarded``. A bid whose every route crosses a stale peer is ``stale_peer``."""
+    hosts, _, (table, rtt, clock) = federation(cap={**CAP, "vm3": 0.1, "vm4": 0.0}, epoch=4)
+    for h in hosts.values():
+        h.tick(5)
+    assert hosts["C"].counts[("C", "all")] == 1  # one cloud slot for two cloud-bound bids
+    held = [adm.HeldArrival(offered("hi", value=100.0), clock.t, 4), adm.HeldArrival(offered("lo", value=1.0), clock.t, 4)]
+    d = {x.req_id: x for x in _clear(held, hosts, clock, 4, table=table, rtt=rtt).decisions}
+    assert d["hi"].route_id is not None and d["lo"].route_id is None and d["lo"].reject_reason == "not_awarded"
+    hosts, _, (table, rtt, clock) = federation(epoch=4)
+    for h in hosts.values():
+        h.tick(5)
+    out = _clear([adm.HeldArrival(offered("s"), clock.t, 4)], hosts, clock, 4, table=table, rtt=rtt,
+                 excluded=frozenset({"C"}))
+    assert out.decisions[0].reject_reason == "stale_peer"

@@ -97,7 +97,7 @@ def test_respects_caps_capacity_and_deadlines():
                     used[b] = used.get(b, 0) + 1
         assert all(n <= view.counts[b] for b, n in used.items())  # counts carry the per-VM capacity
         assert used[("E1", "eo")] + used[("E2", "eo")] == 2  # both eo slots go to the f requests
-        assert alloc.last.reasons["s1"] == "sovereignty"  # E2's cb slot would have served it
+        assert alloc.last.reasons["s1"] == "residency"  # E2's cb slot would have served it
     # GOV0 lifts the cap: some seed sends a sovereign request through E2.
     assert any(r is not None and r.edge == "E2" for seed in range(20)
                for k, r in hba.HbaAllocator(TOPO, CAP, seed=seed, gov0=True).allocate(batch(view, reqs)).items()

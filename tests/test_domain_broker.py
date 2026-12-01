@@ -1398,3 +1398,18 @@ def test_exa_without_an_interval_clears_once_per_epoch_as_before(tmp_path):
              for k, n in r.export.items()}
     assert (line.epoch, line.sub, line.export) == (1, 0, hosts)
     assert len(bids) == 2 and all(set(x) == {"epoch", "domain", "held"} for x in bids)
+
+
+def test_a_reserve_lost_in_transport_is_transport_not_capacity():
+    """A Reserve whose HTTP call fails never reached the host's budget: the reject is ``transport``."""
+    import httpx
+
+    from src.broker.domain_broker import PeerHost
+    from src.market.ablation import Flags
+
+    def call(url, path, body):
+        raise httpx.ConnectError("down")
+
+    peer = PeerHost("C", "http://c", TOPO, Flags(), call)
+    assert peer.reserve(("C", "all"), "r1", 0) == (None, "transport")
+    assert "transport" in REJECT_REASONS

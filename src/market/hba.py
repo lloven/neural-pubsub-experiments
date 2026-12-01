@@ -66,7 +66,7 @@ from typing import Mapping
 
 import numpy as np
 
-from src.market.allocators import EpochView, _no_room
+from src.market.allocators import EpochView, _no_room, empty_menu_reason
 from src.market.cbba import _is_fragment
 from src.market.export import residuals
 from src.market.routes import TEMPLATES, Route, Topology, admissible_routes, tier_segments
@@ -291,7 +291,10 @@ class HbaAllocator:
             res.routes[req.req_id] = route
             if route is None:
                 uncapped = self.menu(view, req, gov0=True)
-                res.reasons[req.req_id] = why if why not in (None, "capacity") else _no_room(menu, uncapped, room)
+                full = [req.route] if _is_fragment(req) else admissible_routes(req, self.topology, gov0=True,
+                                                                                 fed0=self.fed0)
+                res.reasons[req.req_id] = why if why not in (None, "capacity") else _no_room(
+                    menu, uncapped, room, empty_menu_reason(view, req, full))
         left = residual_after(res)
         ar = np.array([[left.get(v, 0.0)] for v in self.vms], float)
         if exchange is None:

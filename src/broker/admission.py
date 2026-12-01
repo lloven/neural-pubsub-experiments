@@ -63,6 +63,7 @@ from src.market.allocators import (  # noqa: F401 (re-export)
     PostedAllocator,
     PostedFirstFitAllocator,
     PostedRandomFitAllocator,
+    empty_menu_reason,
 )
 from src.market.export import (
     CommittedWork,
@@ -305,7 +306,7 @@ class DomainHost:
             return None, EPOCH_SKEW
         if (request is not None and not self.flags.gov0 and request.sovereign and self.domain in self.topology.edges
                 and self.domain != request.origin):
-            return None, "sovereignty"
+            return None, "residency"
         self._expire()
         left, placed = dict(self.budget_s), {}
         keyed = [(s, stage_key(s, self.tpd)) for s in stages if stage_class(s) == "model"]
@@ -337,7 +338,7 @@ class DomainHost:
         if tag != self.epoch:
             return None, EPOCH_SKEW
         if request is not None and not self.flags.gov0 and violates_cap(request, route):
-            return None, "sovereignty"
+            return None, "residency"
         if self.flags.led0:  # no hold and no within-epoch decrement: the tick-k count only
             if self.counts.get(block, 0) <= 0:
                 return None, "capacity"
@@ -454,14 +455,17 @@ class DomainHost:
             raise ValueError(f"{request.req_id} originates at {request.origin}, not {self.domain}")
         probe = _probe(request, frag, self.now())
         if frag is not None:  # one route; caps and switches do not change it
-            menu = uncapped = view.menu(probe, [frag.route])
+            offer = [frag.route]
+            menu = uncapped = view.menu(probe, offer)
         else:
             menu = view.menu(probe, admissible_routes(request, self.topology, gov0=gov0, fed0=fed0))
-            uncapped = view.menu(probe, admissible_routes(request, self.topology, gov0=True, fed0=fed0))
+            offer = admissible_routes(request, self.topology, gov0=True, fed0=fed0)
+            uncapped = view.menu(probe, offer)
+        empty = empty_menu_reason(view, probe, offer)
         arrival = dataclasses.replace(probe, menu=[MenuEntry(route_id(r), r.blocks) for r in menu])
         live = view if self.flags.led0 or self.flags.tick_room else dataclasses.replace(view, counts=self._live_counts(view))
         while True:  # choose on the live budget; a refused block leaves the view and the rule chooses again
-            route, why = allocator.choose(probe, menu, live, uncapped)
+            route, why = allocator.choose(probe, menu, live, uncapped, empty)
             age = view.price_age_ms(route.domains if route else {b[0] for r in menu for b in r.blocks}, self.now())
             if route is None:
                 break
@@ -728,10 +732,11 @@ async def exact_clear(epoch: int, held: list[HeldArrival], hosts: Mapping[str, D
         arrivals.append(dataclasses.replace(probe, menu=[MenuEntry(route_id(x), x.blocks) for x in menu]))
         bids.append(exact.Bid(r.req_id, r.agent_id, r.value, tuple(menu)))
         if not menu:
-            uncapped = [] if frag else view.menu(probe, admissible_routes(r, topology, gov0=True, fed0=fed0))
-            why[r.req_id] = "sovereignty" if any(room(x) for x in uncapped) else "deadline"
-        else:
-            why[r.req_id] = "priced_out" if any(room(x) for x in menu) else "capacity"
+            full = offer if frag else admissible_routes(r, topology, gov0=True, fed0=fed0)
+            uncapped = [] if frag else view.menu(probe, full)
+            why[r.req_id] = "residency" if any(room(x) for x in uncapped) else empty_menu_reason(view, probe, full)
+        else:  # EXA posts no price: a bid with room the welfare solve left out was not awarded
+            why[r.req_id] = "not_awarded" if any(room(x) for x in menu) else "capacity"
     alloc = exact.solve_welfare(bids, counts)
     pay = exact.vcg_payments(bids, counts, alloc)
     routes = [alloc.routes[b.req_id] for b in bids]

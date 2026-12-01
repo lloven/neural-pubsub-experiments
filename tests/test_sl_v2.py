@@ -118,7 +118,7 @@ def test_reserve_stages_holds_thread_seconds_and_commits_its_placement():
     # The residency cap is re-checked at an edge host: a sovereign E2 request's stages are refused at E1.
     e1 = hosts["E1"]
     edge = [dag.get_stage(s) for s in routes.tier_segments(dag)["edge"]]
-    assert e1.reserve_stages(edge, "r3", 0, request=offered("r3", origin="E2", sovereign=True))[1] == "sovereignty"
+    assert e1.reserve_stages(edge, "r3", 0, request=offered("r3", origin="E2", sovereign=True))[1] == "residency"
 
 
 # ------------------------------------------------------------------ the origin's plan
@@ -170,7 +170,7 @@ def test_plan_value_deadline_and_capacity_tests():
     assert _plan(offered("d"), tiny, table).reason == "capacity"
     # E2 has room, E1 none: a sovereign E1 request is capped out of the only room.
     capped, _ = _hosts(cap={"vm1": 0.001, "vm2": 5.0, "vm3": 5.0, "vm4": 5.0})
-    assert _plan(offered("e", sovereign=True), capped, table).reason == "sovereignty"
+    assert _plan(offered("e", sovereign=True), capped, table).reason == "residency"
     assert _plan(offered("f"), capped, table).reason is None
 
 
@@ -226,7 +226,7 @@ def test_sl_end_to_end_on_the_three_broker_harness(tmp_path):
     origin = {r.req_id: r.origin for r in offered_}
     assert all(x.price_paid is not None and x.price_paid <= value[x.req_id] for x in admitted)
     assert all(x.peer_export_age_ms for x in decisions)  # staleness as DEP: decided on peers' Exports
-    assert all(x.reject_reason in ("priced_out", "deadline", "capacity", "sovereignty", "epoch_skew")
+    assert all(x.reject_reason in ("priced_out", "deadline", "capacity", "residency", "epoch_skew")
                for x in decisions if not x.route_id)
     ran = {(e["pipeline_id"], e["stage_id"]): VM_OF_WORKER[w] for w in VM_OF_WORKER
            for e in fed.router.calls(w, "/execute")}

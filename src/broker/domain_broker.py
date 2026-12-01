@@ -388,7 +388,7 @@ class PeerHost:
             r = self.call("/v2/reserve", body)
         except httpx.HTTPError as exc:
             log.warning("Reserve %s at %s failed: %s", body["req_id"], self.domain, exc)
-            return None, "capacity"
+            return None, "transport"  # never reached the host's budget
         if r["hold"] is not None:
             self._req_of[r["hold"]] = body["req_id"]
         return r["hold"], r["reason"]

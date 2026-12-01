@@ -178,7 +178,7 @@ def test_depf_no_room_reasons_match_mkt0():
              (CAP, offered("d", deadline_ms=1.0)),  # empty menu
              ({**CAP, "vm1": 0.0}, offered("s", sovereign=True))]  # the cap removed the only route with room
     got = [(decide(DEPF, r, cap=c).reject_reason, decide(MKT0, r, cap=c).reject_reason) for c, r in cases]
-    assert got == [("capacity",) * 2, ("deadline",) * 2, ("sovereignty",) * 2]
+    assert got == [("capacity",) * 2, ("deadline",) * 2, ("residency",) * 2]
 
 def test_led0_definition_matches_15():
     cap = {**CAP, "vm2": 0.0}  # E1's own edge is the only route; it exports one cloud-bound slot
