@@ -1766,10 +1766,10 @@ def _matrix_failure_fn(row: dict, run_id: str):
         vm, name, origins = ((VMS[0], BROKER_CONTAINER, ["E1", "E2"]) if row["arm"] in CENTRALISED
                              else (VMS[1], V2_BROKER_CONTAINER, ["E2"]))
 
-        def kill():
-            t = time.time()
+        def kill():  # the kill lies in [t_sent, t]: t once docker kill and the no-restart check have returned
+            t_sent = time.time()
             inject_remote_kill(vm, name, delay_s=delay)
-            return [{"broker_kill": name, "origins": origins, "t": t}]
+            return [{"broker_kill": name, "origins": origins, "t_sent": t_sent, "t": time.time()}]
         return kill
     if row["fault"] == "partition_e1_c":
         return partial(inject_partition, side_a=[VMS[0]], side_b=[VMS[2], VMS[3]], delay_s=delay,

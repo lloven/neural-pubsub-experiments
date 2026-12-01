@@ -205,6 +205,8 @@ def _cells(full: bool):
     for arm, rho, kill in product(("DEP", "B1", "RR"), ((0.36, 0.58) if full else ()) + (0.72,),
                                   ("kill_quarter", "kill_half")):
         yield "E-F", arm, {"rho": rho, "fault": kill}, s(5)
+    for arm in ("DEP", "B1", "RR"):  # the fault-free control at the kills' load
+        yield "E-F", arm, {"rho": 0.72}, s(5)
     if full:
         for arm, kill in product(("DEP", "B1", "RR"), ("kill_quarter_cloud", "kill_half_cloud")):
             yield "E-F", arm, {"rho": 0.72, "fault": kill}, s(5)

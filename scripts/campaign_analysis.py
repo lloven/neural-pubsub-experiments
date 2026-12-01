@@ -132,11 +132,35 @@ def recovery_s(b: Sequence[Mapping], *, t_fault: float, t_heal: float, frac: flo
     return next((x["t0"] - t_heal for x in b if x["t0"] >= t_heal and x["completion"] >= level), None)
 
 
+#: Recovery is read on 1 s bins: on the 10 s figure bins it could only take multiples of 10 s after the heal.
+RECOVERY_BIN_S = 1.0
+
+
 def first_stale_s(run_dir, *, peer: str, t_fault: float, domain: str) -> float | None:
-    """Seconds from ``t_fault`` to the first tick of ``domain`` that lists ``peer`` as stale."""
-    ts = [r["t_tick"] for r in epoch_lines(run_dir)
-          if r.get("domain") == domain and r["t_tick"] >= t_fault and peer in (r.get("stale_peers") or [])]
-    return min(ts) - t_fault if ts else None
+    """Seconds from ``t_fault`` to the instant ``domain``'s stale rule fires for ``peer``: STALE_PEER_EPOCHS x Delta
+    after the tick of the last Export from ``peer`` that ``domain`` received by ``t_fault`` (a push ``domain`` replied
+    to, in the peer's traffic log), unless a later one arrived within that bound. Not the tick of the first epoch line
+    listing the peer, which quantises the instant to Delta. None if ``domain`` never received an Export from ``peer``
+    or the peer never went stale."""
+    from src.market.defaults import DEFAULT_STALE_PEER_EPOCHS
+    run_dir = Path(run_dir)
+    p = run_dir / f"traffic-{peer}.csv"
+    if not p.exists():
+        return None
+    with p.open(newline="") as f:
+        tags = {int(x["tag"]) for x in csv.DictReader(f) if x["kind"] == "/v2/export" and x["dir"] == "resp"
+                and x["sender"] == domain and x["tag"] != ""}
+    ticks = {r["epoch"]: r for r in epoch_lines(run_dir) if r.get("domain") == peer}
+    sent = sorted(ticks[k]["t_tick"] for k in tags if k in ticks)
+    before = [t for t in sent if t <= t_fault]
+    if not before:
+        return None
+    flags = json.loads((run_dir / "flags.json").read_text()) if (run_dir / "flags.json").exists() else {}
+    lim = int(flags.get("STALE_PEER_EPOCHS") or DEFAULT_STALE_PEER_EPOCHS) * ticks[min(ticks)]["epoch_s"]
+    nxt = next((t for t in sent if t > before[-1]), None)
+    if nxt is not None and nxt - before[-1] <= lim:
+        return None  # the next Export came in time: never stale
+    return before[-1] + lim - t_fault
 
 
 def route_audit(run_dir) -> dict:
@@ -680,13 +704,15 @@ def e_e(runs, root: Path, out: Path) -> dict:
             row[f"e1_cloud_via_e1_{name}"] = sum(q["route"].endswith("/E1/E1/cb") for q in sel) / max(hi - lo, 1e-9)
             row[f"e1_cloud_via_e2_{name}"] = sum(q["route"].endswith("/E1/E2/cb") for q in sel) / max(hi - lo, 1e-9)
         if r["fault"] != "none":
-            row["recovery_s"] = recovery_s(b, t_fault=t_f, t_heal=t_h)
+            row["recovery_s"] = recovery_s(bins(reqs, RECOVERY_BIN_S), t_fault=t_f, t_heal=t_h)
             for o in ("E1", "E2"):
-                row[f"recovery_s_{o}"] = recovery_s(bins([q for q in reqs if q["origin"] == o]), t_fault=t_f, t_heal=t_h)
+                row[f"recovery_s_{o}"] = recovery_s(bins([q for q in reqs if q["origin"] == o], RECOVERY_BIN_S),
+                                                    t_fault=t_f, t_heal=t_h)
         if r["fault"] == "partition_e1_c":
             row["e1_marks_c_stale_s"] = first_stale_s(d, peer="C", t_fault=f["t_start"], domain="E1")
-        if r["fault"] == "broker_kill" and r["arm"] == "DEP":
-            row["e1_marks_e2_stale_s"] = first_stale_s(d, peer="E2", t_fault=f["t_start"], domain="E1")
+        if r["fault"] == "broker_kill" and r["arm"] == "DEP":  # from the confirmed kill, not the injector's start
+            kill = next((e["t"] for e in f.get("events") or [] if "broker_kill" in e), f["t_start"])
+            row["e1_marks_e2_stale_s"] = first_stale_s(d, peer="E2", t_fault=kill, domain="E1")
         row.update(v1=r["v1"], v6=r["v6"], replay_exempt=r["replay_exempt"], completion=r["completion"])
         per_run.append(row)
     write_csv(out / "E-E_runs.csv", per_run)
@@ -702,10 +728,12 @@ def e_f(runs, root: Path, out: Path) -> dict:
     per_run = []
     for r in ef:
         d = root / "v2" / r["dir"]
-        f = json.loads((d / "faults.json").read_text())
-        pre, post = split(request_table(d), f["t_start"])
+        # split where the kills have completed (t_end, about 6 s after the injector starts); the fault-free control
+        # at measurement second 200, where the kills fire (as E-E's)
+        f = json.loads((d / "faults.json").read_text()) if r["fault"] != "none" else None
+        pre, post = split(request_table(d), f["t_end"] if f else t_measure(d) + 200.0)
         per_run.append({"arm": r["arm"], "fault": r["fault"], "seed": r["seed"],
-                        "kill_s": f["t_start"] - t_measure(d), "stranded_failures": None,
+                        "kill_s": f["t_end"] - t_measure(d) if f else None, "stranded_failures": None,
                         **{f"pre_{k}": v for k, v in pre.items()}, **{f"post_{k}": v for k, v in post.items()}})
     write_csv(out / "E-F_runs.csv", per_run)
     metrics = [k for k in per_run[0] if k.startswith(("pre_", "post_"))]

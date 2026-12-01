@@ -350,7 +350,7 @@ def test_b1_rr_rows_no_longer_refused(tmp_path, monkeypatch, n_w):
     run_single = m.run_single  # _matrix_main stubs it
     rows = [r for r in mx.build("right-sized") if r["arm"] in ("B1", "RR", "B1C")]
     # E-E's broker kill on a centralised arm kills vm1's central broker (BINDING ruling 4): no row is refused.
-    assert len(rows) == 217 + 20 and all(m.matrix_refusal(r) is None for r in rows)
+    assert len(rows) == 227 + 20 and all(m.matrix_refusal(r) is None for r in rows)
     path = _matrix(tmp_path, rows)
     monkeypatch.setattr(m, "RESULTS_BASE", tmp_path / "results")
     got = _matrix_main(monkeypatch, ["--matrix", str(path), "--select", "seed == 101 and fault == 'none'"])
@@ -432,12 +432,16 @@ def test_e_e_central_kill_targets_vm1_broker(monkeypatch):
     central = [r for r in ee if r["arm"] in m.CENTRALISED]
     market = [r for r in ee if r["arm"] not in m.CENTRALISED]
     assert central and market and all(m.matrix_refusal(r) is None for r in ee)
-    kills = []
-    monkeypatch.setattr(m, "inject_remote_kill", lambda vm, c, delay_s=0, dry_run=False: kills.append((vm, c, delay_s)))
+    kills, clock = [], iter(range(100, 10_000, 10))
+    monkeypatch.setattr(m.time, "time", lambda: float(next(clock)))
+    monkeypatch.setattr(m, "inject_remote_kill", lambda vm, c, delay_s=0, dry_run=False: kills.append((vm, c, delay_s))
+                        or m.time.time())  # the kill is confirmed at this reading
     for r in central:  # the record names the origins that lost their broker (the gates exempt them after the kill)
+        t_call = next(clock)
         [ev] = m._matrix_failure_fn(r, r["run_id"])()
         assert kills.pop() == (m.VMS[0], m.BROKER_CONTAINER, 0)  # the injector waits for fault_at_s, not the kill
-        assert ev["broker_kill"] == m.BROKER_CONTAINER and ev["origins"] == ["E1", "E2"] and ev["t"] > 0
+        assert ev["broker_kill"] == m.BROKER_CONTAINER and ev["origins"] == ["E1", "E2"]
+        assert ev["t_sent"] == t_call + 10 < t_call + 20 < ev["t"]  # stamped once the kill is confirmed, not before
     for r in market:
         [ev] = m._matrix_failure_fn(r, r["run_id"])()
         assert kills.pop() == (m.VMS[1], m.V2_BROKER_CONTAINER, 0) and ev["origins"] == ["E2"]

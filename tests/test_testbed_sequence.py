@@ -599,7 +599,7 @@ def test_stage_wrapper_builds_the_campaign_once_and_forwards_the_driver_argument
     out = subprocess.run(cmd, cwd=tmp_path, env=env, capture_output=True, text=True)
     assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
     rows = mx.read_matrix(tmp_path / "campaign.csv")
-    assert len(rows) == 638 and {(r["delta"], r["kappa"], r["cap"], r["parallelism"]) for r in rows} == {(1.5, 4.0, 20.0, 64.0)}
+    assert len(rows) == 653 and {(r["delta"], r["kappa"], r["cap"], r["parallelism"]) for r in rows} == {(1.5, 4.0, 20.0, 64.0)}
     assert (tmp_path / "campaign.order.yaml").exists() and "1/1 start" in out.stdout
     before = (tmp_path / "campaign.csv").stat().st_mtime_ns
     subprocess.run(cmd, cwd=tmp_path, env=env, capture_output=True, text=True)
@@ -697,7 +697,7 @@ def test_rebase_analysis_is_the_campaign_progress(tmp_path, monkeypatch):
     path = tmp_path / "rebase.csv"
     mx.write_csv(mx.build_rebase(delta=1.5), path)
     assert ts.main(["analyze", "--stage", "rebase", "--matrix", str(path), "--results", str(tmp_path)]) == 0
-    assert seen == [193]
+    assert seen == [198]
 
 
 def test_stage_wrapper_builds_rebase_with_kappa_yaml_tuned_and_the_drivers_delta(tmp_path):
@@ -715,7 +715,7 @@ def test_stage_wrapper_builds_rebase_with_kappa_yaml_tuned_and_the_drivers_delta
     out = subprocess.run(cmd, cwd=tmp_path, env=env, capture_output=True, text=True)
     assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
     rows = mx.read_matrix(tmp_path / "rebase.csv")
-    assert len(rows) == 193 and {(r["delta"], r["cap"], r["parallelism"]) for r in rows} == {(1.5, 20.0, 64.0)}
+    assert len(rows) == 198 and {(r["delta"], r["cap"], r["parallelism"]) for r in rows} == {(1.5, 20.0, 64.0)}
     assert sorted({r["kappa"] for r in rows}) == [1.0, 2.0, 4.0] and "1/1 start" in out.stdout
     assert (tmp_path / "rebase.order.yaml").exists()
 

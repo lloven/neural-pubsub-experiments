@@ -79,8 +79,61 @@ def test_bins_and_recovery():
     assert ca.recovery_s(b[:4], t_fault=20.0, t_heal=30.0) is None
 
 
-def test_stale_detection(tmp_path):
-    assert ca.first_stale_s(_run(tmp_path), peer="C", t_fault=1015.0, domain="E1") == pytest.approx(5.0)
+def test_stale_detection_resolves_the_rule_instant_below_a_tick(tmp_path):
+    """The stale rule fires stale_peer_epochs x Delta after the tick of the last Export the domain received from the
+    peer; the first epoch line listing the peer quantises that to a tick (1.5 s)."""
+    import csv
+    d = tmp_path / "run"
+    d.mkdir()
+    (d / "flags.json").write_text(json.dumps({"STALE_PEER_EPOCHS": "2"}))
+    e1 = [{"epoch": k, "domain": "E1", "t_tick": 1000.0 + 1.5 * k, "epoch_s": 1.5,
+           "stale_peers": ["E2"] if 1000.0 + 1.5 * k > 1013.2 else []} for k in range(12)]
+    e2 = [{"epoch": k, "domain": "E2", "t_tick": 1000.04 + 1.5 * k, "epoch_s": 1.5, "stale_peers": []}
+          for k in range(7)]  # E2's broker dies after its epoch-6 tick (1009.04)
+    for name, lines in (("E1", e1), ("E2", e2)):
+        (d / f"epochs-{name}.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+    with (d / "traffic-E2.csv").open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=("t", "tag", "sender", "receiver", "kind", "dir"))
+        w.writeheader()
+        for k in range(7):
+            w.writerow({"t": 1000.06 + 1.5 * k, "tag": k, "sender": "E2", "receiver": "E1", "kind": "/v2/export",
+                        "dir": "req"})
+            if k < 6:  # E2's last push (epoch 6) drew no reply: E1 never received it
+                w.writerow({"t": 1000.06 + 1.5 * k, "tag": k, "sender": "E1", "receiver": "E2",
+                            "kind": "/v2/export", "dir": "resp"})
+    got = ca.first_stale_s(d, peer="E2", t_fault=1009.3, domain="E1")
+    assert got == pytest.approx(1000.04 + 1.5 * 5 + 3.0 - 1009.3)  # 1.24 s, not the tick at 1013.5 (4.2 s)
+    assert ca.first_stale_s(d, peer="C", t_fault=1009.3, domain="E1") is None  # no Export from C at all
+
+
+def test_recovery_resolves_at_one_second_bins():
+    rows = [{"t": t / 4, "done": t / 4 < 20.0 or t / 4 >= 33.4} for t in range(0, 4 * 50)]
+    assert ca.RECOVERY_BIN_S == 1.0
+    rec = ca.recovery_s(ca.bins(rows, ca.RECOVERY_BIN_S), t_fault=20.0, t_heal=30.0)
+    assert rec == pytest.approx(4.0) and rec % 10  # 10 s bins would give 10.0
+
+
+def test_e_f_splits_at_the_end_of_the_kill_and_runs_a_fault_free_control(tmp_path, monkeypatch):
+    runs = []
+    for fault in ("kill_quarter", "kill_half", "none"):
+        for arm in ("DEP", "B1", "RR"):
+            for s in (101, 102):
+                d = tmp_path / "v2" / f"{arm}-{fault}-{s}"
+                d.mkdir(parents=True)
+                if fault != "none":
+                    (d / "faults.json").write_text(json.dumps({"t_start": 1200.0, "t_end": 1206.3}))
+                runs.append({"experiment": "E-F", "arm": arm, "fault": fault, "seed": s, "dir": d.name})
+    # offers at 1201-1205 (inside the kill) and 1207-1209 (after it); the measurement window starts at 1000
+    reqs = [{"t_offered": t, "t": t - 1000.0, "done": t > 1206.3, "admitted": True, "value": 1.0, "reason": None,
+             "latency_ms": 1.0, "decision_ms": 1.0, "non_origin_edge": False} for t in range(1201, 1210)]
+    monkeypatch.setattr(ca, "request_table", lambda d: reqs)
+    monkeypatch.setattr(ca, "t_measure", lambda d: 1000.0)
+    ca.e_f(runs, tmp_path, tmp_path / "out")
+    rows = ca.read_csv(tmp_path / "out" / "E-F_runs.csv")
+    kill = [r for r in rows if r["fault"] != "none"]
+    assert all(r["pre_offered"] == 6 and r["post_offered"] == 3 and r["post_completion"] == 1.0 for r in kill)
+    none = [r for r in rows if r["fault"] == "none"]
+    assert len(none) == 6 and all(r["kill_s"] is None and r["post_offered"] == 9 for r in none)  # cut at second 200
 
 
 def test_residency_and_cross_edge(tmp_path):

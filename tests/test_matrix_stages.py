@@ -213,7 +213,7 @@ TUNED = {"posted_cap": 20.0, "posted_onset": 0.0, "cbba_parallelism": 64.0}
 def test_campaign_is_the_right_sized_testbed_rows_at_the_stage_delta():
     rows = mx.build_campaign(delta=1.5)
     plan = [r for r in mx.build("right-sized") if r["venue"] == "testbed"]
-    assert len(rows) == len(plan) == 638 and {r["venue"] for r in rows} == {"testbed"}  # E-S is its own 5GTN stage
+    assert len(rows) == len(plan) == 653 and {r["venue"] for r in rows} == {"testbed"}  # E-S is its own 5GTN stage
     assert sorted(r["run_id"] for r in rows) == sorted(r["run_id"] for r in plan)
     assert {r["delta"] for r in rows} == {1.5} and "E-S" not in {r["experiment"] for r in rows}
     assert {r["seed_role"] for r in rows} == {"evaluation"} and all(m.matrix_refusal(r) is None for r in rows)
@@ -312,7 +312,7 @@ def test_cli_builds_the_campaign_with_kappa_tuned_and_an_order_sidecar(tmp_path)
     assert {(r["delta"], r["kappa"], r["cap"], r["onset"], r["parallelism"]) for r in rows} == {(1.5, 4.0, 20.0, 0.0, 64.0)}
     import yaml
     side = yaml.safe_load((tmp_path / "campaign.order.yaml").read_text())
-    assert side["order_seed"] == mx.CAMPAIGN_ORDER_SEED and side["rows"] == 638
+    assert side["order_seed"] == mx.CAMPAIGN_ORDER_SEED and side["rows"] == 653
     with pytest.raises(SystemExit):
         mx.main(["--stage", "campaign", "--tuned", str(tmp_path / "t.yaml"), "--kappa", "4", "--out", str(out)])  # no Delta
 
@@ -327,15 +327,15 @@ def test_rebase_is_the_depf_twins_the_depf_ablations_and_the_price_binding_sweep
     from collections import Counter
 
     rows = mx.build_rebase(delta=1.5)
-    assert len(rows) == 193 and len({r["run_id"] for r in rows}) == 193
+    assert len(rows) == 198 and len({r["run_id"] for r in rows}) == 198
     assert Counter((r["experiment"], r["arm"]) for r in rows) == {
-        ("E-A", "DEPF"): 100, ("E-D", "DEPF"): 6, ("E-E", "DEPF"): 15, ("E-F", "DEPF"): 10, ("E-G", "DEPF"): 12,
+        ("E-A", "DEPF"): 100, ("E-D", "DEPF"): 6, ("E-E", "DEPF"): 15, ("E-F", "DEPF"): 15, ("E-G", "DEPF"): 12,
         ("E-M", "DEPF"): 10, **{("E-B", a): 5 for a in ("DEPF-GOV0", "DEPF-PX0", "DEPF-LED0", "DEPF-FED0")},
         ("E-K", "DEPF"): 10, ("E-K", "MKT0"): 10}
     camp = mx.build_campaign(delta=1.5)
     # a: the DEPF twin of every campaign DEP row (same factors and seeds), less the E-D rows already run
     twins = {r["run_id"].replace("_DEP_", "_DEPF_"): r for r in camp if r["arm"] == "DEP"}
-    assert len(twins) == 171 and ED_DEPF_DONE <= set(twins)
+    assert len(twins) == 176 and ED_DEPF_DONE <= set(twins)
     got = {r["run_id"]: r for r in rows if r["arm"] == "DEPF" and r["experiment"] != "E-K"}
     assert set(got) == set(twins) - ED_DEPF_DONE
     keep = set(mx.FIELDS) - {"run_id", "arm", "hypothesis"}
