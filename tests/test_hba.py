@@ -308,3 +308,34 @@ def test_a_failed_round_unwinds_the_pods_it_committed():
     assert not any("a" in s for h in hosts.values() for s in h.live.values())
     assert all(h.work.outstanding(v) == 0 for h in hosts.values() for v in h.vms)
     assert hosts["E1"].budget[("E1", "cb")] == 1
+
+
+def test_distributed_epoch_sends_each_agents_own_hormone_message():
+    """A distributed agent whose last pod of the epoch moved to (or started at) another edge still sends its OWN
+    hormone message (70)-(72): every agent's message index is its own, so H after the round equals the central update
+    from the same residuals."""
+    hosts, view, _ = federation(cap={**CAP, "vm1": 3.0, "vm2": 3.0})
+    view.counts[("E1", "eo")] = 0  # E1's pod moves on to E2
+    reqs = {"E1": [offered("y", template="ran_entangled")], "E2": []}
+    sent = {}
+    real = hba.hormone_message
+
+    def spy(i, *a):
+        m = real(i, *a)
+        sent[threading.current_thread().name] = (i, m)
+        return m
+
+    import threading
+    hba.hormone_message = spy
+    try:
+        def run(me, exchange):
+            threading.current_thread().name = me
+            a = hba.HbaAllocator(TOPO, {**CAP, "vm1": 3.0, "vm2": 3.0}, seed=0)
+            a.H = np.array([1.0, 0.0])
+            serve = lambda req, r: None if r.edge == "E2" else "capacity"  # noqa: E731  E1 full: the pod moves on
+            return a._epoch(batch(view, reqs[me]), serve, lambda r: True,
+                            lambda res: {"vm1": 3.0, "vm2": 3.0}, me=me, exchange=exchange)
+        _threads(["E1", "E2"], run)
+    finally:
+        hba.hormone_message = real
+    assert {me: i for me, (i, _) in sent.items()} == {"E1": 0, "E2": 1}

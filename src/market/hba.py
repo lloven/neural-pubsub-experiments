@@ -259,8 +259,8 @@ class HbaAllocator:
         if exchange is None:
             self.r, steps = cbra(self.r, self.adj, p, self.rng)
         else:
-            i = self.edges.index(me)
-            self.r, steps = cbra(self.r, self.adj, p, self.cbra_rng or self.rng, me=i, exchange=lambda s, row: {
+            mine = self.edges.index(me)  # this agent's index; the pod loop below reuses ``i`` for the pod's edge
+            self.r, steps = cbra(self.r, self.adj, p, self.cbra_rng or self.rng, me=mine, exchange=lambda s, row: {
                 self.edges.index(a): v for a, v in exchange(f"r{s}", row).items()})
         res = HbaResult({}, {}, {}, 0.0, steps, steps * int(self.adj.sum()))
         for req in view.bids:
@@ -290,7 +290,7 @@ class HbaAllocator:
         if exchange is None:
             self.H = hormone_update(self.H, ar, self.r, chi, p)
         else:
-            got = exchange("h", hormone_message(i, self.H, ar[i], self.r[i], chi, p))
+            got = exchange("h", hormone_message(mine, self.H, ar[mine], self.r[mine], chi, p))
             self.H = hormone_from_messages([got[e] for e in self.edges], p)
         res.messages += int((chi > 0).sum())
         self.last = res
