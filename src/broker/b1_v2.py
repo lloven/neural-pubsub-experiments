@@ -57,6 +57,7 @@ from src.market.defaults import DEFAULT_STALE_PEER_EPOCHS
 from src.market.export import CommittedWork, ServiceTable, capacities, residuals, stage_key
 from src.market.routes import (TEMPLATES, Route, Topology, admissible_routes, is_cloud_bound, load_topology,
                                stage_class, tier_segments)
+from src.measurement.rtt import RttTable
 
 MODES = ("b1_v2", "rr_global", "sl", "b1_continuous")
 DEFAULT_LIGHT_S_PER_DEMAND = 0.1  # WORKER_LIGHT_MS_PER_DEMAND default, 100 ms
@@ -83,13 +84,16 @@ class CentralisedPlacer:
                  rtt_min_s: Mapping[frozenset, float], tokens_per_demand: float, *, mode: str = "b1_v2",
                  gov0: bool = False, light_s_per_demand: float = DEFAULT_LIGHT_S_PER_DEMAND,
                  device_s_per_demand: float = DEFAULT_LIGHT_S_PER_DEMAND,
-                 stale_peer_epochs: int = DEFAULT_STALE_PEER_EPOCHS) -> None:
+                 stale_peer_epochs: int = DEFAULT_STALE_PEER_EPOCHS, rtt_k: int = 5) -> None:
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
         self.topology, self.mode, self.gov0 = topology, mode, gov0
         self.p_star = dict(p_star)
         self.capacity = capacities(p_star, epoch_s)
+        # RTT minima per domain pair: the measured min over the last k probes (``observe_rtt``), read at the tick as
+        # the DomainBroker's menus read theirs; ``rtt_min_s`` (the configured table) only for an unprobed pair
         self.table, self.rtt, self.tpd = table, dict(rtt_min_s), tokens_per_demand
+        self.probes = RttTable(k=rtt_k)
         self.light_s, self.device_s = light_s_per_demand, device_s_per_demand
         self.ledger = CommittedWork()
         self.events: list[dict] = []    # every O_v change since the log's last tick (G-c), DomainBroker schema
@@ -107,6 +111,11 @@ class CentralisedPlacer:
         self.epoch_s, self.stale_peer_epochs = epoch_s, stale_peer_epochs
         self.last_seen: dict[str, float] = {}
         self.stale: frozenset = frozenset()
+
+    def observe_rtt(self, a: str, b: str, ms: float) -> None:
+        """One measured round trip between domains ``a`` and ``b`` (the centre's /health probes); same domain: none."""
+        if a != b and a in self.domain_of.values() and b in self.domain_of.values():
+            self.probes.observe("-".join(sorted((a, b))), ms)
 
     def seen(self, vm: str, t: float) -> None:
         self.last_seen[vm] = max(t, self.last_seen.get(vm, t))
@@ -134,8 +143,9 @@ class CentralisedPlacer:
         return self.ledger.outstanding(vm)
 
     def tick(self) -> None:
-        """Epoch start: snapshot the residuals C_v - O_v the epoch's admissions draw on (F-1)."""
+        """Epoch start: snapshot the residuals C_v - O_v the epoch's admissions draw on (F-1), and the RTT minima."""
         self.snapshot = residuals(self.capacity, self.ledger)
+        self.rtt.update({frozenset(k.split("-")): ms / 1000 for k, ms in self.probes.snapshot()[0].items()})
         self.drawn: dict[str, float] = defaultdict(float)
 
     def free(self, vm: str) -> float:
@@ -543,7 +553,7 @@ def placer_from_env(mode: str, env: Mapping[str, str] = os.environ) -> Centralis
     p_star = {vm: int(json.loads(p.read_text())["p_star"]) for vm, p in paths.items()}
     tpd = float(env.get("WORKER_INFERENCE_TOKENS_PER_DEMAND", "256.0"))
     models = load_models_yaml(env.get("WORKER_INFERENCE_MODEL_MAP", "deploy/models.yaml")).stage_types
-    # ponytail: RTT minima from the configured WAN table; read the measured table once V4b's /rtt prober runs here.
+    # RTT minima: the centre's probes (observe_rtt); wan.yaml only for a pair the centre's host does not cross
     return CentralisedPlacer(
         topo, p_star, float(env.get("EPOCH_S", "2.0")), service_table_from_curves(paths, models, tpd),
         rtt_min_from_wan(env.get("WAN_FILE", "deploy/wan.yaml")), tpd, mode=mode,

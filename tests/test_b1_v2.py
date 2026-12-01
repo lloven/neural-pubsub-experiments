@@ -797,3 +797,60 @@ def test_g_c_checks_b1_continuous_live_and_the_epoch_arms_per_epoch(tmp_path, se
         assert fails == [] and gc["over_commit"] > 0
     else:
         assert fails and all("O_v plus admitted" in f for f in fails)
+
+
+# ------------------------------------------------------------------ baseline parity: re-placement and RTT source
+
+
+@pytest.mark.parametrize("mode", ["b1_v2", "b1_continuous", "rr_global"])
+def test_a_worker_death_on_a_central_arm_never_calls_the_v1_placement_objective(monkeypatch, mode):
+    """A central arm's worker death never re-places through v1 ``find_placement`` (its alpha/beta/gamma objective is
+    not the arm's placer): as on the dispatch-failure path, the pipeline fails and its committed work is released."""
+    import asyncio
+
+    from src.broker import neural_broker as nb
+
+    b, c = _broker(placer(mode))
+    r = c.post("/publish", json={"pipeline_type": "cqi_chain", "config": {}})
+    assert r.status_code == 200, r.text
+    pid, placement = r.json()["pipeline_id"], r.json()["placement"]
+    ps = b._active_pipelines[pid]
+    dead = next(n for s, n in placement.items() if s not in ps.completed_stages)
+
+    def boom(**kw):
+        raise AssertionError("v1 find_placement called on a central arm")
+
+    monkeypatch.setattr(nb, "find_placement", boom)
+    b._workers.pop(dead)
+    b._rebuild_topology()
+    asyncio.run(b._replace_failed_stages(dead))
+    assert ps.failed and pid not in b._active_pipelines
+    assert all(b.central.outstanding(v) == 0 for v in P_STAR)
+
+
+def test_b1_rtt_minima_are_the_measured_probe_table_not_the_wan_file():
+    """As every DomainBroker arm, the central placer reads the measured RTT minima (min over the last k probes,
+    taken at the tick): the centre times its per-epoch /health probes to every VM; the configured table only
+    stands in for a pair no probe has measured."""
+    import asyncio
+    from unittest.mock import MagicMock
+
+    b, _ = _broker(placer())
+    p = b.central
+    delay = {"vm2": 0.12, "vm3": 0.08, "vm4": 0.08}
+
+    async def get(url, timeout=None):
+        await asyncio.sleep(next((s for v, s in delay.items() if v in url), 0.0))
+        return MagicMock(status_code=200, raise_for_status=lambda: None)
+
+    b._http_client = MagicMock(get=get)
+    asyncio.run(b._probe_vms(now=100.0))
+    assert p.rtt[frozenset({"E1", "E2"})] == pytest.approx(0.04)  # read at the tick, as the DomainBroker's menus
+    p.tick()
+    e1e2, e1c = p.rtt[frozenset({"E1", "E2"})], p.rtt[frozenset({"E1", "C"})]
+    assert 0.12 <= e1e2 < 0.2 and 0.08 <= e1c < 0.16  # measured, not the configured 0.04 and 0.02
+    assert p.hop_s("vm1", "vm2") == e1e2
+    assert p.rtt[frozenset({"E2", "C"})] == pytest.approx(0.03)  # no probe crosses E2-C from the centre's host
+    p.observe_rtt("E1", "E2", 50.0)
+    p.tick()
+    assert p.rtt[frozenset({"E1", "E2"})] == pytest.approx(0.05)  # the minimum of the window

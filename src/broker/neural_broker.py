@@ -795,15 +795,19 @@ class NeuralBroker:
                 probe = asyncio.get_running_loop().create_task(self._probe_vms())
 
     async def _probe_vms(self, now: float | None = None) -> None:
-        """One /health per registered worker, bounded by Delta / 2; an answer marks its VM seen (``vmN`` = label dN)."""
+        """One /health per registered worker, bounded by Delta / 2; an answer marks its VM seen (``vmN`` = label dN)
+        and is the centre's RTT probe from its host domain to the VM's (``CentralisedPlacer.observe_rtt``)."""
         cap = min(2.0, self._central_log.clock.delta_s / 2)
 
         async def one(w):
+            t = time.perf_counter()
             try:
                 r = await self._http_client.get(f"{w.url.rstrip('/')}/health", timeout=cap)
                 r.raise_for_status()
             except Exception:  # noqa: BLE001 - a silent VM is what the rule detects
                 return
+            self.central.observe_rtt(self.config.domain_id, self._domain_of_label(w.domain_id),
+                                     1000 * (time.perf_counter() - t))
             self.central.seen(f"vm{w.domain_id[1:]}", time.time() if now is None else now)
 
         await asyncio.gather(*(one(w) for w in list(self._workers.values())))
@@ -1318,10 +1322,12 @@ class NeuralBroker:
             # extracted from the result; all other stages keep their current
             # placement.  Passing a partial sub-graph would require
             # constraint-preserving extraction (future work).
+            # A centralised arm (B1, B1-C, RR) never re-places through this
+            # v1 objective, as on the dispatch-failure path: the pipeline fails.
             replaced = False
             if stages_to_replace:
                 async with self._workers_lock:
-                    if self._topology.nodes:
+                    if self._topology.nodes and self.central is None:
                         try:
                             new_placement = find_placement(
                                 dag=ps.dag,
