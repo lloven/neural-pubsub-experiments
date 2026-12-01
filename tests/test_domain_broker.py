@@ -104,8 +104,8 @@ def test_export_pushed_every_epoch():
                 assert got == list(range(5)), (d, p, got)  # one Export per peer per epoch, tagged
                 assert fed.brokers[p].peers[d].epoch == 4
         msg = fed.router.calls("c", "/v2/export")[-1]
-        assert set(msg) >= {"domain_id", "epoch", "t_sent", "blocks", "rtt_min_ms", "rtt_ewma_ms"}
-        assert all({"count", "full", "price", "reserve"} <= set(b) for b in msg["blocks"].values())
+        assert set(msg) == {"domain_id", "epoch", "t_sent", "blocks", "rtt_min_ms"}
+        assert all(set(b) == {"count", "price", "reserve"} for b in msg["blocks"].values())
         await fed.close()
 
     asyncio.run(go())
@@ -160,8 +160,8 @@ def test_two_phase_reservation_over_http_aborts_on_refusal():
         d = (await fed.submit(offered("r2", origin="E2")))["decision"]
         assert d["route_id"] == "cqi_chain/E2/E1/cb" and d["reject_reason"] is None
         calls = [(h, p) for h, _, p, _ in fed.router.log[n:] if p != "/v2/segment"]
-        assert calls[:7] == [("e2", "/v2/submit"), ("e1", "/v2/reserve"), ("c", "/v2/reserve"), ("e1", "/v2/alive"),
-                             ("c", "/v2/alive"), ("e1", "/v2/commit"), ("c", "/v2/commit")]
+        assert calls[:5] == [("e2", "/v2/submit"), ("e1", "/v2/reserve"), ("c", "/v2/reserve"), ("e1", "/v2/commit"),
+                             ("c", "/v2/commit")]  # Commit refuses a lapsed hold itself: no Alive round trip
         cloud = routes.tier_segments(routes.TEMPLATES["cqi_chain"]())["cloud"]
         assert {s for s, vm in d["stage_vms"].items() if vm in ("vm3", "vm4")} >= {
             s for s in cloud if routes.stage_class(routes.TEMPLATES["cqi_chain"]().get_stage(s)) == "model"}

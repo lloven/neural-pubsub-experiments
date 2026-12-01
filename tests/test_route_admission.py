@@ -290,8 +290,8 @@ def test_gov0_disables_host_recheck():
 # ------------------------------------------------------------ V4c binding addition: atomic across a tick
 
 
-def test_tick_between_alive_and_commit_keeps_the_hold():
-    """A host that ticks between /v2/alive and /v2/commit keeps the hold (it carries its epoch tag and the new
+def test_tick_between_reserve_and_commit_keeps_the_hold():
+    """A host that ticks between /v2/reserve and /v2/commit keeps the hold (it carries its epoch tag and the new
     epoch's budget is taken by it), so the route commits on every host."""
     hosts, view, _ = federation()
     c = hosts["C"]
@@ -319,7 +319,7 @@ def test_carried_hold_aborted_restores_the_new_budget():
     assert c.budget[("C", "all")] == c.counts[("C", "all")]
 
 
-@pytest.mark.parametrize("fail", ["none", "raise"])
+@pytest.mark.parametrize("fail", ["none", "raise", "lost_reply"])
 def test_failed_commit_unwinds_every_host(fail):
     """Commit is never partial: a host whose commit fails (lapsed hold, lost call) makes every host that already
     committed unwind it, with no residual O_v, live slot or hold anywhere, and a reason."""
@@ -327,7 +327,12 @@ def test_failed_commit_unwinds_every_host(fail):
     e1, c = hosts["E1"], hosts["C"]
     before = {d: dict(h.budget) for d, h in hosts.items()}
 
+    plain = c.commit
+
     def broken(hid, stages):
+        if fail == "lost_reply":  # the Commit takes effect at the host; its reply never comes back
+            plain(hid, stages)
+            raise RuntimeError("reply lost")
         if fail == "raise":
             raise RuntimeError("commit lost")
         return None
@@ -338,6 +343,18 @@ def test_failed_commit_unwinds_every_host(fail):
     for h in hosts.values():
         assert all(h.work.outstanding(v) == 0 for v in h.vms) and not any("r1" in s for s in h.live.values())
     assert not e1._holds and e1.budget == before["E1"]
+    assert not c._holds and c.budget == before["C"] and "r1" not in c._committed_in
+
+
+def test_lapsed_hold_is_refused_at_commit_without_an_alive_check():
+    """Commit refuses a lapsed hold itself, so the coordinator sends no separate Alive before committing."""
+    hosts, view, _ = federation()
+    for h in hosts.values():
+        h.alive = lambda hid: pytest.fail("Alive round trip")
+    hosts["C"].ttl_s = -1.0  # every C hold has lapsed by its Commit
+    _, d = hosts["E1"].admit(offered("r1"), view, hosts)
+    assert d.route_id is None and d.reject_reason == "capacity"
+    assert all(not any("r1" in s for s in h.live.values()) for h in hosts.values())
 
 
 @pytest.mark.parametrize("allocator", ["DEPR", "DEPF"])

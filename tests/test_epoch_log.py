@@ -38,10 +38,11 @@ def test_every_record_carries_epoch_index(tmp_path):
         el.EpochRecord(run_id="r1", domain="C", t_tick=0.0)  # epoch has no default
     with pytest.raises(ValueError):
         log.write(_record(epoch=None))
-    msg = el.export_message("E1", 7, 1014.0, counts={("E1", "cb"): 3}, full={("E1", "cb"): 5},
-                            prices={("E1", "cb"): 0.2}, rtt_min_ms={"C": 11.0}, rtt_ewma_ms={"C": 14.0})
+    msg = el.export_message("E1", 7, 1014.0, counts={("E1", "cb"): 3}, prices={("E1", "cb"): 0.2},
+                            rtt_min_ms={"C": 11.0})
     assert msg["epoch"] == 7 and msg["domain_id"] == "E1"
-    assert msg["blocks"] == {"E1/cb": {"count": 3, "full": 5, "price": 0.2, "reserve": None}}
+    assert msg["blocks"] == {"E1/cb": {"count": 3, "price": 0.2, "reserve": None}}  # only what a receiver reads
+    assert set(msg) == {"domain_id", "epoch", "t_sent", "blocks", "rtt_min_ms"}
 
 
 def test_log_roundtrip_has_replay_fields(tmp_path):

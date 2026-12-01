@@ -211,14 +211,15 @@ def read_run(run_dir) -> list[EpochRecord]:
     return sorted(recs, key=lambda r: (r.epoch, r.domain))
 
 
-def export_message(domain: str, epoch: int, t_sent: float, counts: Mapping[Block, int], full: Mapping[Block, int],
+def export_message(domain: str, epoch: int, t_sent: float, counts: Mapping[Block, int],
                    prices: Mapping[Block, float], rtt_min_ms: Mapping[str, float],
-                   rtt_ewma_ms: Mapping[str, float], reserve: Mapping[Block, float] = {}) -> dict:
-    """The /v2/export body (07b:87), tagged with the epoch index; ``reserve`` is each block's reserve price (FED0)."""
+                   reserve: Mapping[Block, float] = {}) -> dict:
+    """The /v2/export body (07b:87), tagged with the epoch index; ``reserve`` is each block's reserve price (FED0).
+    It carries only what a receiver reads; ``full`` and the RTT EWMA stay in the sender's epoch log."""
     return {"domain_id": domain, "epoch": epoch, "t_sent": t_sent,
-            "blocks": {block_id(b): {"count": n, "full": full.get(b), "price": prices.get(b), "reserve": reserve.get(b)}
+            "blocks": {block_id(b): {"count": n, "price": prices.get(b), "reserve": reserve.get(b)}
                        for b, n in counts.items()},
-            "rtt_min_ms": dict(rtt_min_ms), "rtt_ewma_ms": dict(rtt_ewma_ms)}
+            "rtt_min_ms": dict(rtt_min_ms)}
 
 
 # ------------------------------------------------------------------ run manifest

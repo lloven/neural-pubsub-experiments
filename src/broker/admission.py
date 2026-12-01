@@ -10,7 +10,7 @@ F-1: a hold decrements the budget; only the abort of an uncommitted hold (or
 its ttl lapse, an explicit abort) restores it; a completion frees O_v for the
 next export and never raises the current budget. A hold carries its epoch tag
 and survives the host's tick until it is committed or aborted: the new epoch's
-budget is taken by it (V4c binding addition), so a tick between Alive and
+budget is taken by it (V4c binding addition), so a tick between Reserve and
 Commit cannot break a route. A Reserve whose tag is not the host's epoch is
 refused with ``epoch_skew``. Commit writes O_v and assigns each model stage its
 VM; it is never partial: if any host's Commit fails, every host that committed
@@ -367,8 +367,9 @@ class DomainHost:
             self.budget[h.block] += 1
 
     def commit(self, hid: str, stages) -> dict[str, str] | None:
-        """Write the hold's model stages into O_v, each on its VM; None if the hold is gone."""
-        if not self.alive(hid):
+        """Write the hold's model stages into O_v, each on its VM; None if the hold is gone (lapsed or aborted)."""
+        self._expire()
+        if hid not in self._holds:
             return None
         h = self._holds.pop(hid)
         if h.placed is not None:  # SL: the placement held at Reserve
@@ -544,11 +545,9 @@ def uncommit_route(route: Route, req_id: str, hosts: Mapping[str, DomainHost]) -
 
 
 def _commit_all(held, stages: Mapping[str, list], req_id: str) -> tuple[dict[str, str] | None, str | None]:
-    """Commit every hold once all are alive; a failed Commit unwinds the hosts that committed, aborts the rest."""
-    if not all(h.alive(x) for h, x, _ in held):
-        for h, x, _ in held:
-            h.abort(x)
-        return None, "capacity"  # a hold lapsed before commit
+    """Commit every hold in turn (a host refuses a lapsed hold at Commit, so no Alive round trip precedes it); a failed
+    Commit unwinds the hosts that committed and aborts the rest. The failing host is also told to uncommit (idempotent,
+    keyed by req_id): a Commit that took effect there but lost its reply leaves no work behind."""
     vms: dict[str, str] = {}
     for n, (h, x, d) in enumerate(held):
         try:
@@ -560,6 +559,7 @@ def _commit_all(held, stages: Mapping[str, list], req_id: str) -> tuple[dict[str
                 h2.uncommit(req_id)
             for h2, x2, _ in held[n:]:
                 h2.abort(x2)
+            h.uncommit(req_id)  # after its abort: a Commit still in flight then finds no hold
             return None, "capacity"
         vms.update(got)
     return vms, None

@@ -17,7 +17,7 @@ hosts the in-process market components behind HTTP:
   value, deadline, sovereign tag) or a W5 event (revoke or append) on an
   admitted request. Posted arms (DEP, MKT0, DEPF and the switches) decide at arrival;
   EXA and CBBA hold epoch-k arrivals and decide at tick k + 1 under tag k + 1.
-- Broker-to-broker: ``/v2/reserve``, ``/v2/alive``, ``/v2/commit``, ``/v2/abort``
+- Broker-to-broker: ``/v2/reserve``, ``/v2/commit``, ``/v2/abort``, ``/v2/uncommit``
   (the atomic two-phase route reservation, coordinated by the origin edge),
   ``/v2/segment`` (a route segment hand-off), ``/v2/complete``,
   ``/v2/release``, ``/v2/revoke``, ``/v2/fragment`` (an append's recipe for
@@ -354,7 +354,6 @@ class PeerHost:
         self.epoch: Optional[int] = None
         self.t_tick: Optional[float] = None
         self.counts: dict = {}
-        self.full: dict = {}
         self.prices: dict = {}
         self.reserve_prices: dict = {}
         self.rtt_min_ms: dict[str, float] = {}
@@ -367,7 +366,6 @@ class PeerHost:
         blocks = {parse_block(b): v for b, v in msg["blocks"].items()}
         self.epoch, self.t_tick = msg["epoch"], msg["t_sent"]
         self.counts = {b: v["count"] for b, v in blocks.items()}
-        self.full = {b: v["full"] for b, v in blocks.items()}
         self.prices = {b: v["price"] for b, v in blocks.items()}
         self.reserve_prices = {b: v.get("reserve") for b, v in blocks.items()}
         self.rtt_min_ms = dict(msg.get("rtt_min_ms") or {})
@@ -397,12 +395,6 @@ class PeerHost:
         body = {"stages": [dataclasses.asdict(s) for s in stages], "req_id": req_id, "tag": tag,
                 "request": None if request is None else {"sovereign": bool(request.sovereign), "origin": request.origin}}
         return self._reserve(body)
-
-    def alive(self, hid: str) -> bool:
-        try:
-            return self.call("/v2/alive", {"hold": hid})["alive"]
-        except httpx.HTTPError:
-            return False
 
     def abort(self, hid: str) -> None:
         self._req_of.pop(hid, None)
@@ -712,8 +704,7 @@ class DomainBroker:
         closing, self._closing = self._closing, None
         with self.diag.span("close_write"):
             self._close(closing)
-        msg = export_message(self.domain, k, rec.t_tick, rec.export, rec.full, rec.prices, rtt_min, rtt_ewma,
-                             rec.reserve_prices)
+        msg = export_message(self.domain, k, rec.t_tick, rec.export, rec.prices, rtt_min, rec.reserve_prices)
         if self.flags.sl:  # stage items: the posted stage-type prices and the residual thread-seconds per VM
             msg.update(stage_type_posted_price=rec.stage_type_posted_price, residuals_s=rec.residuals_s,
                        outside_proved_region=True)
@@ -1932,10 +1923,6 @@ class DomainBroker:
             hid, why = await broker._host_call(broker.host.reserve, parse_block(body["block"]), body["req_id"],
                                             body["tag"], request=req, route=route)
             return {"hold": hid, "reason": why}
-
-        @app.post("/v2/alive")
-        async def alive(body: dict) -> dict:
-            return {"alive": await broker._host_call(broker.host.alive, body["hold"])}
 
         @app.post("/v2/abort")
         async def abort(body: dict) -> dict:
