@@ -6,7 +6,7 @@ requests whose origin is its own site to its own ingress broker's ``POST /v2/sub
 origin shares (0.55 / 0.45, W4's shift) are applied inside the sequence, so they hold across the two.
 
 W5 (M-4): an admitted parent's revoke or append is posted to the same endpoint (``{"req_id", "event"}``)
-``delay_frac`` x its deadline after admission. Every submit carries ``"wait": true``: a batched arm (EXA, CBBA,
+``delay_frac`` x its lead (``DynamicEvent.lead_s``, inside the pipeline's lifetime) after admission. Every submit carries ``"wait": true``: a batched arm (EXA, CBBA,
 HBA) then replies when tick k + 1 decides the request (a posted arm decides at arrival and ignores it), and every
 reply carries ``t_admit``, the origin's launch time, which anchors the event (V4c ruling 1). An event for a
 request that was not admitted reaches the broker as ``not_running`` and is logged.
@@ -43,9 +43,14 @@ def admission_time(reply: dict) -> Optional[float]:
     return reply.get("t_admit")
 
 
+def fire_time(req: ws.OfferedRequest, t_admit: float) -> float:
+    """When an admitted parent's event fires: ``delay_frac`` x its lead after admission, before its target."""
+    return t_admit + req.event.delay_frac * req.event.lead_s
+
+
 class W5Events:
-    """W5 event timing (M-4; V9 applies the event): an admitted parent's revoke or append is posted
-    ``delay_frac`` x its deadline after its admission. ``admitted`` returns the fire time (None: no event)."""
+    """W5 event timing (M-4; V9 applies the event): an admitted parent's revoke or append is posted at
+    ``fire_time``. ``admitted`` returns the fire time (None: no event)."""
 
     def __init__(self, post: Post, *, now=time.time, sleep=asyncio.sleep) -> None:
         self._post, self._now, self._sleep = post, now, sleep
@@ -54,7 +59,7 @@ class W5Events:
     async def admitted(self, req: ws.OfferedRequest, t_admit: float) -> Optional[float]:
         if req.event is None:
             return None
-        t_fire = t_admit + req.event.delay_frac * req.deadline_ms / 1000
+        t_fire = fire_time(req, t_admit)
         await self._sleep(max(0.0, t_fire - self._now()))
         self.replies.append(await self._post({"req_id": req.req_id, "event": enc_event(req.event)}))
         return t_fire
@@ -131,7 +136,8 @@ def offered_from_deploy(args) -> list:
                     origins=None if set(topo.edges) == set(ws.DEFAULT_ORIGINS) else list(topo.edges))
     return ws.offered_sequence(duration_s=args.warmup + args.duration, topology=topo, service_s=service,
                                rtt_min_s=rtt, kappa=args.kappa, substreams=ws.Substreams(args.seed),
-                               deadline_slack_s=ws.deadline_slack_s(args.deadline, args.epoch_s), **w)
+                               deadline_slack_s=ws.deadline_slack_s(args.deadline, args.epoch_s),
+                               append_wait_s=ws.append_wait_s(args.epoch_s), **w)
 
 
 def _parse_args(argv=None):

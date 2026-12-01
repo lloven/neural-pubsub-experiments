@@ -159,7 +159,7 @@ def dec_stage(d: Mapping) -> Stage:
 def dec_event(d: Mapping) -> DynamicEvent:
     return DynamicEvent(d["kind"], d.get("delay_frac", 0.0), d.get("stage_id"),
                         tuple(dec_stage(s) for s in d.get("stages") or ()), tuple(d.get("after") or ()),
-                        dec_request(d["fragment"]) if d.get("fragment") else None)
+                        dec_request(d["fragment"]) if d.get("fragment") else None, d.get("lead_s", 0.0))
 
 
 def enc_item(item) -> dict:

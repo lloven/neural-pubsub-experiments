@@ -183,14 +183,21 @@ def market_demand(dag) -> float:
     )
 
 
-def critical_path_s(dag, route: routes.Route, origin: str, service_s: ServiceTable) -> float:
-    """CP0_r: zero-queue longest path, each stage at its host's unloaded service time."""
+def stage_times(dag, route: routes.Route, origin: str, service_s: ServiceTable) -> tuple[dict, dict]:
+    """(start, finish) per stage from admission at zero queue, each stage at its host's unloaded service time."""
     host = {"local": origin, "edge": route.edge, "cloud": route.domains[-1]}
     tier = {s: t for t, ids in routes.tier_segments(dag).items() for s in ids}
+    start: dict[str, float] = {}
     fin: dict[str, float] = {}
     for s in dag.topological_sort():
-        fin[s] = max((fin[p] for p in dag.predecessors(s)), default=0.0) + service_s(host[tier[s]], dag.get_stage(s))
-    return max(fin.values())
+        start[s] = max((fin[p] for p in dag.predecessors(s)), default=0.0)
+        fin[s] = start[s] + service_s(host[tier[s]], dag.get_stage(s))
+    return start, fin
+
+
+def critical_path_s(dag, route: routes.Route, origin: str, service_s: ServiceTable) -> float:
+    """CP0_r: zero-queue longest path, each stage at its host's unloaded service time."""
+    return max(stage_times(dag, route, origin, service_s)[1].values())
 
 
 def route_rtt_s(route: routes.Route, origin: str, rtt_min_s: Mapping) -> float:
@@ -221,6 +228,14 @@ def deadline_slack_s(level: str, delta_s: float) -> float:
     return DEADLINE_SLACK_EPOCHS[level] * delta_s
 
 
+def append_wait_s(delta_s: float) -> float:
+    """The longest a batching arm (EXA) holds an append's fragment before clearing it: the fragment bids at the
+    tick after its event and clears one epoch later, after the export wait (``admission.exa_wait_s``, repeated
+    here so the workload imports no broker). Added to every append deadline, so a batching arm meets an append
+    whenever a non-batching arm with the same service could."""
+    return delta_s + min(delta_s / 4, 0.5)
+
+
 # ---------------------------------------------------------------------------
 # Offered sequence
 # ---------------------------------------------------------------------------
@@ -245,7 +260,9 @@ class OfferedRequest:
 class DynamicEvent:
     """W5 (M-4): one revoke or append, applied only if the pipeline is admitted.
 
-    It fires ``delay_frac`` x the parent's deadline after admission (V9 applies it).
+    It fires ``delay_frac`` x ``lead_s`` after admission (V9 applies it): ``lead_s`` is the earliest, over the
+    parent's routes at zero queue, that its target is reached (a revoke: the revoked stage's start; an append:
+    the finish of the step it follows), so the event reaches a live pipeline and the realised share is f.
     revoke: ``stage_id`` is skipped (its successors take its predecessor's output).
     append: ``stages`` follow ``after`` in the tier of the parent's last market
     stage; ``fragment`` is the next-epoch request that buys them.
@@ -257,30 +274,42 @@ class DynamicEvent:
     stages: tuple = ()
     after: tuple = ()
     fragment: Optional[OfferedRequest] = None
+    lead_s: float = 0.0
 
 
-def _event(parent: OfferedRequest, dag, draws, kappa, topology, service_s, slack_s=0.0) -> Optional[DynamicEvent]:
+def _lead_s(parent: OfferedRequest, dag, topology, service_s, stage_id: str, finish: bool) -> float:
+    """The earliest, over the parent's uncapped routes, that *stage_id* starts (or finishes) at zero queue."""
+    rs = routes.admissible_routes(routes.RouteRequest(parent.template, parent.origin), topology)
+    return min(stage_times(dag, r, parent.origin, service_s)[finish][stage_id] for r in rs)
+
+
+def _event(parent: OfferedRequest, dag, draws, kappa, topology, service_s, slack_s=0.0,
+           wait_s=0.0) -> Optional[DynamicEvent]:
     u_kind, u_stage, u_delay = draws
     seg = routes.tier_segments(dag)
     market = [s for t in ("edge", "cloud") for s in seg[t] if routes.stage_class(dag.get_stage(s)) == "model"]
     if u_kind < 0.5:
         cand = [s for s in market if dag.predecessors(s) and dag.successors(s)]
-        return DynamicEvent("revoke", u_delay, stage_id=cand[int(u_stage * len(cand))])
+        sid = cand[int(u_stage * len(cand))]
+        return DynamicEvent("revoke", u_delay, stage_id=sid,
+                            lead_s=_lead_s(parent, dag, topology, service_s, sid, finish=False))
     tier = "cloud" if seg["cloud"] else "edge"
     last = dag.get_stage([s for s in market if s in seg[tier]][-1])
     # ponytail: the appended step copies the parent's last market stage (same model, tier, size).
     new = dataclasses.replace(last, id=f"{last.id}_app", metadata=dict(last.metadata))
-    hosts = [topology.edges[parent.origin].parent] if tier == "cloud" else list(topology.edges)
+    # the parent's own host for the step: its cloud, or (edge-only) its origin edge, never the fastest of all edges
+    host = topology.edges[parent.origin].parent if tier == "cloud" else parent.origin
     frag = dataclasses.replace(
         parent,
         req_id=f"{parent.req_id}.a",
         t=None,
         value=kappa * new.computational_demand * parent.u_value,
-        deadline_ms=1000 * (2 * min(service_s(h, new) for h in hosts) + slack_s),
+        deadline_ms=1000 * (2 * service_s(host, new) + wait_s + slack_s),
         event=None,
         parent_id=parent.req_id,
     )
-    return DynamicEvent("append", u_delay, stages=(new,), after=(last.id,), fragment=frag)
+    return DynamicEvent("append", u_delay, stages=(new,), after=(last.id,), fragment=frag,
+                        lead_s=_lead_s(parent, dag, topology, service_s, last.id, finish=True))
 
 
 def offered_sequence(
@@ -297,8 +326,10 @@ def offered_sequence(
     p_sov: float = 0.3,
     dynamic_f: float = 0.0,
     deadline_slack_s: float = 0.0,
+    append_wait_s: float = 0.0,
 ) -> list[OfferedRequest]:
-    """The run's offered requests in arrival order (v = kappa a_tau U[1, 2], d per M-3 plus ``deadline_slack_s``)."""
+    """The run's offered requests in arrival order (v = kappa a_tau U[1, 2], d per M-3 plus ``deadline_slack_s``);
+    a W5 append's deadline also carries ``append_wait_s`` (``append_wait_s(Delta)``, the batching arms' wait)."""
     rng = {s: substreams.rng(s) for s in STREAMS}
     deadlines: dict = {}
     out = []
@@ -314,7 +345,8 @@ def offered_sequence(
         rid = f"r{i:06d}"
         req = OfferedRequest(rid, rid, t, template, origin, sovereign, u, kappa * market_demand(dag) * u, 1000 * (deadlines[(template, origin)] + deadline_slack_s))
         if dyn[0] < dynamic_f:
-            req = dataclasses.replace(req, event=_event(req, dag, dyn[1:], kappa, topology, service_s, deadline_slack_s))
+            req = dataclasses.replace(req, event=_event(req, dag, dyn[1:], kappa, topology, service_s, deadline_slack_s,
+                                                        append_wait_s))
         out.append(req)
     return out
 

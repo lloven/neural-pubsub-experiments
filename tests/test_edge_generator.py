@@ -109,14 +109,14 @@ def test_event_round_trips_through_the_broker_codec():
     assert kinds == {"revoke", "append"}
 
 
-def test_w5_posts_event_delay_frac_times_deadline_after_admission():
-    ev = ws.DynamicEvent("revoke", 0.25, stage_id="s1")
+def test_w5_posts_event_delay_frac_times_its_lead_after_admission():
+    ev = ws.DynamicEvent("revoke", 0.25, stage_id="s1", lead_s=2.0)
     parent = ws.OfferedRequest("r1", "r1", 1.0, "cqi_chain", "E1", False, 1.5, 3.0, 2000.0, event=ev)
     plain = dataclasses.replace(parent, req_id="r2", event=None)
     ft = FakeTime(10.2)
     post = Poster(ft, lambda b: {"status": "applied"})
     w5 = eg.W5Events(post, now=ft.now, sleep=ft.sleep)
-    assert ft.run(w5.admitted(parent, t_admit=10.0)) == pytest.approx(10.5)  # 10 + 0.25 x 2 s
+    assert ft.run(w5.admitted(parent, t_admit=10.0)) == pytest.approx(10.5)  # 10 + 0.25 x the 2 s lead
     assert post.calls == [(pytest.approx(10.5), {"req_id": "r1", "event": eg.enc_event(ev)})]
     assert ft.run(w5.admitted(plain, t_admit=10.0)) is None and len(post.calls) == 1  # no event, no post
     ft.t = 99.0
@@ -149,7 +149,7 @@ def test_admitted_parents_get_their_event_and_rejected_ones_do_not():
     by_id = {r.req_id: r for r in seq}
     for t, b in events:
         r = by_id[b["req_id"]]
-        assert t == pytest.approx(r.t + 0.7 + r.event.delay_frac * r.deadline_ms / 1000)  # anchored on t_admit
+        assert t == pytest.approx(r.t + 0.7 + r.event.delay_frac * r.event.lead_s)  # anchored on t_admit
     assert [x["req_id"] for x in out if x["kind"] == "request"] == [r.req_id for r in seq]  # one log row each
     assert sum(x["kind"] == "event" for x in out) == len(admit)
 
@@ -171,3 +171,38 @@ def test_single_template_mix_offers_that_template_only(tmp_path):
     mixed = eg.offered_from_deploy(eg._parse_args(base))
     assert one and {r.template for r in one} == {"cqi_chain"}
     assert len({r.template for r in mixed}) == 3
+
+
+def _zero_queue(dag, route, origin):
+    """(start, finish) per stage on *route* at the unloaded service times, hand-offs free: the earliest a stage
+    can start or finish once its pipeline is admitted."""
+    host = {"local": origin, "edge": route.edge, "cloud": route.domains[-1]}
+    tier = {s: t for t, ids in ws.routes.tier_segments(dag).items() for s in ids}
+    start, fin = {}, {}
+    for s in dag.topological_sort():
+        start[s] = max((fin[p] for p in dag.predecessors(s)), default=0.0)
+        fin[s] = start[s] + SERVICE(host[tier[s]], dag.get_stage(s))
+    return start, fin
+
+
+@pytest.mark.parametrize("f", [0.1, 0.3])
+def test_w5_events_reach_a_live_pipeline_so_the_realised_share_is_f(f):
+    """The paper's W5: a seeded fraction f of admitted pipelines revokes or appends a step. An event takes effect
+    only if it reaches its pipeline in time: a revoke before the revoked stage starts, an append before the step it
+    follows finishes. Every request admitted at arrival, on any admissible route: the share whose event takes
+    effect is f."""
+    seq = _seq(seed=5, duration_s=600.0, f=f)
+    hit = 0
+    for r in seq:
+        if r.event is None:
+            continue
+        dt = eg.fire_time(r, t_admit=r.t) - r.t
+        dag = ws.routes.TEMPLATES[r.template]()
+        for route in ws.routes.admissible_routes(r, TOPO):
+            start, fin = _zero_queue(dag, route, r.origin)
+            due = start[r.event.stage_id] if r.event.kind == "revoke" else fin[r.event.after[-1]]
+            if dt >= due:
+                break
+        else:
+            hit += 1
+    assert hit / len(seq) == pytest.approx(f, abs=0.02)

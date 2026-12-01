@@ -98,12 +98,29 @@ def test_append_carries_stage_list_in_same_family():
         assert (frag.agent_id, frag.parent_id, frag.template, frag.origin) == (r.agent_id, r.req_id, r.template, r.origin)
         u_parent = r.value / ws.market_demand(dag)
         assert frag.value == pytest.approx(s.computational_demand * u_parent)
-        hosts = ["C"] if tier == "cloud" else list(TOPO.edges)
-        assert frag.deadline_ms == pytest.approx(2000 * min(_service(h, s) for h in hosts))
+        host = "C" if tier == "cloud" else r.origin  # an edge-only parent's own edge, never the fastest edge
+        assert frag.deadline_ms == pytest.approx(2000 * _service(host, s))
         # The parent's menu fixes the fragment's one-route menu inside the family (V2).
         parent = routes.admissible_routes(r, TOPO)[0]
         (fr,) = routes.admissible_routes(frag, TOPO, fragment=parent)
         assert {routes.TIER_OF_DOMAIN[s.metadata["domain"]]} == {"cloud" if fr.blocks == (("C", "all"),) else "edge"}
+
+
+def test_append_deadline_leaves_a_batching_arm_its_clearing_wait():
+    """An append's fragment is decided at the next tick; a batching arm (EXA) clears it up to Delta + its export
+    wait later. The append deadline adds that wait to twice the step's service, so a batching arm meets an append
+    whenever a non-batching arm with the same service could (2 x service), and the fraction f is unchanged."""
+    from src.broker import admission as adm
+
+    assert ws.append_wait_s(1.5) == pytest.approx(1.5 + adm.exa_wait_s(1.5))
+    assert ws.append_wait_s(4.0) == pytest.approx(4.0 + adm.exa_wait_s(4.0))
+    base = _offered(name="W5", f=0.3, duration=600.0)
+    wide = _offered(name="W5", f=0.3, duration=600.0, append_wait_s=ws.append_wait_s(1.5))
+    assert [r.event and r.event.kind for r in base] == [r.event and r.event.kind for r in wide]  # f unchanged
+    for a, b in zip(base, wide):
+        if a.event and a.event.kind == "append":
+            assert b.event.fragment.deadline_ms == pytest.approx(a.event.fragment.deadline_ms + 1000 * ws.append_wait_s(1.5))
+            assert b.deadline_ms == a.deadline_ms  # the parent's deadline is M-3's
 
 
 def test_substreams_independent():
