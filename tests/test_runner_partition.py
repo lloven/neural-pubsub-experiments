@@ -240,3 +240,24 @@ def test_an_agent_still_down_after_its_restart_stops_the_run(vms, monkeypatch):
     _start_with_waits(monkeypatch, [False, False], up={"vm1", "vm2", "vm4"})
     with pytest.raises(RuntimeError, match="vm3"):
         m.start_tc_agents()
+
+
+def test_tc_calls_outlast_resolver_stalls(monkeypatch):
+    """A tc call through sudo on a VM can stall in 5 s resolver quanta (11 s seen on a /shape): /shape, /isolate
+    and /heal wait out several such stalls; the heartbeat probes keep their own short timeouts."""
+    seen = []
+
+    class Resp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return b"{}"
+
+    def urlopen(req, timeout=None):
+        seen.append((req.full_url.rsplit("/", 1)[-1], timeout))
+        return Resp()
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    monkeypatch.setattr(m, "load_wan", lambda rtt_ms=None: {"pairs": {}, "jitter_ms": 0})
+    monkeypatch.setattr(m, "delay_tables", lambda wan: {vm.name: {} for vm in m.VMS})
+    m.shape_wan()
+    assert seen and all(p == "shape" and t >= m.TC_CALL_TIMEOUT_S >= 30 for p, t in seen)
+    assert m._agent_up(m.VMS[0]) and seen[-1] == ("heartbeat", 2.0)

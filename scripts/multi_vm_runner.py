@@ -181,6 +181,7 @@ WAN_FILE = DEPLOY_DIR / "wan.yaml"
 TC_AGENT_PORT = 8092      # src.measurement.tc_agent.AGENT_PORT (stdlib, VM side)
 TC_HEARTBEAT_TIMEOUT_S = 180
 TC_HEARTBEAT_EVERY_S = 30.0
+TC_CALL_TIMEOUT_S = 30.0  # a tc call via sudo can stall in 5 s resolver quanta on a VM (11 s seen); heartbeats pass their own
 TC_SESSION = "nps-tc"
 #: Every non-inference process on a VM (brokers, workers, generators, the tc agent) runs on the control core, the
 #: same for every arm (orchestrator ruling R5); the inference server has the bench's cpuset.
@@ -237,7 +238,7 @@ def delay_tables(wan: dict) -> dict[str, dict[str, dict]]:
 
 
 def _agent_post(vm: VMConfig, path: str, body: dict | None = None,
-                timeout: float = 10.0) -> dict:
+                timeout: float = TC_CALL_TIMEOUT_S) -> dict:
     """POST to *vm*'s tc agent; raises unless it answers 200."""
     import json
     import urllib.error
