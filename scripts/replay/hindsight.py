@@ -1,29 +1,26 @@
 """Hindsight program and the epoch-myopia term over a window of K epochs (V9h; 08b:178 as redefined in
 planning/16 section 3 item 2). E-G only; no guarantee is attached.
 
-Carry-over model (shared by both programs): an admitted request's model stages enter O_v at
-admission, each at its logged mean service time, and stay until the pipeline completes at
-t_arrival + the sum of its model stages' service times on the route (serial, at the domain's
-faster VM), or until a logged revocation of that stage, whichever comes first. The window's
-initial O_v (the first tick's logged ``outstanding_s``, clipped at C_v) is served within the
-first epoch (committed work within one epoch of service, R-1).
+Both programs face the same region per epoch: the exported counts N_b(j), each domain's export at its tick
+(``DomainHost``: the edge split at the logged weights, the exact cloud count) on C_v, the window's initial
+O_v (the first tick's logged ``outstanding_s``, clipped at C_v) carried in epoch 0 only (committed work within
+one epoch of service, R-1). Only carry-over links epochs, in units of the counts (R-4: full = used + export): an
+admitted pipeline holds one unit of each block of its route while its work on that block's domain is in service,
+until t_arrival + the sum of its model stages' service times on the route (serial, at the domain's faster VM), or
+a logged revocation of the stage, whichever comes first. In epoch j a block takes max(0, N_b(j) - carried) new
+admissions.
 
-W_hind(K): time-expanded binary program over the window's arrivals (their logged menus), on
-the exposed regions as rows per node and epoch: new admissions at their block's largest
-logged recipe (the Prop. 5 box; on the pooled cloud a recipe's seconds take each stage at
-the faster VM) plus the work still carried at that tick, within the node's C. An append is
-admitted only with its parent (z_frag <= z_parent) when the parent is in the window.
+W_hind(K): the time-expanded binary program over the window's arrivals (their logged menus) on those regions;
+an append is admitted only with its parent (z_frag <= z_parent) when the parent is in the window.
 
-W_myo(K): the replay's per-epoch exact rule (``exact.solve_welfare``, no batching wait)
-rolled forward on its own state through ``DomainHost`` (its own export, ledger and VM
-assignment) from the window's initial state, with the same carry-over model. An append
-whose parent it did not admit is never bid. Each export count lies in the box row and
-carried work at the faster VM never exceeds the committed work, so the myopic trajectory
-is feasible in the hindsight program and M_K = W_hind - W_myo >= 0 by construction.
+W_myo(K): the per-epoch exact rule (``exact.solve_welfare``, no batching wait) rolled forward on its own carried
+units. An append whose parent it did not admit is never bid. The myopic trajectory is feasible in the hindsight
+program, so M_K = W_hind - W_myo >= 0, and at K = 1 the two programs coincide (M_1 = 0): M_K is the horizon alone.
 """
 
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 from typing import Mapping, Sequence
 
@@ -41,10 +38,6 @@ TOPOLOGY = Path(__file__).resolve().parents[2] / "deploy" / "topology.yaml"
 
 def _fast(rec, key) -> float:
     return min(t[key] for t in rec.service_s.values())
-
-
-def _amax(rec, block) -> float:
-    return max(sum(n * _fast(rec, k) for k, n in r.items()) for r in rec.recipes[block])
 
 
 def _ticks(eps: Sequence[Epoch]) -> list[float]:
@@ -79,61 +72,85 @@ def _work(route: Route, a, ep: Epoch, t_tick: float, revoked: Mapping, tpd: floa
     return [(d, s, x, min(t_done, revoked.get((a.req_id, s.id), t_done))) for d, s, x in secs]
 
 
+def _held(route: Route, a, ep: Epoch, t_tick: float, revoked: Mapping, tpd: float) -> dict:
+    """Block -> until when ``a`` admitted on ``route`` holds a unit of it: its last stage on the block's domain."""
+    leave: dict[str, float] = {}
+    for d, _, _, t in _work(route, a, ep, t_tick, revoked, tpd):
+        leave[d] = max(leave.get(d, -np.inf), t)
+    return {b: leave.get(b[0], -np.inf) for b in route.blocks}
+
+
 def _parents(items) -> set:
     return {a.req_id for _, a, _ in items}
+
+
+def counts(eps: Sequence[Epoch], *, tpd: float, topology: Topology | None = None) -> list[dict]:
+    """N_b(j): each epoch's exported counts on C_v, the window's initial O_v in epoch 0 only."""
+    topo = topology or load_topology(TOPOLOGY)
+    out = []
+    for j, ep in enumerate(eps):
+        n = {}
+        for d, r in ep.hosts.items():
+            h = adm.DomainHost(d, topo, r.capacity_s, r.service_s, dict(r.recipes), tokens_per_demand=tpd,
+                               count_budget_s=None, now=lambda: 0.0)
+            if j == 0:
+                h.work.commit("__init__", {f"__init__@{v}": (v, min(o, r.capacity_s[v]))
+                                           for v, o in r.outstanding_s.items() if o > 0})
+            h.tick(j, tuple(r.weights) or (1.0, 1.0))
+            n.update(h.counts)
+        out.append(n)
+    return out
 
 
 # ---------------------------------------------------------------- W_hind
 
 
-def solve_hind(epochs: Sequence[Epoch], K: int = 10, *, tpd: float,
-               fixed: Mapping[str, str] | None = None) -> tuple[float | None, dict[str, str]]:
+def solve_hind(epochs: Sequence[Epoch], K: int = 10, *, tpd: float, fixed: Mapping[str, str] | None = None,
+               topology: Topology | None = None) -> tuple[float | None, dict[str, str]]:
     """(W_hind, req_id -> route_id); ``fixed`` pins the admitted set (value None if it is infeasible)."""
     eps = list(epochs[:K])
     ticks, revoked, items = _ticks(eps), _revoked(eps), _items(eps)
+    N = counts(eps, tpd=tpd, topology=topology)
     cols = [(i, r) for i, (_, _, rs) in enumerate(items) for r in rs]
     if not cols:
         return (0.0 if not fixed else None), {}
-    rows: dict = {}  # (epoch, node) -> {col: seconds}
-
-    def add(key, j, x):
-        rows.setdefault(key, {})
-        rows[key][j] = rows[key].get(j, 0.0) + x
-
+    new: dict = {}  # (epoch, block) -> cols admitted there
+    held: dict = {}  # (epoch, block) -> cols carried into it
     for c, (i, r) in enumerate(cols):
         j, a, _ = items[i]
         for b in r.blocks:
-            add((j, b[0]), c, _amax(eps[j].hosts[b[0]], b))
-        for d, _, x, t_leave in _work(r, a, eps[j], ticks[j], revoked, tpd):
+            new.setdefault((j, b), []).append(c)
+        for b, t_leave in _held(r, a, eps[j], ticks[j], revoked, tpd).items():
             for jj in range(j + 1, len(eps)):
-                if t_leave > ticks[jj] and d in eps[jj].hosts:
-                    add((jj, d), c, x)
-    n = len(cols)
+                if t_leave > ticks[jj] and b in N[jj]:
+                    held.setdefault((jj, b), []).append(c)
+    keys = sorted(new)
+    n, m = len(cols), len(keys)  # x per column; then per (epoch, block) row: excess e >= 0 and its switch z
+    big = float(n)
     A, ub = [], []
-    for (j, d), coef in rows.items():
-        h = eps[j].hosts[d]
-        init = sum(min(o, h.capacity_s[v]) for v, o in h.outstanding_s.items()) if j == 0 else 0.0
-        row = np.zeros(n)
-        row[list(coef)] = list(coef.values())
-        A.append(row)
-        ub.append(sum(h.capacity_s.values()) - init + TOL)
-    req = {}
+
+    def row(entries, bound):
+        x = np.zeros(n + 2 * m)
+        for k, v in entries:
+            x[k] += v
+        A.append(x)
+        ub.append(bound)
+
+    for q, (j, b) in enumerate(keys):  # new <= max(0, N - carried): new + carried - e <= N, e <= big z, new <= big (1 - z)
+        row([(c, 1.0) for c in new[(j, b)]] + [(c, 1.0) for c in held.get((j, b), [])] + [(n + q, -1.0)],
+            N[j].get(b, 0) + TOL)
+        row([(n + q, 1.0), (n + m + q, -big)], 0.0)
+        row([(c, 1.0) for c in new[(j, b)]] + [(n + m + q, big)], big + TOL)
+    req: dict = {}
     for c, (i, _) in enumerate(cols):
         req.setdefault(i, []).append(c)
     for i, cs in req.items():  # one route per request
-        row = np.zeros(n)
-        row[cs] = 1.0
-        A.append(row)
-        ub.append(1.0)
+        row([(c, 1.0) for c in cs], 1.0)
     ids = {a.req_id: i for i, (_, a, _) in enumerate(items)}
     for i, (_, a, _) in enumerate(items):  # z_frag <= z_parent
         if a.parent_id in ids and i in req:
-            row = np.zeros(n)
-            row[req[i]] = 1.0
-            row[req.get(ids[a.parent_id], [])] = -1.0
-            A.append(row)
-            ub.append(0.0)
-    lo, hi = np.zeros(n), np.ones(n)
+            row([(c, 1.0) for c in req[i]] + [(c, -1.0) for c in req.get(ids[a.parent_id], [])], 0.0)
+    lo, hi = np.zeros(n + 2 * m), np.array([1.0] * n + [big] * m + [1.0] * m)
     if fixed is not None:
         for c, (i, r) in enumerate(cols):
             lo[c] = hi[c] = float(fixed.get(items[i][1].req_id) == adm.route_id(r))
@@ -141,18 +158,19 @@ def solve_hind(epochs: Sequence[Epoch], K: int = 10, *, tpd: float,
                for q, rid in fixed.items()):
             return None, {}
     value = np.array([items[i][1].value for i, _ in cols])
-    out = milp(-value, constraints=LinearConstraint(np.array(A), -np.inf, np.array(ub)),
-               integrality=np.ones(n), bounds=Bounds(lo, hi))
+    out = milp(np.concatenate([-value, np.zeros(2 * m)]), constraints=LinearConstraint(np.array(A), -np.inf,
+                                                                                         np.array(ub)),
+               integrality=np.array([1] * n + [0] * m + [1] * m), bounds=Bounds(lo, hi))
     if out.status == 2:
         return None, {}
     if out.status != 0:
         raise RuntimeError(f"W_hind milp failed: {out.message}")
     won = {items[i][1].req_id: adm.route_id(r) for c, (i, r) in enumerate(cols) if out.x[c] > 0.5}
-    return float(value @ np.round(out.x)), won
+    return float(value @ np.round(out.x[:n])), won
 
 
-def w_hind(epochs: Sequence[Epoch], K: int = 10, *, tpd: float) -> float:
-    return solve_hind(epochs, K, tpd=tpd)[0]
+def w_hind(epochs: Sequence[Epoch], K: int = 10, *, tpd: float, topology: Topology | None = None) -> float:
+    return solve_hind(epochs, K, tpd=tpd, topology=topology)[0]
 
 
 # ---------------------------------------------------------------- W_myo
@@ -160,49 +178,27 @@ def w_hind(epochs: Sequence[Epoch], K: int = 10, *, tpd: float) -> float:
 
 def solve_myo(epochs: Sequence[Epoch], K: int = 10, *, tpd: float,
               topology: Topology | None = None) -> tuple[float, dict[str, str]]:
-    """(W_myo, req_id -> route_id): the per-epoch exact rule rolled forward on its own state."""
+    """(W_myo, req_id -> route_id): the per-epoch exact rule rolled forward on its own carried units."""
     eps = list(epochs[:K])
-    topo = topology or load_topology(TOPOLOGY)
     ticks, revoked, items = _ticks(eps), _revoked(eps), _items(eps)
+    N = counts(eps, tpd=tpd, topology=topology)
     parents = _parents(items)
-    clock = [ticks[0] if ticks else 0.0]
-    hosts: dict[str, adm.DomainHost] = {}
-    pending: list = []  # (t_leave, domain, req_id, stage_id)
+    carried: list = []  # (block, t_leave)
     won: dict[str, str] = {}
     welfare = 0.0
     for j, ep in enumerate(eps):
-        clock[0] = ticks[j]
-        for t_leave, d, rid, sid in [p for p in pending if p[0] <= ticks[j]]:
-            hosts[d].complete_stage(rid, sid)
-        pending = [p for p in pending if p[0] > ticks[j]]
-        for d, r in ep.hosts.items():
-            h = hosts.get(d)
-            if h is None:
-                h = hosts[d] = adm.DomainHost(d, topo, r.capacity_s, r.service_s, r.recipes, tokens_per_demand=tpd,
-                                              count_budget_s=None, now=lambda: clock[0])
-                if j == 0:  # the window's initial state, served within the first epoch
-                    h.work.commit("__init__", {f"__init__@{v}": (v, min(o, r.capacity_s[v]))
-                                               for v, o in r.outstanding_s.items() if o > 0})
-            elif j == 1:
-                h.work.release("__init__")
-            h.capacity = {v: r.capacity_s[v] for v in h.vms}
-            h.table, h.recipes = r.service_s, dict(r.recipes)
-            h.tick(j, tuple(r.weights) or (1.0, 1.0))
-        live = {d: h for d, h in hosts.items() if d in ep.hosts}
-        counts = {b: n for h in live.values() for b, n in h.counts.items()}
+        carried = [(b, t) for b, t in carried if t > ticks[j]]
+        used = Counter(b for b, _ in carried)
+        room = {b: max(0, x - used[b]) for b, x in N[j].items()}
         mine = [(a, rs) for jj, a, rs in items if jj == j and not (a.parent_id in parents and a.parent_id not in won)]
-        bids = [exact.Bid(a.req_id, a.agent_id, a.value, tuple(rs)) for a, rs in mine]
-        alloc = exact.solve_welfare(bids, counts)
+        alloc = exact.solve_welfare([exact.Bid(a.req_id, a.agent_id, a.value, tuple(rs)) for a, rs in mine], room)
         for a, _ in mine:
             r = alloc.routes[a.req_id]
             if r is None:
                 continue
-            _, why = adm.reserve_route(r, a.req_id, j, live, route_stages(r, a))
-            if why is not None:
-                raise RuntimeError(f"myopic award {a.req_id} on {adm.route_id(r)} refused: {why}")
             won[a.req_id] = adm.route_id(r)
             welfare += a.value
-            pending += [(t, d, a.req_id, s.id) for d, s, _, t in _work(r, a, ep, ticks[j], revoked, tpd)]
+            carried += list(_held(r, a, ep, ticks[j], revoked, tpd).items())
     return welfare, won
 
 
@@ -211,8 +207,8 @@ def w_myo(epochs: Sequence[Epoch], K: int = 10, *, tpd: float, topology: Topolog
 
 
 def m_k(epochs: Sequence[Epoch], K: int = 10, *, tpd: float, topology: Topology | None = None) -> float:
-    """The epoch-myopia term M_K = W_hind(K) - W_myo(K) (>= 0 by construction)."""
-    return w_hind(epochs, K, tpd=tpd) - w_myo(epochs, K, tpd=tpd, topology=topology)
+    """The epoch-myopia term M_K = W_hind(K) - W_myo(K) (>= 0 by construction, 0 at K = 1)."""
+    return w_hind(epochs, K, tpd=tpd, topology=topology) - w_myo(epochs, K, tpd=tpd, topology=topology)
 
 
 def w_dep(epochs: Sequence[Epoch]) -> float:

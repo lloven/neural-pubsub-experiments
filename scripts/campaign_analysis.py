@@ -722,6 +722,10 @@ def e_f(runs, root: Path, out: Path) -> dict:
     return {"cells": cells, "contrasts": con}
 
 
+#: E-G arms whose myopia and appended-step contrasts are reported: the posted rule the paper reports, DEP and EXA.
+MYOPIA_ARMS = ("DEP", "DEPR", "EXA")
+
+
 def e_g(runs, root: Path, out: Path) -> dict:
     eg = select(runs, experiment="E-G")
     per_run = []
@@ -730,7 +734,7 @@ def e_g(runs, root: Path, out: Path) -> dict:
         tot = cached_hindsight(d, out / "epochs")
         frag, first = fragment_stats(d)
         per_run.append({"arm": r["arm"], "dynamic_f": r["dynamic_f"], "seed": r["seed"], "m_k": tot["m_k"],
-                        "w_p_total": tot["w_p"], "m_k_share_of_w_p": tot["m_k"] / tot["w_p"] if tot["w_p"] else None,
+                        "w_myo": tot["w_myo"], "m_k_share_of_w_myo": tot["m_k_share_of_w_myo"],
                         "w_hind_minus_w_dep": tot["w_hind_minus_w_dep"], "windows": tot["hindsight_windows"],
                         "replay_epochs_failed": tot["epochs_failed"], "gates_ok": True, **frag, **first,
                         "completion": r["completion"], "realised_welfare": r["realised_welfare"],
@@ -740,13 +744,13 @@ def e_g(runs, root: Path, out: Path) -> dict:
     metrics = [k for k in per_run[0] if k not in ("arm", "dynamic_f", "seed", "gates_ok")]
     cells = cell_stats(per_run, metrics, ("arm", "dynamic_f"))
     write_csv(out / "E-G_cells.csv", cells)
-    con = [paired(by_seed(per_run, "m_k_share_of_w_p", arm=a, dynamic_f=0.3),
-                  by_seed(per_run, "m_k_share_of_w_p", arm=a, dynamic_f=0.1), f"M_K share of W*(P), f 0.3 minus 0.1, {a}")
-           for a in ("DEP", "EXA")]
+    con = [paired(by_seed(per_run, "m_k_share_of_w_myo", arm=a, dynamic_f=0.3),
+                  by_seed(per_run, "m_k_share_of_w_myo", arm=a, dynamic_f=0.1), f"M_K share of W_myo, f 0.3 minus 0.1, {a}")
+           for a in MYOPIA_ARMS if select(per_run, arm=a)]
     con += [paired(by_seed(per_run, "frag_rejected_share", arm=a, dynamic_f=f),
                    by_seed(per_run, "first_rejected_share", arm=a, dynamic_f=f),
                    f"rejection share, appended minus first steps in the same epochs, {a} f {f:g}")
-            for a in ("DEP", "EXA") for f in (0.1, 0.3)]
+            for a in MYOPIA_ARMS if select(per_run, arm=a) for f in (0.1, 0.3)]
     write_csv(out / "E-G_contrasts.csv", con)
     return {"cells": cells, "contrasts": con}
 

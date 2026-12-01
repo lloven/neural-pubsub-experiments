@@ -166,3 +166,21 @@ def test_rounds_per_epoch_is_the_logged_consensus_round_count(tmp_path):
                         "req_id": "", "key": "x"})
     log.close()
     assert traffic_per_request(tmp_path, 10)["rounds_per_epoch"] == 2.5
+
+
+def test_e_g_reports_myopia_as_a_share_of_w_myo_for_depr_dep_and_exa(tmp_path, monkeypatch):
+    """E-G's myopia term is M_K / W_myo (the sum of the per-epoch optima over the same measured windows), and its
+    f contrast runs for the posted rule the paper reports (DEPR) as well as DEP and EXA."""
+    runs = [{"experiment": "E-G", "arm": a, "dynamic_f": f, "seed": s, "dir": f"{a}-{f}-{s}", "completion": 0.5,
+             "realised_welfare": 1.0, "w_dep": 1.0, "exposure_share": 0.1, "rule_share": 0.0, "staleness_share": 0.0}
+            for a in ("DEP", "DEPR", "EXA") for f in (0.1, 0.3) for s in (101, 102, 103)]
+    monkeypatch.setattr(ca, "cached_hindsight", lambda d, cache: {
+        "m_k": 2.0 + len(str(d)) % 3, "w_myo": 20.0, "m_k_share_of_w_myo": (2.0 + len(str(d)) % 3) / 20.0,
+        "w_hind_minus_w_dep": 3.0, "hindsight_windows": 40, "epochs_failed": 0, "w_p": 99.0})
+    monkeypatch.setattr(ca, "fragment_stats", lambda d: ({"frag_rejected_share": 0.2}, {"first_rejected_share": 0.1}))
+    out = ca.e_g(runs, tmp_path, tmp_path / "out")
+    labels = [c["contrast"] for c in out["contrasts"]]
+    for a in ("DEP", "DEPR", "EXA"):
+        assert f"M_K share of W_myo, f 0.3 minus 0.1, {a}" in labels
+    rows = ca.read_csv(tmp_path / "out" / "E-G_runs.csv")
+    assert all(r["m_k_share_of_w_myo"] == pytest.approx(r["m_k"] / 20.0) for r in rows)

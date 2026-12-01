@@ -1,12 +1,11 @@
 """V9h: the hindsight program and the epoch-myopia term (08b:178 as redefined in planning/16 section 3 item 2).
 
-W_hind(K): time-expanded optimum over K epochs on the exposed regions (per node, the
-Prop. 5 box row: new admissions at their block's largest recipe, plus carried work,
-within C_n), with the window's arrivals, revocations and appends known, z_frag <= z_parent.
-W_myo(K): the per-epoch exact rule rolled forward on its own state from the window's
-initial state, with the same carry-over model (a stage's work stays in O_v until the
-pipeline completes at arrival + its serial service time, or the stage is revoked).
-M_K = W_hind - W_myo >= 0 by construction; W_hind - W_dep is reported beside it.
+W_hind(K): time-expanded optimum over K epochs on the regions W_myo faces (each epoch's exported counts, a
+carried pipeline holding a unit of each block of its route), with the window's arrivals, revocations and
+appends known, z_frag <= z_parent. W_myo(K): the per-epoch exact rule rolled forward on its own carried units
+from the window's initial state (a pipeline's work stays until it completes at arrival + its serial service
+time, or the stage is revoked). M_K = W_hind - W_myo >= 0 by construction and 0 at K = 1; W_hind - W_dep is
+reported beside it.
 """
 
 import dataclasses
@@ -98,9 +97,26 @@ def test_two_epoch_counterexample():
 # ---------------------------------------------------------------- enumeration oracle
 
 
+def _export(eps):
+    """N_b(j) from the definition: each line's export on C_v, the epoch-0 line's O_v (clipped) carried."""
+    out = []
+    for j, ep in enumerate(eps):
+        n = {}
+        for d, r in ep.hosts.items():
+            work = export.CommittedWork()
+            if j == 0:
+                work.commit("init", {f"i{v}": (v, min(o, r.capacity_s[v])) for v, o in r.outstanding_s.items()})
+            n.update(export.domain_export(d, TOPO, r.capacity_s, work, r.recipes, r.service_s, r.weights))
+        out.append(n)
+    return out
+
+
 def _enumerate(eps):
-    """Brute force over every assignment (none or one menu route per arrival), checked from the definition."""
+    """Brute force over every assignment (none or one menu route per arrival), checked from the definition: in
+    epoch j block b takes at most max(0, N_b(j) - carried) new admissions, a pipeline carrying a unit of each block
+    of its route while its work on the block's domain is in service."""
     t_tick = [min(r.t_tick for r in ep.hosts.values()) for ep in eps]
+    N = _export(eps)
     items = []  # (epoch, arrival)
     for j, ep in enumerate(eps):
         items += [(j, a) for r in ep.hosts.values() for a in r.arrivals]
@@ -111,7 +127,7 @@ def _enumerate(eps):
         won = {a.req_id for (_, a), r in zip(items, choice) if r is not None}
         if any(a.parent_id in parents and a.parent_id not in won for (_, a), r in zip(items, choice) if r):
             continue
-        load = {}  # (epoch, node) -> seconds
+        new, carried = {}, {}  # (epoch, block) -> units
         for (j, a), r in zip(items, choice):
             if r is None:
                 continue
@@ -121,19 +137,13 @@ def _enumerate(eps):
             t_done = (a.t_arrival if a.t_arrival is not None else t_tick[j]) + sum(
                 fast(d, s) for d, ss in stages.items() for s in ss)
             for b in r.blocks:
-                h = eps[j].hosts[b[0]]
-                amax = max(sum(n * min(h.service_s[v][k] for v in h.service_s) for k, n in rc.items())
-                           for rc in h.recipes[b])
-                load[(j, b[0])] = load.get((j, b[0]), 0.0) + amax
-            for jj in range(j + 1, len(eps)):
-                for d, ss in stages.items():
-                    for s in ss:
-                        if min(t_done, revoked.get((a.req_id, s.id), t_done)) > t_tick[jj]:
-                            load[(jj, d)] = load.get((jj, d), 0.0) + fast(d, s)
-        ok = all(x <= sum(eps[j].hosts[d].capacity_s.values()) - (
-            sum(min(o, eps[0].hosts[d].capacity_s[v]) for v, o in eps[0].hosts[d].outstanding_s.items()) if j == 0
-            else 0.0) + 1e-6 for (j, d), x in load.items())
-        if ok:
+                new[(j, b)] = new.get((j, b), 0) + 1
+                leave = max((min(t_done, revoked.get((a.req_id, s.id), t_done)) for s in stages.get(b[0], ())),
+                            default=-1.0)
+                for jj in range(j + 1, len(eps)):
+                    if leave > t_tick[jj]:
+                        carried[(jj, b)] = carried.get((jj, b), 0) + 1
+        if all(x <= max(0, N[j].get(b, 0) - carried.get((j, b), 0)) for (j, b), x in new.items()):
             best = max(best, sum(a.value for (_, a), r in zip(items, choice) if r is not None))
     return best
 
@@ -180,6 +190,17 @@ def test_w_hind_at_least_w_myo(seed):
     # The myopic trajectory is feasible in the time-expanded program (why M_K >= 0 holds by construction).
     assert hs.solve_hind(eps, K=6, tpd=TPD, fixed=myo_won)[0] == pytest.approx(myo)
     assert hs.m_k(eps, K=6, tpd=TPD) == pytest.approx(hind - myo)
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_one_epoch_windows_have_no_myopia(seed):
+    """K = 1: no horizon, so W_hind is the one epoch's optimum on the region W_myo faces (its exported counts) and
+    M_1 = 0 to solver precision. The box rows at a^max on pooled domain capacity gave M_1 the size of M_10."""
+    eps = _random_window(seed)
+    for k in range(len(eps)):
+        one = eps[k:k + 1]
+        assert hs.m_k(one, K=1, tpd=TPD) == pytest.approx(0.0, abs=1e-6), k
+    assert any(hs.w_myo(eps[k:k + 1], K=1, tpd=TPD) > 0 for k in range(len(eps)))  # not vacuous
 
 
 def test_carry_makes_myopic_rule_lose_on_some_window():
@@ -243,3 +264,25 @@ def test_replay_reports_m_k_and_hind_minus_dep(tmp_path):
     assert totals["w_hind_minus_w_dep"] == pytest.approx(sum(hs.w_hind(w, K=3, tpd=TPD) for w in windows) - w_dep)
     assert totals["m_k"] >= -1e-6
     assert "m_k" not in replay.replay_run(tmp_path)[1]  # off unless asked
+
+
+def test_replay_windows_cover_the_measured_epochs_only_and_report_the_share_of_w_myo(tmp_path):
+    """M_K is summed over windows of the measured epochs (the generators' warm-up end to their end), not every
+    logged epoch, and divided by the sum of the per-epoch optima W_myo over the same windows."""
+    import json
+
+    from tests.test_replay import CAP, logged_run
+    from src.measurement.epoch_log import write_manifest
+
+    logged_run(tmp_path, cap=CAP, epochs=7, per_epoch=4)
+    write_manifest(tmp_path, {"tokens_per_demand": TPD})
+    for o in ("E1", "E2"):  # epochs at 1000 + 2k: warm-up to 1002 (k0 1), measurement 8 s (epochs 1 to 4)
+        (tmp_path / f"gen-{o}.json").write_text(json.dumps({"origin": o, "t0": 1000.0, "warmup": 2.0,
+                                                            "duration": 8.0, "epoch_t0": 1000.0, "epoch_s": 2.0}))
+    _, totals = replay.replay_run(tmp_path, hindsight_k=2)
+    eps = replay.load_epochs(tmp_path)
+    windows = [eps[1:3], eps[3:5]]
+    assert totals["hindsight_windows"] == 2 and totals["hindsight_epochs"] == [1, 4]
+    assert totals["m_k"] == pytest.approx(sum(hs.m_k(w, K=2, tpd=TPD) for w in windows))
+    assert totals["w_myo"] == pytest.approx(sum(hs.w_myo(w, K=2, tpd=TPD) for w in windows)) and totals["w_myo"] > 0
+    assert totals["m_k_share_of_w_myo"] == pytest.approx(totals["m_k"] / totals["w_myo"])

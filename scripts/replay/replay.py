@@ -69,8 +69,8 @@ label. B1-v2 and rr-global are gated: W_dep <= W*(F) (V-1), admissions on the lo
 on the tick residuals (V-6). B1-continuous reuses capacity within the epoch, so it is compared on realised
 welfare only: its W*(F) is None per epoch and "n/a" in the totals. W*(P) and every term against it are "n/a".
 
-Epoch-myopia (E-G, ``--hindsight-k K``): M_K = W_hind - W_myo and W_hind - W_dep over K-epoch
-windows, outside the identity (``scripts.replay.hindsight``; planning/16 section 3 item 2).
+Epoch-myopia (E-G, ``--hindsight-k K``): M_K = W_hind - W_myo, its share of W_myo and W_hind - W_dep over
+K-epoch windows of the measured epochs, outside the identity (``scripts.replay.hindsight``; planning/16 section 3 item 2).
 
 Usage: ``python -m scripts.replay.replay RUN_DIR [--tokens-per-demand X] [--hindsight-k K]``; the run
 manifest supplies tokens_per_demand and the service-curve sha256, the flag only overrides.
@@ -622,12 +622,23 @@ SUMMED = ("w_f", "w_f_offered", "w_f_gap", "w_f_offered_gap", "w_p", "w_p_exact"
           "staleness", "w_post_seen", "stale_counts", "stale_prices")
 
 
+def measured_range(run_dir) -> tuple[int, int] | None:
+    """[k0, k1): the epochs offered after the generators' warm-up and before their end (``gen-*.json``), None
+    without generator records."""
+    gens = [json.loads(p.read_text()) for p in sorted(Path(run_dir).glob("gen-*.json"))]
+    if not gens or any("duration" not in g for g in gens):
+        return None
+    at = lambda g, t: math.floor((g["t0"] + t - g["epoch_t0"]) / g["epoch_s"] + 1e-9)  # noqa: E731
+    return max(at(g, g["warmup"]) for g in gens), max(at(g, g["warmup"] + g["duration"]) for g in gens)
+
+
 def replay_run(run_dir, tokens_per_demand: float | None = None, time_limit_s: float | None = None,
                hindsight_k: int | None = None, topology=None):
     """(per-epoch results, run totals); tokens_per_demand defaults to the run manifest's.
 
-    ``hindsight_k`` (E-G): over consecutive windows of K epochs (the last may be shorter), the totals
-    add M_K = W_hind - W_myo and W_hind - W_dep, summed over windows (``scripts.replay.hindsight``).
+    ``hindsight_k`` (E-G): over consecutive windows of K measured epochs (``measured_range``; every epoch without
+    generator records; the last window may be shorter), the totals add M_K = W_hind - W_myo, W_myo (the sum of the
+    per-epoch optima), M_K / W_myo and W_hind - W_dep, summed over windows (``scripts.replay.hindsight``).
     """
     manifest = read_manifest(run_dir)
     tpd = tokens_per_demand if tokens_per_demand is not None else manifest.get("tokens_per_demand")
@@ -671,10 +682,15 @@ def replay_run(run_dir, tokens_per_demand: float | None = None, time_limit_s: fl
     if hindsight_k:
         from scripts.replay import hindsight as hs
 
-        windows = [epochs[i:i + hindsight_k] for i in range(0, len(epochs), hindsight_k)]
-        hind = [hs.w_hind(w, hindsight_k, tpd=tpd) for w in windows]
+        k0, k1 = measured_range(run_dir) or (-math.inf, math.inf)
+        measured = [e for e in epochs if k0 <= e.epoch < k1]
+        windows = [measured[i:i + hindsight_k] for i in range(0, len(measured), hindsight_k)]
+        hind = [hs.w_hind(w, hindsight_k, tpd=tpd, topology=topology) for w in windows]
+        myo = [hs.w_myo(w, hindsight_k, tpd=tpd, topology=topology) for w in windows]
         totals.update(hindsight_k=hindsight_k, hindsight_windows=len(windows),
-                      m_k=sum(h - hs.w_myo(w, hindsight_k, tpd=tpd) for h, w in zip(hind, windows)),
+                      hindsight_epochs=[measured[0].epoch, measured[-1].epoch] if measured else [],
+                      m_k=sum(hind) - sum(myo), w_myo=sum(myo),
+                      m_k_share_of_w_myo=(sum(hind) - sum(myo)) / sum(myo) if sum(myo) else None,
                       w_hind_minus_w_dep=sum(h - hs.w_dep(w) for h, w in zip(hind, windows)))
     return results, totals
 
