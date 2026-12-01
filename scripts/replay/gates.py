@@ -88,6 +88,11 @@ def _stages(run_dir) -> dict:
     return out
 
 
+#: Backends of a model stage an inference server served: the real server ("endpoint") and the scale-out's sampled-sleep
+#: server ("sampled"). G-b, G-e and the wait measure read both; V-7 (real inference) passes "endpoint" only.
+SERVED = ("endpoint", "sampled")
+
+
 def v7(run_dir, models_yaml) -> dict:
     models = load_models_yaml(models_yaml)
     stages, rows, fail = _stages(run_dir), Counter(), []
@@ -190,7 +195,7 @@ def g_b(run_dir, tpd: float) -> dict:
     real, want, n, rows = Counter(), Counter(), Counter(), []
     for row in _stage_rows(run_dir):
         s = stages.get((row["pipeline"], row["stage"]))
-        if row.get("backend") != "endpoint" or s is None or str(row.get("success")) != "True":
+        if row.get("backend") not in SERVED or s is None or str(row.get("success")) != "True":
             continue
         t = _table_at(tables, row["domain"], int(row["epoch"])).get(row["vm"], {})
         k = stage_key(s, tpd)
@@ -506,7 +511,7 @@ def report(run_dir, tpd: float | None = None, k0: int | None = None, topology=No
     rows = _stage_rows(run_dir)  # measurement beside the gate: admission wait against service time per tier
     by = defaultdict(lambda: [0.0, 0.0, 0])
     for x in rows:
-        if x.get("backend") == "endpoint":
+        if x.get("backend") in SERVED:
             b = by[x["domain"]]
             b[0] += float(x["queue_ms"])
             b[1] += float(x["service_ms"])

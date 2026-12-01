@@ -141,6 +141,7 @@ def test_sampled_model_sleeps_its_draw_and_reports_the_pin(monkeypatch):
     out = m.decide(256, seed=3)
     assert slept == [pytest.approx(out["service_ms"] / 1000)]
     assert out["model_sha256"] == "ab" * 32 and out["n_tokens"] == 256 and m.sha256 == "ab" * 32
+    assert out["backend"] == "sampled"  # a sampled sleep, never taken for real inference (V-7)
 
 
 def test_workload_spreads_origins_over_all_edges():

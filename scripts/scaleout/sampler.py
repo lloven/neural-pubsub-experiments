@@ -63,7 +63,7 @@ class SampledModel:
         s = self.sampler.draw_s(self.name, n_tokens, seed)
         time.sleep(s)
         return {"label": 0, "probs": [1.0], "n_tokens": n_tokens, "model_sha256": self.sha256,
-                "service_ms": s * 1000.0}
+                "service_ms": s * 1000.0, "backend": "sampled"}  # a sampled sleep: V-7 never passes it as inference
 
 
 def main(argv=None) -> None:

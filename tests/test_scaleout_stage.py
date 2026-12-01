@@ -115,34 +115,45 @@ def test_wall_clock_is_the_longest_chain_of_queues(rows):
     hours = st.queue_hours(rows)
     assert sum(hours.values()) == pytest.approx(840 * mx.SHORT_MIN / 60)
     n = Counter(r["venue"] for r in rows)
-    assert (n["vm2"], n["vm3"], n["vm4"], n[PAIR]) == (208, 208, 224, 80)
-    assert st.wall_clock_hours(rows) == pytest.approx(max(hours["vm4"], max(hours["vm2"], hours["vm3"]) + hours[PAIR]))
-    assert st.wall_clock_hours(rows) == pytest.approx(288 * mx.SHORT_MIN / 60)
-    assert st.wall_clock_hours([r for r in rows if r["venue"] == PAIR]) == pytest.approx(80 * mx.SHORT_MIN / 60)
+    assert n[PAIR] == 240 and sum(n.values()) == 840
+    assert st.wall_clock_hours(rows) == pytest.approx(max(hours["vm1"], hours["vm4"],
+                                                          max(hours["vm2"], hours["vm3"]) + hours[PAIR]))
+    assert st.wall_clock_hours([r for r in rows if r["venue"] == PAIR]) == pytest.approx(240 * mx.SHORT_MIN / 60)
 
 
 def _b(r) -> int:
     return r["clouds"] * (r["edges_per_cloud"] + 1)
 
 
-def test_split_rule_takes_exactly_the_16_broker_delta_1_rows(rows):
-    """A row is split when one 8-core host's Export burst at an epoch boundary, B (B - 1) pushes at
-    CORE_S_PER_EXPORT on its 7 emulation cores, outlasts the push timeout Delta / 4; split, each host carries half."""
-    split = [r for r in rows if st.needs_split(r["clouds"], r["edges_per_cloud"], r["delta"])]
-    assert {(_b(r), r["delta"]) for r in split} == {(16, 1.0)} and len(split) == 80
-    assert Counter(r["arm"] for r in split) == {"DEP": 20, "EXA": 20, "HBA": 20, "DEPF": 20}
-    assert all(r["venue"] == PAIR for r in split) and all(r["venue"] != PAIR for r in rows if r not in split)
+def test_split_rule_takes_every_row_of_a_shape_that_needs_two_hosts_at_some_delta(rows):
+    """A shape is split when, at some Delta of the grid, one 8-core host's Export burst at an epoch boundary,
+    B (B - 1) pushes at CORE_S_PER_EXPORT on its 7 emulation cores, outlasts the push timeout Delta / 4: at 16 brokers
+    and Delta 1. Every row of that shape then runs split, at every Delta, so a cell's hosting (and its shared-CPU
+    factor) is matched across the Delta grid."""
+    burst = [r for r in rows if st.needs_split(r["clouds"], r["edges_per_cloud"], r["delta"])]
+    assert {(_b(r), r["delta"]) for r in burst} == {(16, 1.0)} and len(burst) == 80
+    split = [r for r in rows if r["venue"] == PAIR]
+    assert {_b(r) for r in split} == {16} and {r["delta"] for r in split} == set(mx.SCALE_OUT_DELTAS)
+    assert len(split) == 240 and all(r["venue"] != PAIR for r in rows if _b(r) != 16)
+    assert Counter(r["arm"] for r in split) == {"DEP": 60, "EXA": 60, "HBA": 60, "DEPF": 60}
     assert st.export_burst_s(16, 7) == pytest.approx(0.0085 * 240 / 7) and st.export_burst_s(16, 7) > 1.0 / 4
     assert st.export_burst_s(16, 7, parts=2) == pytest.approx(0.0085 * 120 / 7)
     assert st.export_burst_s(16, 7, parts=2) < 1.0 / 4
-    assert all(st.export_burst_s(_b(r), 7) <= r["delta"] / 4 for r in rows if r not in split)
+    assert all(st.export_burst_s(_b(r), 7) <= r["delta"] / 4 for r in rows if r not in burst)
+
+
+def test_every_shape_has_one_hosting_across_the_delta_grid(rows):
+    hosting = {}
+    for r in rows:
+        hosting.setdefault((r["workload"], _b(r), r["clouds"], r["arm"]), set()).add("+" in r["venue"])
+    assert all(len(v) == 1 for v in hosting.values())
 
 
 def test_split_leaves_every_other_row_on_its_host_in_its_order(rows):
-    import hashlib
-
+    before = st.order(st.assign([{k: v for k, v in r.items() if k != "venue"} for r in st.build_rows()]),
+                      mx.CAMPAIGN_ORDER_SEED)
     single = [(r["run_id"], r["venue"]) for r in rows if r["venue"] != PAIR]
-    assert hashlib.sha256(repr(single).encode()).hexdigest() == SINGLE_HOST_DIGEST
+    assert single == [(r["run_id"], r["venue"]) for r in before if not st.split_shape(r["clouds"], r["edges_per_cloud"])]
     seeds = [r["seed"] for r in rows if r["venue"] == PAIR]
     assert seeds == sorted(seeds)  # the pair's queue: seed blocks ascending too
 
@@ -194,7 +205,7 @@ def test_matrix_cli_writes_the_stage_csv_and_its_order_file(tmp_path):
     assert order["lam_star_per_edge"]["K1M2"] == pytest.approx(st.lam_star(1, 2))
     assert {r["lam_star"] for r in back if (r["clouds"], r["edges_per_cloud"]) == (4, 3)} == {st.lam_star(4, 3)}
     assert sum(order["hosts"][h]["runs"] for h in [*st.HOSTS, PAIR]) == 840
-    assert order["hosts"][PAIR] == {"runs": 80, "hours": round(80 * mx.SHORT_MIN / 60, 2), "cpuset": "1-7",
+    assert order["hosts"][PAIR] == {"runs": 240, "hours": round(240 * mx.SHORT_MIN / 60, 2), "cpuset": "1-7",
                                     "shapes": ["K2M7", "K4M3"], "at_risk": []}
 
 
@@ -767,7 +778,7 @@ def test_development_twins_clone_evaluation_rows_onto_development_seeds(rows):
     mx.check_development_seeds(dev)
     pair = "+".join(st.SPLIT_PAIR)
     two = [r for r in dev if r["venue"] == pair]
-    assert {(r["clouds"] * (r["edges_per_cloud"] + 1), r["delta"]) for r in two} == {(16, 1.0)} and len(two) == 12
+    assert {r["clouds"] * (r["edges_per_cloud"] + 1) for r in two} == {16} and len(two) == 2 * 2 * 3 * 3  # every Delta
     assert [r["venue"] == pair for r in dev] == sorted(r["venue"] == pair for r in dev)  # split rows last
     assert all(m.ARMS[a] for a in ("DEPF", "DEPR")) and m.ARMS["DEPR"] == {"ALLOCATOR": "posted_random_fit"}
 
@@ -859,3 +870,41 @@ def test_resume_and_twins_work_with_the_interval_tag(cluster, tmp_path, rows, re
     dep = {**mx._row("E-S", "DEP", 101, delta=2.0, exa_interval=0.5, clouds=1, edges_per_cloud=2), "lam_star": 1.0}
     (twin,) = st.development_twins([dep], ("DEPR",), {(1, 2)}, {"W0"})
     assert twin["run_id"] == "E-S_DEPR_W0-rho1_tight_K1M2_D2_I0.5_seed-1" and twin["exa_interval"] == 0.5
+
+
+# ------------------------------------------------------------------ EXA's variant: a development-seed screen
+
+
+def test_exa_screen_runs_every_interval_on_development_seeds_with_the_cells_hosting(rows):
+    """EXA's clearing interval is chosen per cell on development seeds 1-3 only: every evaluation EXA row of the
+    first three evaluation seeds becomes one development row per candidate interval below its Delta that divides it
+    (I = 1 included) plus EXA-epoch (I = Delta), on its cell's host, so the 16-broker EXA-I rows at Delta 2 and 4 run
+    split like their cells."""
+    scr = st.exa_screen(rows)
+    mx.check_development_seeds(scr)
+    mx.check_exa_interval(scr)
+    assert {r["seed"] for r in scr} == set(mx.DEVELOPMENT_SEEDS) and {r["arm"] for r in scr} == {"EXA"}
+    assert {r["seed_role"] for r in scr} == {"development"} and len({r["run_id"] for r in scr}) == len(scr)
+    got = {}
+    for r in scr:
+        got.setdefault(r["delta"], set()).add(r["exa_interval"])
+    assert got == {1.0: {0.25, 0.5, None}, 2.0: {0.25, 0.5, 1.0, None}, 4.0: {0.25, 0.5, 1.0, None}}
+    cells = {(r["workload"], r["clouds"], r["edges_per_cloud"]) for r in rows if r["arm"] == "EXA"}
+    assert len(scr) == len(cells) * (3 + 4 + 4) * 3
+    venue = {(r["workload"], r["clouds"], r["edges_per_cloud"], r["delta"], r["seed"]): r["venue"] for r in rows
+             if r["arm"] == "EXA"}
+    assert all(r["venue"] == venue[(r["workload"], r["clouds"], r["edges_per_cloud"], r["delta"], 100 + r["seed"])]
+               for r in scr)
+    assert {r["exa_interval"] for r in scr if _b(r) == 16 and r["delta"] in (2.0, 4.0) and r["venue"] == PAIR} >= {1.0, 0.5}
+    assert [r["venue"] == PAIR for r in scr] == sorted(r["venue"] == PAIR for r in scr)  # split rows last
+
+
+def test_matrix_cli_writes_the_exa_screen(tmp_path):
+    (tmp_path / "tuned.yaml").write_text("posted_cap: 20.0\nposted_onset: 0.0\ncbba_parallelism: 64.0\n")
+    (tmp_path / "kappa.yaml").write_text("kappa: 4.0\n")
+    out = tmp_path / "exa-screen.csv"
+    mx.main(["--stage", "scaleout", "--exa-screen", "--tuned", str(tmp_path / "tuned.yaml"),
+             "--kappa-file", str(tmp_path / "kappa.yaml"), "--out", str(out)])
+    back = mx.read_matrix(out)
+    assert len(back) == len(st.exa_screen(st.build())) and {r["seed_role"] for r in back} == {"development"}
+    ts.check_stage_rows("scaleout", back, epoch_s=None)

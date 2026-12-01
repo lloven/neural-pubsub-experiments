@@ -33,7 +33,7 @@ def _f(x):
 def g_e(rows, p_star: dict, epoch_t0: float, epoch_s: float, k0: int | None = None) -> dict:
     events, lags = defaultdict(list), []
     for r in rows:
-        if r.get("backend") != "endpoint":
+        if r.get("backend") not in ("endpoint", "sampled"):  # served by an inference server (gates.SERVED)
             continue
         vm, ready, send, s0, s1 = r["vm"], _f(r.get("t_ready")), _f(r.get("t_send")), _f(r.get("server_t0")), \
             _f(r.get("server_t1"))

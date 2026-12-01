@@ -53,13 +53,13 @@ def _stage(stage_type="predict", demand=0.4, sid="s1", tier="near-RT-RIC"):
                            computational_demand=demand, metadata={"tier": tier})
 
 
-def _decide_server(seen: list, sha: str = SHA) -> httpx.AsyncClient:
+def _decide_server(seen: list, sha: str = SHA, **extra) -> httpx.AsyncClient:
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         seen.append((request.url.path, body))
         return httpx.Response(200, json={
             "label": 1, "probs": [0.2, 0.8], "n_tokens": body["n_tokens"],
-            "model_sha256": sha, "service_ms": 3.0, "t_start": 100.0, "t_end": 100.004})
+            "model_sha256": sha, "service_ms": 3.0, "t_start": 100.0, "t_end": 100.004, **extra})
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
 
@@ -106,6 +106,26 @@ def test_decide_rejects_a_sha_that_differs_from_the_pin():
 
     with pytest.raises(RuntimeError, match="sha256"):
         asyncio.run(main())
+
+
+def test_a_sampled_servers_backend_is_recorded_as_sampled_whatever_its_sha():
+    """The scale-out's sampled-sleep server answers with the pinned sha256 and ``backend: sampled``: the stage is
+    recorded as sampled (the real-inference gate V-7 fails it), never as an endpoint call."""
+    async def main():
+        async with _decide_server([], backend="sampled") as client:
+            return await backends.run(_stage(), _cfg(), client)
+
+    res = asyncio.run(main())
+    assert res.backend == "sampled" and res.model_sha256 == SHA
+    w = Worker(_cfg())
+    w._http_client = _decide_server([], backend="sampled")
+
+    async def stage():
+        out = await w._run_stage(_stage())
+        await w._http_client.aclose()
+        return out
+
+    assert asyncio.run(stage()).compute_backend == "sampled"
 
 
 def test_completions_path_is_kept():

@@ -119,8 +119,10 @@ def arrival_times(rate, duration_s: float, rng: np.random.Generator) -> list[flo
 
 
 def workload(name: str, lam_star: float, *, rho: float = 1.0, f: float = 0.0, warmup_s: float = 0.0,
-             template: str | None = None, origins=None) -> dict:
-    """08b section 1.2 workloads; times are measurement seconds (shifted by ``warmup_s``). ``template`` replaces
+             measurement_s: float = 600.0, template: str | None = None, origins=None) -> dict:
+    """08b section 1.2 workloads; times are measurement seconds (shifted by ``warmup_s``), each change at its share
+    of the measured window ``measurement_s`` (W1 at its thirds, W2's mix and W4's origins at its middle: 200, 400
+    and 300 s of the full 600 s window), so a short run (E-S, 300 s) holds the change too. ``template`` replaces
     the mix by that one template (E-D's single-template cells, where V-5 is exercised). ``origins`` (the emulated
     scale-out's edge sites, O1) spreads arrivals uniformly over them, and W4 shifts 0.8 of them from the first half
     of the list to the second; None keeps the testbed's two-edge shares.
@@ -128,7 +130,7 @@ def workload(name: str, lam_star: float, *, rho: float = 1.0, f: float = 0.0, wa
     Returns the ``rate``, ``mix``, ``origin_share`` and ``dynamic_f`` keywords of
     ``offered_sequence``. W2's mix tuples are in ``routes.TEMPLATES`` order.
     """
-    w = warmup_s
+    w, m = warmup_s, measurement_s
     const = lambda v: Piecewise(((0, v),))
     if origins is None:
         shares, first, second = DEFAULT_ORIGINS, {"E1": 0.8, "E2": 0.2}, {"E1": 0.2, "E2": 0.8}
@@ -139,15 +141,15 @@ def workload(name: str, lam_star: float, *, rho: float = 1.0, f: float = 0.0, wa
         second = {e: (0.2 / h if i < h else 0.8 / (len(o) - h)) for i, e in enumerate(o)}
     rate, mix, orig, dyn = const(rho * lam_star), const(DEFAULT_MIX), const(shares), 0.0
     if name == "W1":
-        rate = Piecewise(((0, 0.6 * lam_star), (w + 200, 1.4 * lam_star), (w + 400, 0.6 * lam_star)))
+        rate = Piecewise(((0, 0.6 * lam_star), (w + m / 3, 1.4 * lam_star), (w + 2 * m / 3, 0.6 * lam_star)))
     elif name == "W2":
         rate = const(1.1 * lam_star)
-        mix = Piecewise(((0, dict(zip(routes.TEMPLATES, (0.6, 0.2, 0.2)))), (w + 300, dict(zip(routes.TEMPLATES, (0.2, 0.2, 0.6))))))
+        mix = Piecewise(((0, dict(zip(routes.TEMPLATES, (0.6, 0.2, 0.2)))), (w + m / 2, dict(zip(routes.TEMPLATES, (0.2, 0.2, 0.6))))))
     elif name == "W3":
         rate = Mmpp2(0.5 * lam_star, 2.0 * lam_star, 1 / 60, 1 / 60)
     elif name == "W4":
         rate = const(1.1 * lam_star)
-        orig = Piecewise(((0, first), (w + 300, second)))
+        orig = Piecewise(((0, first), (w + m / 2, second)))
     elif name == "W5":
         dyn = f
     elif name != "W0":

@@ -223,3 +223,29 @@ def test_request_rows_carry_the_offered_request_with_its_true_value_and_deadline
                 r.agent_id, r.template, r.origin, r.sovereign)
             assert (row["true_value"], row["true_deadline_ms"]) == (r.value, r.deadline_ms)
     assert all(row["reported_value"] == pytest.approx(1.5 * row["true_value"]) for row in rows)
+
+
+def test_es_w4_origin_shift_falls_inside_the_short_measured_window(tmp_path):
+    """E-S runs are short (120 s warm-up, 300 s measured): W4's origin shift lands mid-window, at warm-up + half the
+    measurement, inside [warm-up, warm-up + 300 s], not at warm-up + 300 s, the end of the generator's clock. The
+    full 600 s runs keep the shift at warm-up + 300 s."""
+    from scripts import experiment_matrix_v2 as mx
+
+    row = next(r for r in mx.build() if r["experiment"] == "E-S" and r["workload"] == "W4")
+    root = Path(__file__).resolve().parents[1]
+    d = tmp_path / "deploy"
+    d.mkdir()
+    for name, src in (("topology.yaml", "deploy/topology.yaml"), ("wan.yaml", "deploy/wan.yaml"),
+                      ("models.yaml", "deploy/local/models.yaml"), ("capacity", "deploy/local/capacity")):
+        (d / name).symlink_to(root / src)
+    w, m = row["warmup_s"], row["measurement_s"]
+    args = eg._parse_args(["--origin", "E1", "--seed", "3", "--lam-star", "4", "--kappa", "1", "--workload", "W4",
+                           "--warmup", str(w), "--duration", str(m), "--t0", "0", "--epoch-t0", "0",
+                           "--out-dir", str(tmp_path), "--deploy-dir", str(d)])
+    seq = eg.offered_from_deploy(args)
+    share = lambda lo, hi: (sum(r.origin == "E1" for r in seq if lo <= r.t < hi)  # noqa: E731
+                            / sum(lo <= r.t < hi for r in seq))
+    mid = w + m / 2
+    assert share(w, mid) > 0.7 and share(mid, w + m) < 0.3  # E1 0.8 then 0.2, both inside the measured window
+    full = ws.workload("W4", 4.0, warmup_s=240.0, measurement_s=600.0)["origin_share"]
+    assert full.at(539.9)["E1"] == 0.8 and full.at(540.0)["E1"] == 0.2

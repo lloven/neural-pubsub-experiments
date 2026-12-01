@@ -69,6 +69,27 @@ def test_v7_per_stage_class(tmp_path):
     assert len(f) == 3 and all(x.startswith("V-7 r1/") for x in f)
 
 
+def test_v7_fails_a_sampled_response_that_carries_the_pinned_sha(tmp_path):
+    """The scale-out's sampled-sleep server reports the pinned sha256; its backend ``sampled`` fails V-7 (real
+    inference), so the pin alone never passes a sampled stage."""
+    from scripts.scaleout import sampler as sp
+
+    dag = routes.TEMPLATES["cqi_chain"]()
+    sid = next(s.id for s in dag.stages.values() if routes.stage_class(s) == "model")
+    _line(tmp_path, 0, [_arr("r1")])
+    bench = ROOT / "deploy" / "capacity" / "vm1.json"
+    model = sp.SampledModel("verdict-small", sp.ServiceSampler.from_bench(bench), SHA)
+    model_sleep, sp.time.sleep = sp.time.sleep, lambda s: None
+    try:
+        reply = model.decide(64, seed=1)
+    finally:
+        sp.time.sleep = model_sleep
+    _stages_csv(tmp_path, [{"pipeline": "r1", "stage": sid, "domain": "E1", "vm": "vm1",
+                            "backend": reply["backend"], "model_sha256": reply["model_sha256"]}])
+    (f,) = gates.v7(tmp_path, MODELS)["failures"]
+    assert "sampled" in f
+
+
 def test_v7_reads_fragment_stages_from_their_arrival(tmp_path):
     dag = routes.TEMPLATES["cqi_chain"]()
     last = dag.get_stage("smo_report")
@@ -157,3 +178,24 @@ def test_exa_epoch_skew_share_warns_above_half_a_percent_and_fails_above_two(tmp
                                    ("d", 21, ["EXA epoch_skew 21 of 1000 offered (2.10%) > 2%"], [])):
         got = _exa_i_dir(tmp_path / name, skew=skew)
         assert (got["epoch_skew"], got["failures"], got["warnings"]) == (skew, fail, warn), name
+
+
+def test_g_b_and_g_e_count_a_sampled_stage_as_served(tmp_path):
+    """The sampler's fidelity (G-b) and the dispatch lag (G-e) are measured on the stages an inference server
+    served, sampled ones included (E-S): ``sampled`` fails V-7 only."""
+    from scripts.replay.gate_dispatch import g_e
+    from src.market.export import stage_key
+
+    dag = routes.TEMPLATES["cqi_chain"]()
+    s = next(x for x in dag.stages.values() if routes.stage_class(x) == "model")
+    EpochLog(tmp_path, "E1").write(EpochRecord("t", "E1", 0, 1000.0, arrivals=[_arr("r1")],
+                                               service_s={"vm1": {stage_key(s, 256.0): 0.1}}))
+    with (tmp_path / "stages-E1.csv").open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["pipeline", "stage", "domain", "vm", "backend", "model_sha256", "epoch",
+                                          "success", "service_ms"])
+        w.writeheader()
+        w.writerow({"pipeline": "r1", "stage": s.id, "domain": "E1", "vm": "vm1", "backend": "sampled",
+                    "model_sha256": SHA, "epoch": 0, "success": "True", "service_ms": 100.0})
+    assert sum(gates.g_b(tmp_path, 256.0)["rows"].values()) == 1
+    row = {"vm": "vm1", "t_ready": 0.0, "t_send": 0.1, "server_t0": 0.1, "server_t1": 0.2}
+    assert g_e([{**row, "backend": "sampled"}], {"vm1": 1}, epoch_t0=0.0, epoch_s=1.0)["stages"] == 1

@@ -135,6 +135,7 @@ def offered_from_deploy(args) -> list:
                                  light_s_per_demand=args.light_ms_per_demand / 1000,
                                  device_s_per_demand=DEFAULT_LIGHT_S_PER_DEMAND).stage_s
     w = ws.workload(args.workload, args.lam_star, rho=args.rho, f=args.dynamic_f, warmup_s=args.warmup,
+                    measurement_s=args.duration,
                     template=getattr(args, "template", None),
                     origins=None if set(topo.edges) == set(ws.DEFAULT_ORIGINS) else list(topo.edges))
     return ws.offered_sequence(duration_s=args.warmup + args.duration, topology=topo, service_s=service,

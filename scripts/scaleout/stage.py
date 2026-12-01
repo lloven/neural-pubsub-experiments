@@ -186,6 +186,14 @@ def needs_split(k: int, mm: int, delta: float) -> bool:
     return export_burst_s(k * (mm + 1), emulation_cores(SPLIT_PAIR[0])) > PUSH_TIMEOUT_SHARE * delta
 
 
+def split_shape(k: int, mm: int) -> bool:
+    """A shape runs split at every Delta of the grid if it needs two hosts at any: EXA's hosting (and every arm's) is
+    then matched across the Delta grid, so the shared-CPU factor enters each Delta of the shape alike."""
+    from scripts.experiment_matrix_v2 import SCALE_OUT_DELTAS
+
+    return any(needs_split(k, mm, d) for d in SCALE_OUT_DELTAS)
+
+
 def split_parts(k: int, mm: int) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """The emulated VMs of each host of a split run: the first ceil(K/2) clouds with their edges, then the rest
     (``gen_topology.nested_topology``'s numbering: cloud c on vm c, cloud c's edges on vm K + (c-1) M + 1..M)."""
@@ -318,10 +326,10 @@ def order(rows, order_seed: int) -> list[dict]:
 
 
 def split(rows) -> list[dict]:
-    """Rows that ``needs_split`` move to the pair's venue, after every other row, seed blocks ascending in their
+    """Rows of a ``split_shape`` move to the pair's venue, after every other row, seed blocks ascending in their
     order; every other row keeps its host and its place, so their queues are those of the single-host plan."""
     def two(r) -> bool:
-        return needs_split(r["clouds"], r["edges_per_cloud"], r["delta"])
+        return split_shape(r["clouds"], r["edges_per_cloud"])
 
     pair = "+".join(SPLIT_PAIR)
     return [r for r in rows if not two(r)] + sorted(({**r, "venue": pair} for r in rows if two(r)),
@@ -349,16 +357,50 @@ def development_twins(rows, arms, shapes, workloads, seeds=None) -> list[dict]:
     return split(out)
 
 
-def build(order_seed: int | None = None) -> list[dict]:
-    """The E-S rows of the right-sized matrix (evaluation seeds only), each with its shape's lambda*_shape, on its
-    host, in the seeded run order."""
+def build_rows() -> list[dict]:
+    """The E-S rows of the right-sized matrix (evaluation seeds only), each with its shape's lambda*_shape."""
     from scripts import experiment_matrix_v2 as mx
 
     lam = _lambdas()["lam_star_per_edge"]
     rows = [{**r, "lam_star": float(lam[f"K{r['clouds']}M{r['edges_per_cloud']}"])}
             for r in mx.build("right-sized") if r["experiment"] == "E-S"]
     mx.check_campaign_seeds(rows)
-    return split(order(assign(rows), mx.CAMPAIGN_ORDER_SEED if order_seed is None else order_seed))
+    return rows
+
+
+def build(order_seed: int | None = None) -> list[dict]:
+    """``build_rows`` on their hosts, in the seeded run order."""
+    from scripts import experiment_matrix_v2 as mx
+
+    return split(order(assign(build_rows()), mx.CAMPAIGN_ORDER_SEED if order_seed is None else order_seed))
+
+
+#: EXA's candidate clearing intervals for the development screen (each kept where it is below Delta and divides it;
+#: EXA-epoch, I = Delta, is always screened): I = 1 s included.
+EXA_SCREEN_INTERVALS = (0.25, 0.5, 1.0)
+
+
+def exa_screen(rows, intervals=EXA_SCREEN_INTERVALS, seeds=None) -> list[dict]:
+    """EXA's variant per cell, chosen on development seeds only (``scripts.analysis.scaleout_reference``): every
+    EXA row of *rows* (built evaluation rows) on the i-th evaluation seed becomes, on the i-th development seed, one
+    row per candidate interval and one EXA-epoch row, its cell's host kept (split rows last)."""
+    from scripts import experiment_matrix_v2 as mx
+
+    seeds = mx.DEVELOPMENT_SEEDS if seeds is None else seeds
+    to = dict(zip(mx.EVALUATION_SEEDS, seeds))
+    out = []
+    for r in rows:
+        if r["arm"] != "EXA" or r["seed"] not in to:
+            continue
+        d = r["delta"]
+        for i in [x for x in intervals if x < d and math.isclose(round(d / x) * x, d)] + [None]:
+            row = mx._row("E-S", "EXA", to[r["seed"]], workload=r["workload"], rho=r["rho"], clouds=r["clouds"],
+                          edges_per_cloud=r["edges_per_cloud"], delta=d, exa_interval=i, seed_role="development",
+                          venue=r["venue"], short=True, ledger="",
+                          hypothesis="development screen: EXA's clearing interval per cell (EXA-I or EXA-epoch)")
+            out.append({**r, **{k: row[k] for k in ("run_id", "seed", "seed_role", "exa_interval", "hypothesis",
+                                                    "ledger_rows")}})
+    return split(out)
 
 
 def queue_hours(rows) -> dict[str, float]:

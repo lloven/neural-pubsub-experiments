@@ -180,7 +180,9 @@ class TestBackendIsRecorded:
             compute_backend="endpoint",
             inference_endpoint="http://localhost:8971",
         ))
-        with patch.object(Worker, "_infer", new=AsyncMock()):
+        from src.worker.backends import BackendResult
+        served = AsyncMock(return_value=BackendResult("endpoint", "", 1.0))
+        with patch.object(Worker, "_infer", new=served):
             result = asyncio.run(worker.execute_stage(_assignment()))
         assert result.compute_backend == "endpoint"
 

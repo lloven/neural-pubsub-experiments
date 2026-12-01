@@ -135,7 +135,8 @@ async def run(assignment, cfg, client) -> BackendResult:
     elif cfg.inference_api == "completions":
         await _completions(assignment, cfg, client)
     else:
-        sha, server_ms, *t_srv = await _decide(assignment, cfg, client)
+        sha, server_ms, *t_srv, served = await _decide(assignment, cfg, client)
+        backend = served or backend  # a sampled-sleep server says so ("sampled"); a real one reports nothing
     return BackendResult(backend, sha, (time.perf_counter() - t0) * 1000.0, server_ms, *t_srv)
 
 
@@ -163,8 +164,8 @@ async def _post(cfg, client, path: str, payload: dict) -> httpx.Response:
 
 
 async def _decide(assignment, cfg, client) -> tuple:
-    """The stage as one ``decide`` call; returns the server's model sha256, its own service_ms and its busy
-    interval (t_start, t_end).
+    """The stage as one ``decide`` call; returns the server's model sha256, its own service_ms, its busy
+    interval (t_start, t_end) and the backend it reports (None from the real server).
 
     The seed is a function of the stage, so a rerun sends the same inputs.
     A sha256 that differs from the pin fails the stage.
@@ -182,7 +183,7 @@ async def _decide(assignment, cfg, client) -> tuple:
     if pinned and sha != pinned:
         raise RuntimeError(f"model {model!r} answered with sha256 {sha!r}, "
                            f"pinned {pinned}")
-    return sha, body.get("service_ms"), body.get("t_start"), body.get("t_end")
+    return sha, body.get("service_ms"), body.get("t_start"), body.get("t_end"), body.get("backend")
 
 
 async def _completions(assignment, cfg, client) -> None:

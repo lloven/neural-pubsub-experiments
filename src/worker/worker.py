@@ -630,7 +630,7 @@ class Worker:
                 )
                 if backend_used == "endpoint":
                     res = await self._run_endpoint(assignment)
-                    model_sha256, server_ms = res.model_sha256, res.server_ms
+                    model_sha256, server_ms, backend_used = res.model_sha256, res.server_ms, res.backend
                     server_t = (res.server_t0, res.server_t1)
                 else:
                     await backends.run(assignment, self.config, self._http_client)

@@ -540,8 +540,12 @@ def main(argv=None) -> None:
     ap.add_argument("--order-seed", type=int, default=CAMPAIGN_ORDER_SEED, help="campaign: the run-order seed")
     ap.add_argument("--as-depr", type=Path, default=None, metavar="CSV",
                     help="the DEPF rows of a stage's CSV again as DEPR, every other field kept (nothing else applied)")
+    ap.add_argument("--exa-screen", action="store_true",
+                    help="scaleout: the development screen of EXA's clearing interval per cell (stage.exa_screen)")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args(argv)
+    if a.exa_screen and a.stage != "scaleout":
+        ap.error("--exa-screen applies to --stage scaleout only")
     if a.as_depr:
         rows = as_depr(read_matrix(a.as_depr))
         write_csv(rows, a.out)
@@ -570,6 +574,7 @@ def main(argv=None) -> None:
         if a.stage == "scaleout":
             from scripts.scaleout import stage as es
             rows = es.build(a.order_seed)
+            rows = es.exa_screen(rows) if a.exa_screen else rows
         elif a.stage == "binding":
             try:
                 rows = build_binding(a.epoch_s, load_kappa_bind(a.kappa_file), a.order_seed)
