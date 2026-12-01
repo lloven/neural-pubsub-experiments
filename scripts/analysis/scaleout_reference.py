@@ -1,4 +1,4 @@
-"""E-S (scale-out) central reference per cell, the PI ruling on the Delta 2 and 4 s cells.
+"""E-S (scale-out) central reference per cell, for the Delta 2 and 4 s cells as for Delta 1.
 
 A cell is (workload, clouds, edges per cloud, Delta). Its central references (B1, RR, EXA) are the evaluation-seed
 runs at the cell's own Delta only: never a run at another Delta. EXA's variant, its clearing interval I inside the

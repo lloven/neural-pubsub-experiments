@@ -509,20 +509,42 @@ SCHEDULES = {"W1": ([200.0, 400.0], lambda t: 0.6 if t < 200 or t >= 400 else 1.
              "W2": ([300.0], lambda t: 1.1), "W4": ([300.0], lambda t: 1.1)}
 
 
+#: The posted rules whose mechanism measurements (exposure epochs, the broker-kill stale time) are reported: DEP and
+#: the posted rule the paper reports, DEPR.
+POSTED_ARMS = ("DEP", "DEPR")
+
+
+def exposure_epochs(ea, root: Path, cache: Path) -> list[dict]:
+    """Per posted arm and cell, the measured epochs by mix and binding class, those with positive exposure, and the
+    exposure share of W*(F) in them."""
+    acc = defaultdict(lambda: defaultdict(float))
+    for r in ea:
+        if r["arm"] not in POSTED_ARMS:
+            continue
+        for e in cached_epochs(root / "v2" / r["dir"], cache):
+            if not 0 <= e["t"] < 600:
+                continue
+            k = (r["arm"], r["workload"], r["rho"], r["deadline"], e["mix"], e["binding"])
+            acc[k]["epochs"] += 1
+            acc[k]["w_f"] += e["w_f"]
+            acc[k]["exposure"] += e["exposure"]
+            acc[k]["positive"] += e["exposure"] > 1e-6
+    return [{"arm": k[0], "workload": k[1], "rho": k[2], "deadline": k[3], "mix": k[4], "binding": k[5],
+             "epochs": int(v["epochs"]), "epochs_exposure_positive": int(v["positive"]),
+             "exposure_share": v["exposure"] / v["w_f"] if v["w_f"] else None}
+            for k, v in sorted(acc.items(), key=lambda kv: tuple(map(str, kv[0])))]
+
+
 def e_a(runs, root: Path, out: Path) -> dict:
     ea = select(runs, experiment="E-A")
     cells = cell_stats(ea, DECOMP + OUTCOME, ("arm", "workload", "rho", "deadline"))
     write_csv(out / "E-A_cells.csv", cells)
     cache = out / "epochs"
-    seg_rows, class_acc, v1 = [], defaultdict(lambda: defaultdict(float)), defaultdict(lambda: [0, 0])
+    write_csv(out / "E-A_epoch_classes.csv", exposure_epochs(ea, root, cache))
+    seg_rows, v1 = [], defaultdict(lambda: [0, 0])
     for r in select(ea, arm="DEP"):
         eps = [e for e in cached_epochs(root / "v2" / r["dir"], cache) if 0 <= e["t"] < 600]
         for e in eps:
-            k = (r["workload"], r["rho"], r["deadline"], e["mix"], e["binding"])
-            class_acc[k]["epochs"] += 1
-            class_acc[k]["w_f"] += e["w_f"]
-            class_acc[k]["exposure"] += e["exposure"]
-            class_acc[k]["positive"] += e["exposure"] > 1e-6
             if e["binding"] != "none":
                 v1[(r["workload"], r["rho"], r["deadline"])][0] += 1
                 v1[(r["workload"], r["rho"], r["deadline"])][1] += bool(e["v1_overcommit"])
@@ -538,10 +560,6 @@ def e_a(runs, root: Path, out: Path) -> dict:
                 seg_rows.append({"workload": f"W0@{r['rho']:g}", "deadline": r["deadline"], "seed": r["seed"],
                                  "term": term, **sh})
     write_csv(out / "E-A_segments.csv", seg_rows)
-    write_csv(out / "E-A_epoch_classes.csv", [
-        {"workload": k[0], "rho": k[1], "deadline": k[2], "mix": k[3], "binding": k[4], "epochs": int(v["epochs"]),
-         "epochs_exposure_positive": int(v["positive"]), "exposure_share": v["exposure"] / v["w_f"] if v["w_f"] else None}
-        for k, v in sorted(class_acc.items(), key=lambda kv: tuple(map(str, kv[0])))])
     write_csv(out / "E-A_v1_overcommit.csv", [{"workload": k[0], "rho": k[1], "deadline": k[2], "binding_epochs": n,
                                                "v1_overcommit_epochs": m} for k, (n, m) in sorted(v1.items())])
     primary = []
@@ -710,7 +728,7 @@ def e_e(runs, root: Path, out: Path) -> dict:
                                                     t_fault=t_f, t_heal=t_h)
         if r["fault"] == "partition_e1_c":
             row["e1_marks_c_stale_s"] = first_stale_s(d, peer="C", t_fault=f["t_start"], domain="E1")
-        if r["fault"] == "broker_kill" and r["arm"] == "DEP":  # from the confirmed kill, not the injector's start
+        if r["fault"] == "broker_kill" and r["arm"] in POSTED_ARMS:  # from the confirmed kill, not the injector's start
             kill = next((e["t"] for e in f.get("events") or [] if "broker_kill" in e), f["t_start"])
             row["e1_marks_e2_stale_s"] = first_stale_s(d, peer="E2", t_fault=kill, domain="E1")
         row.update(v1=r["v1"], v6=r["v6"], replay_exempt=r["replay_exempt"], completion=r["completion"])
@@ -754,6 +772,12 @@ def e_f(runs, root: Path, out: Path) -> dict:
 MYOPIA_ARMS = ("DEP", "DEPR", "EXA")
 
 
+def gates_ok(run_dir) -> bool:
+    """The run's gate verdict as its gates.json records it: no failure listed and ok set."""
+    g = json.loads((Path(run_dir) / "gates.json").read_text())
+    return bool(g.get("ok")) and not g.get("failures")
+
+
 def e_g(runs, root: Path, out: Path) -> dict:
     eg = select(runs, experiment="E-G")
     per_run = []
@@ -764,7 +788,7 @@ def e_g(runs, root: Path, out: Path) -> dict:
         per_run.append({"arm": r["arm"], "dynamic_f": r["dynamic_f"], "seed": r["seed"], "m_k": tot["m_k"],
                         "w_myo": tot["w_myo"], "m_k_share_of_w_myo": tot["m_k_share_of_w_myo"],
                         "w_hind_minus_w_dep": tot["w_hind_minus_w_dep"], "windows": tot["hindsight_windows"],
-                        "replay_epochs_failed": tot["epochs_failed"], "gates_ok": True, **frag, **first,
+                        "replay_epochs_failed": tot["epochs_failed"], "gates_ok": gates_ok(d), **frag, **first,
                         "completion": r["completion"], "realised_welfare": r["realised_welfare"],
                         "w_dep": r["w_dep"], "exposure_share": r["exposure_share"], "rule_share": r["rule_share"],
                         "staleness_share": r["staleness_share"]})

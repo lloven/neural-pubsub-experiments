@@ -1,4 +1,4 @@
-"""E-S central reference (PI ruling on the scale-out cells): each cell's central reference is drawn only from runs at
+"""E-S central reference: each cell's central reference is drawn only from runs at
 the cell's own Delta; EXA's variant (its clearing interval I, I = Delta being EXA-epoch) is chosen per cell on the
 development seeds 1-3 only, never by an evaluation-seed mean; EXA's hosting (split or single host) is matched across
 the Delta grid of a (workload, shape)."""

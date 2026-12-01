@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -227,6 +228,9 @@ def test_e_g_reports_myopia_as_a_share_of_w_myo_for_depr_dep_and_exa(tmp_path, m
     runs = [{"experiment": "E-G", "arm": a, "dynamic_f": f, "seed": s, "dir": f"{a}-{f}-{s}", "completion": 0.5,
              "realised_welfare": 1.0, "w_dep": 1.0, "exposure_share": 0.1, "rule_share": 0.0, "staleness_share": 0.0}
             for a in ("DEP", "DEPR", "EXA") for f in (0.1, 0.3) for s in (101, 102, 103)]
+    for r in runs:
+        (tmp_path / "v2" / r["dir"]).mkdir(parents=True)
+        (tmp_path / "v2" / r["dir"] / "gates.json").write_text(json.dumps({"ok": True, "failures": []}))
     monkeypatch.setattr(ca, "cached_hindsight", lambda d, cache: {
         "m_k": 2.0 + len(str(d)) % 3, "w_myo": 20.0, "m_k_share_of_w_myo": (2.0 + len(str(d)) % 3) / 20.0,
         "w_hind_minus_w_dep": 3.0, "hindsight_windows": 40, "epochs_failed": 0, "w_p": 99.0})
@@ -237,3 +241,47 @@ def test_e_g_reports_myopia_as_a_share_of_w_myo_for_depr_dep_and_exa(tmp_path, m
         assert f"M_K share of W_myo, f 0.3 minus 0.1, {a}" in labels
     rows = ca.read_csv(tmp_path / "out" / "E-G_runs.csv")
     assert all(r["m_k_share_of_w_myo"] == pytest.approx(r["m_k"] / 20.0) for r in rows)
+
+
+def test_e_g_gates_ok_is_read_from_the_runs_gates_json(tmp_path, monkeypatch):
+    runs = [{"experiment": "E-G", "arm": a, "dynamic_f": f, "seed": s, "dir": f"{a}-{f}-{s}", "completion": 0.5,
+             "realised_welfare": 1.0, "w_dep": 1.0, "exposure_share": 0.1, "rule_share": 0.0, "staleness_share": 0.0}
+            for a in ("DEP", "DEPR", "EXA") for f in (0.1, 0.3) for s in (101, 102)]
+    for r in runs:
+        d = tmp_path / "v2" / r["dir"]
+        d.mkdir(parents=True)
+        bad = r["dir"] == "DEPR-0.3-102"
+        (d / "gates.json").write_text(json.dumps({"ok": not bad, "failures": ["V-1 over-commit"] if bad else []}))
+    monkeypatch.setattr(ca, "cached_hindsight", lambda d, cache: {
+        "m_k": 2.0, "w_myo": 20.0, "m_k_share_of_w_myo": 0.1, "w_hind_minus_w_dep": 3.0, "hindsight_windows": 40,
+        "epochs_failed": 0})
+    monkeypatch.setattr(ca, "fragment_stats", lambda d: ({"frag_rejected_share": 0.2}, {"first_rejected_share": 0.1}))
+    ca.e_g(runs, tmp_path, tmp_path / "out")
+    rows = {(r["arm"], r["dynamic_f"], r["seed"]): r for r in ca.read_csv(tmp_path / "out" / "E-G_runs.csv")}
+    assert rows[("DEPR", 0.3, 102)]["gates_ok"] is False
+    assert all(r["gates_ok"] is True for k, r in rows.items() if k != ("DEPR", 0.3, 102))
+
+
+def test_mechanism_measurements_run_on_depr_as_on_dep(tmp_path, monkeypatch):
+    """The broker-kill stale time and the exposure epochs are measured on the posted rule the paper reports (DEPR)
+    as well as on DEP."""
+    seen = []
+    monkeypatch.setattr(ca, "first_stale_s", lambda d, **kw: seen.append((Path(d).name, kw["peer"])) or 1.0)
+    monkeypatch.setattr(ca, "request_table", lambda d: [])
+    monkeypatch.setattr(ca, "t_measure", lambda d: 0.0)
+    runs = []
+    for arm in ("DEP", "DEPR"):
+        d = tmp_path / "v2" / f"{arm}-kill"
+        d.mkdir(parents=True)
+        (d / "faults.json").write_text(json.dumps({"t_start": 200.0, "t_end": 201.0,
+                                                   "events": [{"broker_kill": "b", "origins": ["E2"], "t": 200.5}]}))
+        runs.append({"experiment": "E-E", "arm": arm, "fault": "broker_kill", "seed": 101, "dir": d.name, "v1": 0,
+                     "v6": 0, "replay_exempt": 0, "completion": 0.5})
+    ca.e_e(runs, tmp_path, tmp_path / "out")
+    assert sorted(seen) == [("DEP-kill", "E2"), ("DEPR-kill", "E2")]
+    eps = [{"t": 10.0, "mix": "m", "binding": "edge", "w_f": 10.0, "exposure": 1.0, "v1_overcommit": False}]
+    monkeypatch.setattr(ca, "cached_epochs", lambda d, cache: eps)
+    ea = [{"experiment": "E-A", "arm": a, "workload": "W0", "rho": 1.3, "deadline": "tight", "seed": 101, "dir": a}
+          for a in ("DEP", "DEPR", "EXA")]
+    rows = ca.exposure_epochs(ea, tmp_path, tmp_path / "cache")
+    assert {r["arm"] for r in rows} == {"DEP", "DEPR"} and all(r["epochs_exposure_positive"] == 1 for r in rows)
