@@ -103,10 +103,12 @@ def test_offsets_recorded_at_start_and_end():
     times = iter([T0 - 5.0, T0 + 600.0])
     manifest = {"run_id": "r1"}
     c = EpochClock(t0=T0, delta_s=2.0)
-    epoch_clock.record_run_clock(manifest, "start", c, reader=lambda: next(readings), now=lambda: next(times))
-    epoch_clock.record_run_clock(manifest, "end", c, reader=lambda: next(readings), now=lambda: next(times))
+    epoch_clock.record_run_clock(manifest, "start", c, reader=lambda: next(readings), now=lambda: next(times),
+                                 host="vm1")
+    epoch_clock.record_run_clock(manifest, "end", c, reader=lambda: next(readings), now=lambda: next(times),
+                                 host="vm1")
     assert manifest["epoch_t0"] == T0 and manifest["epoch_s"] == 2.0
-    assert manifest["clock_offsets"]["start"] == {"source": "fake", "offset_s": 0.001, "t": T0 - 5.0}
-    assert manifest["clock_offsets"]["end"] == {"source": "fake", "offset_s": -0.002, "t": T0 + 600.0}
+    assert manifest["clock_offsets"]["vm1"]["start"] == {"source": "fake", "offset_s": 0.001, "t": T0 - 5.0}
+    assert manifest["clock_offsets"]["vm1"]["end"] == {"source": "fake", "offset_s": -0.002, "t": T0 + 600.0}
     with pytest.raises(ValueError):
-        epoch_clock.record_run_clock(manifest, "middle", c, reader=dict)
+        epoch_clock.record_run_clock(manifest, "middle", c, reader=dict, host="vm1")

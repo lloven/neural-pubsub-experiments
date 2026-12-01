@@ -738,6 +738,8 @@ def deploy_code(dry_run: bool = False) -> None:
     Skips the local VM (detected via is_local_vm).  Excludes .git,
     results, and caches to keep the transfer fast.
     """
+    if not dry_run and _tree_dirty():  # the marker would name a commit the shipped files are not
+        raise RuntimeError("tracked files differ from the commit: commit them before a deploy, deploy refused")
     # Record the source commit before copying, so every deployed tree carries
     # its identity. rsync moves files, not history; without this a study repo
     # running ON a VM cannot verify it is executing against its pinned platform.
@@ -1308,6 +1310,49 @@ def _git_commit() -> str:
         return ""
 
 
+def _tree_dirty() -> bool:
+    """Tracked files differ from HEAD. A delivered tree (no .git) is not checked here: its .deployed-commit names it."""
+    try:
+        r = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=DEPLOY_DIR.parent,
+                           capture_output=True, text=True)
+    except OSError:
+        return False
+    return r.returncode == 0 and isinstance(r.stdout, str) and bool(r.stdout.strip())
+
+
+def run_commit() -> str:
+    """The source commit a run records; a run with no commit, or from a tree with uncommitted changes, is refused."""
+    sha = _git_commit()
+    if not sha:
+        raise RuntimeError("no source commit (no git checkout and no .deployed-commit): run refused")
+    if _tree_dirty():
+        raise RuntimeError(f"tracked files differ from commit {sha[:12]}: commit them first, run refused")
+    return sha
+
+
+def image_digests(vms, dry_run: bool = False) -> dict[str, dict[str, str]]:
+    """Each VM's image id per tag in IMAGES ({vm: {tag: sha256:...}}), as docker reports it there."""
+    cmd = "; ".join(f"echo {t} $(docker image inspect --format '{{{{.Id}}}}' {t} 2>/dev/null)" for t, _ in IMAGES)
+    out = {}
+    for vm in vms:
+        lines = str(_exec(vm, cmd, dry_run=dry_run) or "").splitlines()
+        out[vm.name] = {t: d for t, _, d in (x.strip().partition(" ") for x in lines) if d}
+    return out
+
+
+def record_clocks(manifest: dict, phase: str, vms, dry_run: bool = False) -> None:
+    """Each VM's clock offset (chronyc there, else timedatectl) at run ``phase``, into ``clock_offsets[vm]``."""
+    import shlex
+    from types import SimpleNamespace
+    from src.measurement.epoch_clock import EpochClock, read_clock_offset, record_run_clock
+    clock = EpochClock(manifest["epoch_t0"], manifest["epoch_s"])
+    for vm in vms:
+        def run(argv, timeout=60, **_kw):
+            return SimpleNamespace(stdout=str(_exec(vm, shlex.join(argv), dry_run=dry_run, timeout=timeout,
+                                                    check=True) or ""))
+        record_run_clock(manifest, phase, clock, reader=lambda: read_clock_offset(run=run), host=vm.name)
+
+
 GEN_LEAD_S = 15.0   # the offered clock starts this long after launch, on an epoch boundary
 
 
@@ -1455,6 +1500,7 @@ def run_single(
     extra_env.setdefault("EPOCH_T0", str(int(time.time())))
     if centralised:
         extra_env.update(EPOCH_LOG_DIR=f"/results/{results_subdir}/{run_id}", RUN_ID=run_id)
+    commit = _git_commit() if dry_run else run_commit()  # refused before anything moves
     if not dry_run:
         set_aside_stale_run_dirs(results_subdir, run_id)
     run_dir = RESULTS_BASE / results_subdir / run_id
@@ -1462,11 +1508,12 @@ def run_single(
     manifest = {"run_id": run_id, "config": config, "seed": seed, "arm": arm,
                 "placement_mode": placement_mode, "governance_config": governance_config,
                 "compose_file": compose_file, "warmup_s": warmup_s,
-                "measurement_s": measurement_s, "commit": _git_commit(),
+                "measurement_s": measurement_s, "commit": commit,
                 "epoch_t0": float(extra_env["EPOCH_T0"]),
                 "epoch_s": float(extra_env.get("EPOCH_S", EPOCH_S)),
                 "outside_proved_region": outside, "deadline": deadline, "wan_rtt_ms": wan_rtt, "status": "started",
-                "t_start": time.time()}
+                "t_start": time.time(), "image_digest": image_digests(VMS, dry_run=dry_run)}
+    record_clocks(manifest, "start", VMS, dry_run=dry_run)
     record_run_inference(
         manifest, tokens_per_demand=float(extra_env.get(
             "WORKER_INFERENCE_TOKENS_PER_DEMAND", TOKENS_PER_DEMAND)),
@@ -1483,6 +1530,7 @@ def run_single(
 
     def _finish(status: str) -> None:
         manifest.update(status=status, t_end=time.time())
+        record_clocks(manifest, "end", VMS, dry_run=dry_run)
         write_manifest(run_dir, manifest)
 
     for vm in VMS:

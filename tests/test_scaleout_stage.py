@@ -321,7 +321,7 @@ def test_one_run_tears_down_when_a_step_raises(remote, rows, monkeypatch):
     monkeypatch.setattr(m, "_exec", boom)
     with pytest.raises(RuntimeError, match="generator"):
         st.run_one(_row(rows), session="s", tokens_per_demand=TPD)
-    after = [c for _, c in remote.cmds][-4:]
+    after = [c for _, c in remote.cmds if "chronyc" not in c and "timedatectl" not in c][-4:]  # less the end clocks
     assert any(" down" in c for c in after) and '"status": "aborted"' in remote.files[next(p for p in remote.files if p.endswith("manifest.json"))]
 
 
@@ -908,3 +908,19 @@ def test_matrix_cli_writes_the_exa_screen(tmp_path):
     back = mx.read_matrix(out)
     assert len(back) == len(st.exa_screen(st.build())) and {r["seed_role"] for r in back} == {"development"}
     ts.check_stage_rows("scaleout", back, epoch_s=None)
+
+
+def test_a_split_run_manifest_records_commit_images_and_both_hosts_clocks(split_remote, rows):
+    st.run_one(_split_row(rows), session="s", tokens_per_demand=TPD)
+    man = json.loads(next(v for p, v in split_remote.files.items() if p.endswith("manifest.json")))
+    assert man["commit"] == m._git_commit() != ""
+    assert set(man["image_digest"]) == {"vm2", "vm3"}
+    assert {h: set(v) for h, v in man["clock_offsets"].items()} == {"vm2": {"start", "end"}, "vm3": {"start", "end"}}
+    assert sum("chronyc" in c for _, c in split_remote.cmds) == 4  # each host, at start and at end
+
+
+def test_a_run_without_a_commit_is_refused_before_any_remote_step(remote, rows, monkeypatch):
+    monkeypatch.setattr(m, "_git_commit", lambda: "")
+    with pytest.raises(RuntimeError, match="commit"):
+        st.run_one(_row(rows), session="s", tokens_per_demand=TPD)
+    assert not remote.cmds

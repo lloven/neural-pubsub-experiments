@@ -200,6 +200,7 @@ def test_deadline_level_recorded(tmp_path, monkeypatch, n_w, level):
     monkeypatch.undo()
 
     calls = _calls(monkeypatch)
+    monkeypatch.setattr(m, "_tree_dirty", lambda: False)  # undo() dropped conftest's stub too
     monkeypatch.setattr(m, "RESULTS_BASE", tmp_path / "results")
     for f in ("start_cluster", "stop_cluster", "collect_results", "verify_host_flags"):
         monkeypatch.setattr(m, f, lambda *a, **k: None)

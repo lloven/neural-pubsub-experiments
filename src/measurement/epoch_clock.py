@@ -70,11 +70,12 @@ def read_clock_offset(run=subprocess.run) -> dict:
 
 
 def record_run_clock(manifest: dict, phase: str, clock: EpochClock, reader: Callable[[], dict] = read_clock_offset,
-                     now: Callable[[], float] = time.time) -> dict:
-    """Write EPOCH_T0, Delta and this phase's clock offset ("start" or "end") into the manifest."""
+                     now: Callable[[], float] = time.time, *, host: str) -> dict:
+    """Write EPOCH_T0, Delta and ``host``'s clock offset at this phase ("start" or "end") into the manifest, as
+    ``clock_offsets[host][phase]``."""
     if phase not in ("start", "end"):
         raise ValueError(f"phase must be start or end, got {phase!r}")
     manifest["epoch_t0"] = clock.t0
     manifest["epoch_s"] = clock.delta_s
-    manifest.setdefault("clock_offsets", {})[phase] = {**reader(), "t": now()}
+    manifest.setdefault("clock_offsets", {}).setdefault(host, {})[phase] = {**reader(), "t": now()}
     return manifest

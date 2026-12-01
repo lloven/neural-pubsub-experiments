@@ -173,3 +173,73 @@ def test_host_flags_unreadable_refuses(quiet_run, monkeypatch):
     monkeypatch.setattr(m, "_exec", lambda vm, cmd, **kw: "")   # no container env at all
     with pytest.raises(RuntimeError, match="cannot read"):
         _run(run_id="blind", arm="DEP")
+
+
+# ------------------------------------------------------------------ provenance
+
+from scripts.multi_vm_runner import _tree_dirty as real_tree_dirty  # bound before conftest stubs it
+
+CHRONY = "Reference ID    : 0A000001\nSystem time     : 0.000123000 seconds fast of NTP time\nLeap status     : Normal\n"
+
+
+def test_manifest_records_commit_image_digest_and_every_hosts_clock(quiet_run, monkeypatch):
+    """The manifest names the source commit, each VM's image ids, and each VM's clock offset at run start and end."""
+    results, _ = quiet_run
+    calls = []
+
+    def fake(vm, cmd, **kw):
+        calls.append((vm.name, cmd))
+        if cmd.startswith("chronyc"):
+            return CHRONY
+        if "docker image inspect" in cmd:
+            return "".join(f"{t} sha256:{vm.name}-{i}\n" for i, (t, _) in enumerate(m.IMAGES))
+        return ""
+
+    monkeypatch.setattr(m, "_exec", fake)
+    _run(run_id="prov")
+    man = json.loads((results / "v2" / "prov" / "manifest.json").read_text())
+    assert man["commit"] == m._git_commit() != ""
+    assert man["image_digest"] == {v.name: {t: f"sha256:{v.name}-{i}" for i, (t, _) in enumerate(m.IMAGES)}
+                                   for v in m.VMS}
+    for v in m.VMS:
+        got = man["clock_offsets"][v.name]
+        assert set(got) == {"start", "end"} and got["start"]["offset_s"] == 0.000123
+        assert got["start"]["source"] == "chronyc" and got["end"]["t"] >= got["start"]["t"]
+    assert {n for n, c in calls if c.startswith("chronyc")} == {v.name for v in m.VMS}
+
+
+@pytest.mark.parametrize("sha, dirty", [("", False), ("abc123", True)])
+def test_run_refused_without_a_commit_or_from_a_dirty_tree(quiet_run, monkeypatch, sha, dirty):
+    results, starts = quiet_run
+    monkeypatch.setattr(m, "_git_commit", lambda: sha)
+    monkeypatch.setattr(m, "_tree_dirty", lambda: dirty)
+    with pytest.raises(RuntimeError, match="commit"):
+        _run(run_id="nocommit")
+    assert not starts and not (results / "v2" / "nocommit" / "manifest.json").exists()
+
+
+def test_tree_dirty_sees_a_modified_tracked_file_only(tmp_path, monkeypatch):
+    import subprocess
+    git = lambda *a: subprocess.run(["git", "-C", str(tmp_path), *a], check=True, capture_output=True)  # noqa: E731
+    git("init", "-q")
+    (tmp_path / "f.py").write_text("x = 1\n")
+    git("add", "f.py")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "f")
+    (tmp_path / "deploy").mkdir()
+    monkeypatch.setattr(m, "DEPLOY_DIR", tmp_path / "deploy")
+    (tmp_path / "untracked.txt").write_text("u")
+    assert not real_tree_dirty()
+    (tmp_path / "f.py").write_text("x = 2\n")
+    assert real_tree_dirty()
+
+
+def test_deploy_refuses_a_dirty_tree(monkeypatch):
+    """A delivered tree has no .git: its .deployed-commit must name exactly what is shipped."""
+    from types import SimpleNamespace
+    monkeypatch.setattr(m, "_tree_dirty", lambda: True)
+    shipped = []
+    monkeypatch.setattr(m.subprocess, "run", lambda *a, **k: shipped.append(a) or SimpleNamespace(stdout="abc\n",
+                                                                                                    returncode=0))
+    with pytest.raises(RuntimeError, match="commit"):
+        m.deploy_code()
+    assert not shipped

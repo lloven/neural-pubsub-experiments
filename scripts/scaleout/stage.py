@@ -526,6 +526,7 @@ def run_one(r: dict, *, session: str, tokens_per_demand: float, kappa=None,
     if kappa is None or r.get("cap") is None or r.get("lam_star") is None:
         raise ValueError(f"{rid}: no kappa, tuned values or lambda*_shape (build with --stage scaleout)")
     lam_per_edge = float(r["lam_star"])
+    commit = m._git_commit() if dry_run else m.run_commit()  # refused before any remote step
 
     def x(cmd: str, timeout: int = 120, check: bool = True, input: str | None = None, host: str = home) -> str:
         return m._exec(vms[host], f"cd {code} && {cmd}", dry_run=dry_run, timeout=timeout, check=check,
@@ -559,10 +560,12 @@ def run_one(r: dict, *, session: str, tokens_per_demand: float, kappa=None,
     dc = f"docker compose -p {PROJECT} -f {rd}/deploy/docker-compose.yaml"
     manifest = {"run_id": rid, "config": r["arm"], "arm": r["arm"], "seed": r["seed"], "venue": "emulated",
                 "host": r["venue"], "clouds": k, "edges_per_cloud": mm, "brokers": k * (mm + 1),
-                "warmup_s": r["warmup_s"], "measurement_s": r["measurement_s"], "commit": m._git_commit(),
+                "warmup_s": r["warmup_s"], "measurement_s": r["measurement_s"], "commit": commit,
                 "epoch_t0": float(epoch_t0), "epoch_s": delta, "exa_interval_s": exa_i, "lam_star_shape": lam_per_edge,
                 "lam_star": lam_per_edge * k * mm, "session": session, "diag": r.get("diag") == "1", "status": "started", "t_start": time.time()}
     record_run_inference(manifest, tokens_per_demand=tokens_per_demand, service_curves={"emulated": ROOT / BENCH})
+    manifest["image_digest"] = m.image_digests([vms[h] for h in hosts], dry_run=dry_run)
+    m.record_clocks(manifest, "start", [vms[h] for h in hosts], dry_run=dry_run)
 
     m.set_aside_stale_run_dirs(SUBDIR, rid, dry_run=dry_run, vms=list(vms.values()))
     gen = (f"mkdir -p {rd} && docker run --rm --network none --cpuset-cpus {m.CONTROL_CPUSET} --user $(id -u):$(id -g) "
@@ -678,6 +681,7 @@ def run_one(r: dict, *, session: str, tokens_per_demand: float, kappa=None,
                     manifest["collection"] = f"{o}: {e!r}"
                     m.logger.error("%s: collecting %s's files failed: %r", rid, o, e)
         manifest.update(status=status, t_end=time.time())
+        m.record_clocks(manifest, "end", [vms[h] for h in hosts], dry_run=dry_run)
         put("manifest.json", manifest)
     gate = (f"docker run --rm --network none --cpuset-cpus {m.CONTROL_CPUSET} --user $(id -u):$(id -g) "
             f"-v $PWD:/w:ro -v $PWD/{rd}:/run -w /w --entrypoint python3 {IMAGE} -m scripts.testbed_sequence gate /run")
