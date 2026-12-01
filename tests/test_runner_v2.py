@@ -331,7 +331,7 @@ def test_matrix_tuning_rows_set_the_posted_cap_and_onset(tmp_path, monkeypatch):
     got = _matrix_main(monkeypatch, ["--matrix", str(path)])
     want = [(str(r["cap"]), str(r["onset"])) for r in rows if r["knob"] == "posted_cap_onset"]
     assert [(k["extra_env"]["POSTED_CAP"], k["extra_env"]["POSTED_ONSET"]) for k in got
-            if "POSTED_CAP" in k["extra_env"]] == want and len(want) == 3 * 2 * len(mx.TUNING_SEEDS)
+            if "POSTED_CAP" in k["extra_env"]] == want and len(want) == len(mx.POSTED_CAPS) * len(mx.POSTED_ONSETS) * len(mx.TUNING_SEEDS)
 
 
 def test_posted_cap_and_onset_reach_the_brokers_and_flags_json(tmp_path, monkeypatch, n_w):

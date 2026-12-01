@@ -24,11 +24,11 @@ def test_right_sized_counts_and_hours_match_plan():
     assert (s["testbed_runs"], s["with_reserve"]) == (638, 702)
     assert s["run_hours"] == pytest.approx(168.5, abs=0.05)
     # fixed costs 9.7 h + 2.12 h: the pilot is 18 full runs (orchestrator ruling R1), not 9
-    assert s["fixed_hours"] == pytest.approx(11.82)
-    assert s["total_hours"] == pytest.approx(180.3, abs=0.05)
-    assert (s["without_hba"]["with_reserve"], round(s["without_hba"]["total_hours"], 1)) == (669, 172.4)
+    assert s["fixed_hours"] == pytest.approx(13.01, abs=0.005)  # tuning: 34 short runs (CBBA grid to 128, cap to 40)
+    assert s["total_hours"] == pytest.approx(181.5, abs=0.05)
+    assert (s["without_hba"]["with_reserve"], round(s["without_hba"]["total_hours"], 1)) == (669, 173.6)
     full = mx.summary(mx.build("full"))
-    assert (full["testbed_runs"], full["with_reserve"], round(full["total_hours"], 1)) == (1152, 1268, 316.1)
+    assert (full["testbed_runs"], full["with_reserve"], round(full["total_hours"], 1)) == (1152, 1268, 317.3)
     assert len({r["run_id"] for r in rows}) == len(rows)  # run ids are unique
 
 
@@ -45,12 +45,22 @@ def test_tuning_and_evaluation_seeds_disjoint(variant):
     assert not by_role.get("tuning", set()) & by_role.get("evaluation", set())
 
 
+def test_tuning_grid_reaches_past_the_deployed_values():
+    """CBBA's parallelism grid runs through 128 (64, the deployed value, is regenerated inside the matrix and is not
+    the grid's edge), and the posted cap grid reaches past 20 (phi_max = 20 is not its edge)."""
+    rows = mx.build_tuning()
+    par = sorted({r["parallelism"] for r in rows if r["arm"] == "CBBA"})
+    assert {8.0, 32.0, 64.0, 128.0} <= set(par) and par[-1] == 128.0
+    caps = sorted({r["cap"] for r in rows if r["arm"] == "DEP"})
+    assert 20.0 in caps and caps[-1] > 20.0
+
+
 def test_tuning_mode_refuses_evaluation_seeds(tmp_path):
     rows = mx.build_tuning()
     assert {r["seed_role"] for r in rows} == {"tuning"}
     knobs = {(r["arm"], r["knob"]) for r in rows}
     assert knobs == {("DEP", "posted_cap_onset"), ("CBBA", "parallelism")}
-    assert mx.summary(rows)["tuning_hours"] == pytest.approx(3.0, abs=0.05)  # the fixed-cost line
+    assert mx.summary(rows)["tuning_hours"] == pytest.approx(mx.FIXED_HOURS["tuning"])  # the fixed-cost line
     with pytest.raises(ValueError, match="evaluation"):
         mx.build_tuning(seeds=(11, 101))
     with pytest.raises(SystemExit):
@@ -104,7 +114,7 @@ def test_b1_continuous_only_in_e_c(variant):
         assert len(b1c) == 20 and {r["rho"] for r in b1c} == {0.8, 1.3}
     if variant == "right-sized":
         s = mx.summary(rows)
-        assert (s["testbed_runs"], s["with_reserve"], round(s["total_hours"], 1)) == (638, 702, 180.3)  # pilot ruling R1
+        assert (s["testbed_runs"], s["with_reserve"], round(s["total_hours"], 1)) == (638, 702, 181.5)  # pilot ruling R1; tuning 34 runs
 
 
 @pytest.mark.parametrize("variant", ("right-sized", "full"))

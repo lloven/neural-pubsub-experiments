@@ -793,15 +793,21 @@ def analyze_pilot(rows, results, out=print) -> dict:
     return dec
 
 
+#: The welfare term each tuned arm is selected on (``gate_run``'s ``welfare``).
+TUNE_ON = {"DEP": "w_dep", "CBBA": "w_delivered"}
+
+
 def analyze_tuning(rows, results, out=print, tuned_path=DEPLOY / "tuned.yaml") -> dict:
-    """Tuning: the posted cap and onset (DEP) and CBBA's parallelism with the best mean realised welfare over the
-    tuning seeds, written to ``deploy/tuned.yaml`` (commit it), which the pilot and campaign rows read (ruling R4)."""
+    """Tuning: the posted cap and onset (DEP, on mean W_dep) and CBBA's parallelism (on mean realised welfare,
+    ``w_delivered``: CBBA's failure mode, awards that miss their deadline, inflates W_dep) over the tuning seeds,
+    written to ``deploy/tuned.yaml`` (commit it), which the pilot and campaign rows read (ruling R4)."""
     analyze_simple(rows, results, out=out)
     means = {}
     for g in _gated(rows, results):
         r = g["row"]
-        if g["welfare"]["w_dep"] is not None and not blocking_failures("tuning", g["failures"]):
-            means.setdefault((r["arm"], r["cap"], r["onset"], r["parallelism"]), []).append(g["welfare"]["w_dep"])
+        w = g["welfare"].get(TUNE_ON[r["arm"]])
+        if w is not None and not blocking_failures("tuning", g["failures"]):
+            means.setdefault((r["arm"], r["cap"], r["onset"], r["parallelism"]), []).append(w)
     mean = {k: statistics.fmean(v) for k, v in means.items()}
     dep = [k for k in mean if k[0] == "DEP"]
     cbba = [k for k in mean if k[0] == "CBBA"]
@@ -811,7 +817,8 @@ def analyze_tuning(rows, results, out=print, tuned_path=DEPLOY / "tuned.yaml") -
     best_dep, best_cbba = max(dep, key=mean.get), max(cbba, key=mean.get)
     tuned = {"posted_cap": best_dep[1], "posted_onset": best_dep[2], "cbba_parallelism": best_cbba[3]}
     Path(tuned_path).write_text(
-        "# Tuned on tuning seeds only (scripts.testbed_sequence analyze --stage tuning): best mean realised welfare.\n"
+        "# Tuned on tuning seeds only (scripts.testbed_sequence analyze --stage tuning): DEP on best mean W_dep,\n"
+        "# CBBA on best mean realised welfare (w_delivered).\n"
         "# Read by experiment_matrix_v2 --tuned and multi_vm_runner --tuned for the pilot and campaign rows.\n"
         + "".join(f"{k}: {v}\n" for k, v in tuned.items()))
     out(f"tuned: {tuned} -> {tuned_path} (commit it)")
@@ -862,13 +869,15 @@ def analyze_simple(rows, results, out=print) -> dict:
     best = {}
     for g in gs:
         r = g["row"]
-        if r["knob"] and g["welfare"]["w_dep"] is not None:
+        w = g["welfare"].get(TUNE_ON.get(r["arm"], "w_dep"))
+        if r["knob"] and w is not None:
             key = (r["arm"], r["knob"], r["cap"], r["onset"], r["parallelism"])
-            best.setdefault(key, []).append(g["welfare"]["w_dep"])
+            best.setdefault(key, []).append(w)
     for arm in sorted({k[0] for k in best}):
         means = {k: statistics.fmean(v) for k, v in best.items() if k[0] == arm}
         top = max(means, key=means.get)
-        out(f"{arm}: best {top[1]} cap {top[2]} onset {top[3]} parallelism {top[4]}: mean W_dep {means[top]:.4g} "
+        out(f"{arm}: best {top[1]} cap {top[2]} onset {top[3]} parallelism {top[4]}: mean "
+            f"{TUNE_ON.get(arm, 'w_dep')} {means[top]:.4g} "
             f"over {len(best[top])} tuning seeds")
     out(f"{sum(g['ok'] for g in gs)} of {len(rows)} runs passed every gate ({len(rows) - len(gs)} without gates.json)")
     return {"passed": sum(g["ok"] for g in gs)}

@@ -1724,7 +1724,7 @@ class DomainBroker:
             clr, view, alloc = await self._thread(self._cbba_sync, k, own)
             decided = {d.req_id: d for d in clr.decisions}
             self._control("cbba", clr, rounds=clr.rounds, passes=clr.passes, converged=clr.converged,
-                          refusals=clr.refusals)
+                          refusals=clr.refusals, bid_score=clr.bid_score)
         except Exception as exc:  # noqa: BLE001 (any failure rejects the epoch's tasks; the tick goes on)
             log.warning("%s: CBBA for epoch %d failed: %r", self.domain, k, exc,
                         exc_info=not isinstance(exc, (TimeoutError, httpx.HTTPError)))

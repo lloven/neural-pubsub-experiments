@@ -266,6 +266,8 @@ def test_submit_to_dispatch_end_to_end_in_process(tmp_path, arm):
     if arm in ("CBBA", "HBA"):  # the control plane's cost per epoch on the edge lines
         ctl = [r.control for r in recs if r.domain in ("E1", "E2") and r.control]
         assert len(ctl) >= 2 * 29 and all(c["control_ms"] >= 0 and c["messages"] > 0 for c in ctl)
+        if arm == "CBBA":  # CBBA's own objective: the summed winning bid scores of the epoch's committed awards
+            assert all(c["bid_score"] >= 0 for c in ctl) and any(c["bid_score"] > 0 for c in ctl)
 
 
 @pytest.mark.parametrize("arm", list(ARMS))

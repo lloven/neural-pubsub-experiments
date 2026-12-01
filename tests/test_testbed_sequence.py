@@ -344,10 +344,23 @@ def test_tuning_analysis_writes_the_tuned_file_the_pilot_rows_read(tmp_path):
     for r in rows:
         best = (r["arm"] == "DEP" and r["cap"] == 20.0 and r["onset"] == 0.5) or (r["arm"] == "CBBA" and r["parallelism"] == 4.0)
         _gates(tmp_path, r, welfare={"w_f": 100.0, "w_dep": 95.0 if best else 80.0, "exposure": None, "rule": None,
-                                    "staleness": None})
+                                    "staleness": None, "w_delivered": 90.0 if best else 70.0})
     out = tmp_path / "tuned.yaml"
     ts.analyze_tuning(rows, tmp_path, out=lambda s: None, tuned_path=out)
     assert mx.load_tuned(out) == {"posted_cap": 20.0, "posted_onset": 0.5, "cbba_parallelism": 4.0}
+
+
+def test_cbba_parallelism_is_selected_on_realised_not_admitted_welfare(tmp_path):
+    """CBBA's failure mode inflates admitted welfare (W_dep) with awards that miss their deadline; its parallelism is
+    chosen on realised welfare (``w_delivered``, the value completed in time), never on W_dep."""
+    rows = mx.build_tuning()
+    for r in rows:
+        cb = r["arm"] == "CBBA"
+        _gates(tmp_path, r, welfare={"w_f": 100.0, "exposure": None, "rule": None, "staleness": None,
+                                    "w_dep": 99.0 if cb and r["parallelism"] == 64.0 else 80.0,
+                                    "w_delivered": 85.0 if cb and r["parallelism"] == 8.0 else 60.0})
+    out = tmp_path / "tuned.yaml"
+    assert ts.analyze_tuning(rows, tmp_path, out=lambda s: None, tuned_path=out)["cbba_parallelism"] == 8.0
 
 
 def test_stage_wrapper_runs_the_knee_rerun_and_a_tuned_pilot(tmp_path):

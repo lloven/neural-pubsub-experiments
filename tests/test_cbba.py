@@ -220,6 +220,28 @@ def test_cloud_refusal_returns_task_to_consensus():
     assert not any(h._holds for h in hosts.values())
 
 
+def test_clearing_reports_the_bid_score_of_its_committed_awards():
+    """CBBA's native objective (Choi et al.: the summed scores of the assignment): the winning bids of the awards
+    that reserved; a refused award's bid is not in it."""
+    passes = []
+
+    class Spy(cb.CbbaAllocator):
+        def run(self, *a, **kw):
+            passes.append(super().run(*a, **kw))
+            return passes[-1]
+
+    hosts, view, _ = federation()
+    reqs = [offered("a", value=5.0), offered("b", template="ran_entangled", origin="E2", value=3.0)]
+    clr = Spy(TOPO).clear(batch(view, reqs), hosts)
+    assert len(passes) == 1 and clr.bid_score == pytest.approx(sum(passes[0].bids.values())) and clr.bid_score > 0
+    passes.clear()
+    hosts, view, _ = federation()
+    hosts["C"].budget[("C", "all")] = 1  # b's award is refused (as test_cloud_refusal_returns_task_to_consensus)
+    reqs = [offered("a", value=9.0), offered("b", origin="E2", value=8.0)]
+    clr = Spy(TOPO).clear(batch(view, reqs), hosts)
+    assert clr.refusals == 1 and clr.bid_score == pytest.approx(passes[0].bids["a"])
+
+
 # ------------------------------------------------------------ distributed rounds (V4b: POST /cbba/round)
 
 

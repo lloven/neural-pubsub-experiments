@@ -37,14 +37,16 @@ TUNING_SEEDS = (11, 12)            # posted cap/onset grid and CBBA parallelism 
 RUN_MIN = 14.4      # 240 s warm-up + 600 s measurement + 0.4 min overhead (08b:216)
 SHORT_MIN = 7.4     # 120 s + 300 s + 0.4 min: tuning, smoke and E-S runs
 RESERVE = 0.10
+#: Tuning grids (12-PLAN V5 ruling 2, V12 ruling 2), shortened runs on each tuning seed.
+POSTED_CAPS = (5.0, 10.0, 20.0, 40.0)  # past 20, so a chosen phi_max = 20 is not the grid's edge
+POSTED_ONSETS = (0.0, 0.5)
+CBBA_PARALLELISM = (0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0)  # through 128: 64 is not the edge
+
 #: Fixed testbed costs (15 section 3.5): knee, model selection and bench, pilot, baseline tuning, remote smoke.
 #: The pilot is W0 and W4, 18 full runs (orchestrator ruling R1; 08b's 2.2 h counted one workload).
-FIXED_HOURS = {"knee": 2.0, "bench": 1.5, "pilot": 18 * RUN_MIN / 60, "tuning": 3.0, "smoke": 1.0}
-
-#: Tuning grids (12-PLAN V5 ruling 2, V12 ruling 2): 12 shortened runs each, as 08 E-C's per-baseline budget.
-POSTED_CAPS = (5.0, 10.0, 20.0)
-POSTED_ONSETS = (0.0, 0.5)
-CBBA_PARALLELISM = (0.5, 1.0, 2.0, 4.0, 8.0, 16.0)
+FIXED_HOURS = {"knee": 2.0, "bench": 1.5, "pilot": 18 * RUN_MIN / 60, "smoke": 1.0,
+               "tuning": (len(POSTED_CAPS) * len(POSTED_ONSETS) + len(CBBA_PARALLELISM)) * len(TUNING_SEEDS)
+               * SHORT_MIN / 60}
 
 LEDGER = {  # 08b section 2 (15 section 3.2)
     "E-A": "R2-3;R1-9a;R2-12;R2-1a;R2-8;R2-2c;R1-8b;R1-8c;R1-8d;C-S6;C-W2;C-W3;C-W5;C-N3;C-X1;C-G7;C-E1;C-E3",

@@ -131,6 +131,7 @@ class CbbaClearing:
     converged: bool  # every pass converged inside the cap
     control_ms: float  # wall time of the consensus passes (control-plane latency, in-process)
     messages: int
+    bid_score: float = 0.0  # CBBA's objective (Choi et al.): the summed winning bids of the awards that reserved
 
 
 class CbbaAllocator:
@@ -228,7 +229,7 @@ class CbbaAllocator:
         preload, used = defaultdict(float), Counter()
         decided: dict[str, Decision] = {}
         refusals = passes = rounds = messages = 0
-        converged, control = True, 0.0
+        converged, control, bid_score = True, 0.0, 0.0
         while pending and rounds < self.max_rounds:
             passes += 1
             ts = time.perf_counter()
@@ -261,6 +262,8 @@ class CbbaAllocator:
                     continue
                 edge, ok, fail, vms = outcome[req.req_id]
                 route = self._route(view, req, edge)
+                if ok:
+                    bid_score += res.bids.get(req.req_id, 0.0)
                 if ok and route is not None:  # None: another agent's award off this agent's menu (its own books)
                     decided[req.req_id] = Decision(req.req_id, route_id(route), None, None, None, vms)
                     used[route.blocks[0]] += 1
@@ -273,7 +276,7 @@ class CbbaAllocator:
             pending = retry
         decisions = [decided.get(r.req_id) or Decision(r.req_id, None, None, None, why.get(r.req_id) or
                                                        self._reason(view, r)) for r in view.bids]
-        return CbbaClearing(decisions, refusals, passes, rounds, converged, 1000 * control, messages)
+        return CbbaClearing(decisions, refusals, passes, rounds, converged, 1000 * control, messages, bid_score)
 
     def _reason(self, view, request) -> str:
         if self.menu(view, request):
