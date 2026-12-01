@@ -175,6 +175,7 @@ class _Hold:
     expires: float
     placed: dict | None = None
     tag: int | None = None  # the epoch whose budget the hold was taken from  # SL: stage id -> (vm, seconds) held on the thread-seconds budget
+    origin: str | None = None  # the request's origin edge (its broker learns of a stage stranded on a dead worker)
 
 
 class DomainHost:
@@ -315,7 +316,7 @@ class DomainHost:
             placed[s.id] = (v, self._s[v][k])
         self.budget_s = left
         hid = f"{self.domain}/{next(self._ids)}"
-        self._holds[hid] = _Hold(None, req_id, self.now() + self.ttl_s, placed, tag)
+        self._holds[hid] = _Hold(None, req_id, self.now() + self.ttl_s, placed, tag, getattr(request, "origin", None))
         return hid, None
 
     # ------------------------------------------------------------ two phase
@@ -340,13 +341,14 @@ class DomainHost:
             if self.counts.get(block, 0) <= 0:
                 return None, "capacity"
             hid = f"{self.domain}/{next(self._ids)}"
-            self._holds[hid] = _Hold(block, req_id, float("inf"), tag=tag)
+            self._holds[hid] = _Hold(block, req_id, float("inf"), tag=tag, origin=getattr(request, "origin", None))
             return hid, None
         if self.budget_of(block) <= 0:
             return None, "capacity"
         self.budget[block] -= 1
         hid = f"{self.domain}/{next(self._ids)}"
-        self._holds[hid] = _Hold(block, req_id, self.now() + self.ttl_s, tag=tag)
+        self._holds[hid] = _Hold(block, req_id, self.now() + self.ttl_s, tag=tag,
+                                 origin=getattr(request, "origin", None))
         return hid, None
 
     def alive(self, hid: str) -> bool:

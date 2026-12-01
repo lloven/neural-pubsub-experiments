@@ -41,10 +41,12 @@ inside its host domain, the re-placement logged.
 
 Data plane (12-PLAN section 13 package 1; ``DATA_PLANE``). The above is ``broker``. Under ``direct`` (the default)
 the origin builds the committed route plan at launch (every market stage with its host domain, its host broker and a
-reserved worker on the VM its commit assigned; peers' workers come with their Exports) and, after the DU segment,
-sends it to the first stages' workers. Each worker forwards its output straight to its successors' workers and
-reports the stage to its host broker, which keeps the ledger (``complete_stage``), the stage CSV, the release at the
-segment's end and the completion to the origin. A fragment still waits at its leaf host for the parent's ``after``
+worker). Each domain's broker chooses the workers of its own stages at Commit (a model stage on the VM the commit
+assigned, a light stage anywhere in the domain) and returns only those endpoints in its Commit reply, so no worker
+inventory crosses a domain boundary. After the DU segment the origin sends the plan to the first stages' workers.
+Each worker forwards its output straight to its successors' workers and reports the stage to its host broker, which
+keeps the ledger (``complete_stage``), the stage CSV, the release at the segment's end and the completion to the
+origin. A fragment still waits at its leaf host for the parent's ``after``
 stages, which then sends its plan. A revocation asks the stage's worker to skip it (refused once started). A worker
 that cannot reach the next hop reports it, and the host runs the failure release.
 
@@ -343,8 +345,11 @@ class LockedHost:
 class PeerHost:
     """A peer domain's host: tick state from its latest Export; two-phase calls over HTTP (blocking, thread side)."""
 
-    def __init__(self, domain: str, url: str, topology: Topology, flags: Flags, call: Callable[[str, str, dict], dict]):
+    def __init__(self, domain: str, url: str, topology: Topology, flags: Flags, call: Callable[[str, str, dict], dict],
+                 got: dict | None = None):
         self.domain, self.url, self.flags, self._call = domain, url, flags, call
+        self.got = {} if got is None else got  # req id -> {stage id: [node, vm, url]} its Commits returned (direct)
+        self._req_of: dict[str, str] = {}  # hold id -> req id, from Reserve to Commit or Abort
         self.blocks = blocks_of(domain, topology)
         self.epoch: Optional[int] = None
         self.t_tick: Optional[float] = None
@@ -355,8 +360,6 @@ class PeerHost:
         self.rtt_min_ms: dict[str, float] = {}
         self.stage_prices: dict[str, float] = {}  # SL
         self.residual_at_tick: dict[str, float] = {}  # SL
-        self.workers: dict[str, list] = {}  # direct data plane: node -> [vm, url]
-        self.gone: set[str] = set()  # workers a later Export no longer lists (dead: check_workers)
 
     def update(self, msg: Mapping) -> None:
         if self.epoch is not None and msg["epoch"] < self.epoch:
@@ -370,9 +373,6 @@ class PeerHost:
         self.rtt_min_ms = dict(msg.get("rtt_min_ms") or {})
         self.stage_prices = dict(msg.get("stage_type_posted_price") or {})
         self.residual_at_tick = dict(msg.get("residuals_s") or {})
-        if "workers" in msg:
-            self.gone |= self.workers.keys() - msg["workers"].keys()
-        self.workers = dict(msg.get("workers") or {})
 
     def call(self, path: str, body: dict) -> dict:
         return self._call(self.url, path, body)
@@ -381,22 +381,22 @@ class PeerHost:
         body = {"block": block_id(block), "req_id": req_id, "tag": tag,
                 "request": None if request is None else {"sovereign": bool(request.sovereign), "origin": request.origin},
                 "route": None if route is None else enc_route(route)}
+        return self._reserve(body)
+
+    def _reserve(self, body: dict):
         try:
             r = self.call("/v2/reserve", body)
         except httpx.HTTPError as exc:
-            log.warning("Reserve %s at %s failed: %s", req_id, self.domain, exc)
+            log.warning("Reserve %s at %s failed: %s", body["req_id"], self.domain, exc)
             return None, "capacity"
+        if r["hold"] is not None:
+            self._req_of[r["hold"]] = body["req_id"]
         return r["hold"], r["reason"]
 
     def reserve_stages(self, stages, req_id: str, tag: int, *, request=None):
         body = {"stages": [dataclasses.asdict(s) for s in stages], "req_id": req_id, "tag": tag,
                 "request": None if request is None else {"sovereign": bool(request.sovereign), "origin": request.origin}}
-        try:
-            r = self.call("/v2/reserve", body)
-        except httpx.HTTPError as exc:
-            log.warning("Reserve %s at %s failed: %s", req_id, self.domain, exc)
-            return None, "capacity"
-        return r["hold"], r["reason"]
+        return self._reserve(body)
 
     def alive(self, hid: str) -> bool:
         try:
@@ -405,23 +405,54 @@ class PeerHost:
             return False
 
     def abort(self, hid: str) -> None:
+        self._req_of.pop(hid, None)
         try:
             self.call("/v2/abort", {"hold": hid})
         except httpx.HTTPError as exc:  # the hold lapses at its ttl
             log.warning("Abort %s at %s failed: %s", hid, self.domain, exc)
 
     def commit(self, hid: str, stages) -> dict[str, str] | None:
+        """The stage VMs; the workers the peer chose for its stages (direct data plane) go to ``got``."""
+        rid = self._req_of.pop(hid, None)
         try:
-            return self.call("/v2/commit", {"hold": hid, "stages": [dataclasses.asdict(s) for s in stages]})["stage_vms"]
+            r = self.call("/v2/commit", {"hold": hid, "stages": [dataclasses.asdict(s) for s in stages]})
         except httpx.HTTPError as exc:  # a lost Commit fails the route (reserve_route unwinds the others)
             log.warning("Commit %s at %s failed: %s", hid, self.domain, exc)
             return None
+        if r["stage_vms"] is not None and r.get("endpoints") and rid is not None:
+            self.got.setdefault(rid, {}).update(r["endpoints"])
+        return r["stage_vms"]
 
     def uncommit(self, req_id: str) -> None:
+        self.got.pop(req_id, None)
         try:
             self.call("/v2/uncommit", {"req_id": req_id})
         except httpx.HTTPError as exc:
             log.warning("Uncommit %s at %s failed: %s", req_id, self.domain, exc)
+
+
+class OwnHost(LockedHost):
+    """The broker's local host as the market code sees it: a Commit also picks this domain's workers for the
+    committed stages (``DomainBroker.commit_here``), recorded for the launch like a peer's Commit reply."""
+
+    def __init__(self, broker: "DomainBroker") -> None:
+        super().__init__(broker.domain_host, broker.diag)
+        self.broker = broker
+
+    def commit(self, hid: str, stages) -> dict[str, str] | None:
+        got = self.broker.commit_here(hid, stages)
+        if got is None:
+            return None
+        rid, vms, eps = got
+        if eps:
+            self.broker._got.setdefault(rid, {}).update(eps)
+        return vms
+
+    def uncommit(self, req_id: str) -> None:
+        self.broker._got.pop(req_id, None)
+        self.broker._chosen.pop(req_id, None)
+        with self._lock:
+            self.raw.uncommit(req_id)
 
 
 # ------------------------------------------------------------------ run state
@@ -489,11 +520,17 @@ class DomainBroker:
             onset=c.onset, max_factor=c.max_factor, count_budget_s=c.count_budget_s if c.role == "cloud" else None,
             ttl_s=c.ttl_s, now=now, run_id=c.run_id, epoch_s=c.clock.delta_s, flags=c.flags)
         self.diag = Diag(Path(c.run_dir) / f"diag-{c.domain}.jsonl") if c.diag and c.run_dir is not None else NODIAG
-        self.host = LockedHost(self.domain_host, self.diag)
+        # direct data plane: req id -> {stage id: [node, vm, url]}, the workers each Commit of this broker's route
+        # chose (popped at launch; the clearer hands them on with its award), and, as a host, what this broker placed
+        # on its own workers: req id -> (origin, endpoints) until the segment ends here or the pipeline is released
+        self._got: dict[str, dict] = {}
+        self._chosen: dict[str, tuple] = {}
+        self._worker_domain: dict[str, str] = {}  # a peer worker's url -> its domain, from Commit replies (traffic)
+        self.host = OwnHost(self)
         self._host_pool = concurrent.futures.ThreadPoolExecutor(4, thread_name_prefix=f"host-{self.domain}")
         # the tick never waits on a peer, so admissions blocked on a cut peer cannot delay it (first testbed smoke)
         self._tick_pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix=f"tick-{self.domain}")
-        self.peers = {d: PeerHost(d, u, c.topology, c.flags, self._call_sync) for d, u in c.peers.items()}
+        self.peers = {d: PeerHost(d, u, c.topology, c.flags, self._call_sync, self._got) for d, u in c.peers.items()}
         self.workers: dict[str, WorkerRef] = {}
         self._worker_failures: dict[str, int] = {}
         self._dead: set[str] = set()
@@ -568,7 +605,7 @@ class DomainBroker:
 
     def _domain_at(self, url) -> str:
         """The domain of a broker or worker URL: a peer's (or this) broker, a worker registered here, or a worker a
-        peer exported (direct data plane); "?" if unknown."""
+        peer's Commit chose (direct data plane); "?" if unknown."""
         def key(u):
             u = httpx.URL(str(u))
             return u.host, u.port
@@ -579,7 +616,7 @@ class DomainBroker:
                 return d
         if any(key(w.url) == k for w in self.workers.values()):
             return self.domain
-        return next((d for d, p in self.peers.items() if any(key(u) == k for _, u in p.workers.values())), "?")
+        return next((d for u, d in self._worker_domain.items() if key(u) == k), "?")
 
     def _call_sync(self, url: str, path: str, body: dict) -> dict:
         """Blocking HTTP from a market thread, run on the broker's loop (never call it on the loop thread)."""
@@ -677,8 +714,6 @@ class DomainBroker:
             self._close(closing)
         msg = export_message(self.domain, k, rec.t_tick, rec.export, rec.full, rec.prices, rtt_min, rtt_ewma,
                              rec.reserve_prices)
-        if self.direct:  # the data plane's next hops: this domain's workers (counted as cross-domain information)
-            msg["workers"] = {n: [w.vm, w.url] for n, w in self.workers.items()}
         if self.flags.sl:  # stage items: the posted stage-type prices and the residual thread-seconds per VM
             msg.update(stage_type_posted_price=rec.stage_type_posted_price, residuals_s=rec.residuals_s,
                        outside_proved_region=True)
@@ -835,9 +870,10 @@ class DomainBroker:
         await self._fail_stranded()
 
     async def _fail_stranded(self) -> None:
-        """Fail what a dead worker holds: a segment here with an unfinished stage on it, and, at the origin, a
-        pipeline whose plan puts a stage on it (its host may never have heard of the segment)."""
-        gone = self._dead.union(*(p.gone for p in self.peers.values()))
+        """Fail what a dead worker of this domain holds: a segment here with an unfinished stage on it, and a
+        pipeline whose stage this broker placed on it at Commit (no report yet, so no segment here): its origin
+        learns of it and releases it on every host."""
+        gone = self._dead
         if not gone:
             return
         for run in [r for r in self.segs.values() if r.plan is not None and not r.over]:
@@ -847,10 +883,15 @@ class DomainBroker:
                 await self._stage_failed(run, sid, f"worker {node[sid]} dead")
         # ponytail: a stage that already finished on the dead worker also counts; at detection (~15 s after the
         # kill) such a pipeline is long past its deadline, so its completion was already lost
-        for rid, p in list(self.pipelines.items()):
-            if (rid not in self.completed and p.plan is not None
-                    and any(s["node"] in gone for s in p.plan["stages"].values())):
-                await self.complete({"req_id": rid, "success": False, "error": "a planned worker died"})
+        for rid, (origin, eps) in list(self._chosen.items()):
+            if not any(e[0] in gone for e in eps.values()) or self._chosen.pop(rid, None) is None:
+                continue
+            body = {"req_id": rid, "success": False, "error": "a planned worker died"}
+            if origin == self.domain:
+                await self.complete(body)
+            elif origin is not None:
+                with contextlib.suppress(httpx.HTTPError):
+                    await self._post(self.url_of(origin), "/v2/complete", body)
 
     async def probe_rtt(self) -> None:
         """k rounds probing every peer's ``/health`` concurrently (each probe bounded by min(timeout, Delta));
@@ -1124,8 +1165,12 @@ class DomainBroker:
 
     # -------------------------------------------------------------- pipelines
 
-    def _launch(self, item, route: Route, stage_vms: Mapping[str, str], segs=None) -> None:
+    def _launch(self, item, route: Route, stage_vms: Mapping[str, str], segs=None,
+                endpoints: Optional[Mapping[str, list]] = None) -> None:
+        """``endpoints``: the workers the route's Commits chose (an EXA award carries them); by default the ones
+        this broker's own Commits recorded."""
         req = _req(item)
+        eps = self._got.pop(req.req_id, {}) if endpoints is None else endpoints
         if segs is not None:  # SL: the plan's segments
             edges = [(e.source_id, e.target_id) for e in TEMPLATES[req.template]().edges]
         elif isinstance(item, adm.Fragment):
@@ -1137,25 +1182,23 @@ class DomainBroker:
             edges = [(e.source_id, e.target_id) for e in dag.edges]
         p = self.pipelines[req.req_id] = Pipeline(item, route, segs, edges, self.now())
         if self.direct:  # built now, so a revocation during the DU segment finds the stage's worker
-            p.plan = self._route_plan(req.req_id, p, stage_vms)
+            p.plan = self._route_plan(req.req_id, p, eps)
         self._spawn(self._run_origin(req.req_id, dict(stage_vms)))
 
-    def _route_plan(self, req_id: str, p: Pipeline, stage_vms: Mapping[str, str]) -> Optional[dict]:
-        """The committed route plan (route_dispatch.stage_assignment): each market stage on a worker of the VM its
-        commit assigned (a light stage: any worker of its domain), round robin; None if a domain has no worker."""
+    def _route_plan(self, req_id: str, p: Pipeline, endpoints: Mapping[str, list]) -> Optional[dict]:
+        """The committed route plan (route_dispatch.stage_assignment): each market stage on the worker its domain's
+        broker chose at Commit (``endpoints``); None if a stage has none (its domain had no worker)."""
         stages = {}
         for d, st in p.segments:
             if d == "local":
                 continue
-            pool = ([(n, w.vm, w.url) for n, w in self.workers.items()] if d == self.domain
-                    else [(n, v, u) for n, (v, u) in self.peers[d].workers.items()])
             for s in st:
-                vm = stage_vms.get(s.id)
-                cands = [w for w in pool if w[1] == vm] or pool
-                if not cands:
-                    log.warning("%s: no worker known in %s for %s/%s", self.domain, d, req_id, s.id)
+                if s.id not in endpoints:
+                    log.warning("%s: no worker chosen in %s for %s/%s", self.domain, d, req_id, s.id)
                     return None
-                n, v, u = cands[next(self._rr) % len(cands)]
+                n, v, u = endpoints[s.id]
+                if d != self.domain:
+                    self._worker_domain[u] = d
                 stages[s.id] = {"stage": dataclasses.asdict(s), "domain": d, "broker": self.url_of(d), "vm": v,
                                 "node": n, "url": u}
         after = None
@@ -1267,6 +1310,7 @@ class DomainBroker:
         """A pipeline failed: release it here; fragment segments waiting for it fail without dispatch. Direct data
         plane: a segment still running here ends now (its later reports are ignored)."""
         await self._thread(self.host.release, req_id)
+        self._chosen.pop(req_id, None)
         self._failed.add(req_id)
         run = self.segs.get(req_id)
         if run is not None and run.plan is not None and not run.over:
@@ -1305,6 +1349,28 @@ class DomainBroker:
                     self._spawn(self._dispatch(run, sid))
         if len(run.finished) == len(run.stages):
             await self._end_segment(run)
+
+    def commit_here(self, hid: str, stages) -> Optional[tuple]:
+        """Commit a hold on this domain and, on the direct data plane, choose the worker of each committed stage
+        among this domain's own: a model stage on the VM the commit assigned, a light stage on any worker (its VM is
+        that worker's), round robin. (req id, stage VMs, {stage id: [node, vm, url]}) or None."""
+        with self.host._lock:
+            h = self.domain_host._holds.get(hid)
+            vms = self.domain_host.commit(hid, stages)
+        if vms is None:
+            return None
+        if not self.direct:
+            return h.req_id, vms, {}
+        pool, eps = list(self.workers.values()), {}
+        for s in stages:
+            cands = [w for w in pool if w.vm == vms.get(s.id)] or pool  # a lost VM: re-placed in the domain
+            if cands:
+                w = cands[next(self._rr) % len(cands)]
+                eps[s.id] = [w.node_id, w.vm, w.url]
+        if eps:
+            origin, had = self._chosen.get(h.req_id, (h.origin, {}))
+            self._chosen[h.req_id] = (origin, {**had, **eps})
+        return h.req_id, vms, eps
 
     def _pick_worker(self, run: SegmentRun, sid: str, exclude=()) -> Optional[WorkerRef]:
         vm = run.stage_vms.get(sid)
@@ -1442,6 +1508,7 @@ class DomainBroker:
         run.over = True
         self.segs.pop(run.req_id, None)
         self._ended.add(run.req_id)
+        self._chosen.pop(run.req_id, None)
         await self._thread(self.host.release, run.req_id)
         if self._rec is not None:
             self._rec.segments.append({"req_id": run.req_id, "domain": self.domain, "stages": run.rows,
@@ -1563,7 +1630,7 @@ class DomainBroker:
             if x["route_id"] is not None:
                 item = items[x["req_id"]]
                 route = item.route if isinstance(item, adm.Fragment) else route_of(x["route_id"], self.topology)
-                self._launch(item, route, x["stage_vms"])
+                self._launch(item, route, x["stage_vms"], endpoints=x.get("endpoints", {}))
             self._resolve(x)
 
     async def clear_bids(self, body: Mapping) -> dict:
@@ -1586,7 +1653,14 @@ class DomainBroker:
             self._spawn(self._clear(key, fut))
         clr = await fut
         mine = {_req(h.request).req_id for h in held}
-        return {"decisions": [dataclasses.asdict(d) for d in clr.decisions if d.req_id in mine]}
+        return {"decisions": [self._award(d) for d in clr.decisions if d.req_id in mine]}
+
+    def _award(self, d) -> dict:
+        """A decision for its ingress, with the workers the route's Commits chose (direct data plane)."""
+        x, eps = dataclasses.asdict(d), self._got.pop(d.req_id, None)
+        if eps:
+            x["endpoints"] = eps
+        return x
 
     async def _clear(self, key: tuple, fut: asyncio.Future) -> None:
         """One clearing of (epoch k, sub j). Its tag (k + 1 at the tick, k at a sub) is cleared tick first, then sub 1,
@@ -1874,8 +1948,13 @@ class DomainBroker:
 
         @app.post("/v2/commit")
         async def commit(body: dict) -> dict:
-            vms = await broker._host_call(broker.host.commit, body["hold"], [dec_stage(s) for s in body["stages"]])
-            return {"stage_vms": vms}
+            got = await broker._host_call(broker.commit_here, body["hold"], [dec_stage(s) for s in body["stages"]])
+            if got is None:
+                return {"stage_vms": None}
+            out = {"stage_vms": got[1]}
+            if got[2]:  # direct data plane: the workers this domain chose for its stages
+                out["endpoints"] = got[2]
+            return out
 
         @app.post("/v2/uncommit")
         async def uncommit(body: dict) -> dict:

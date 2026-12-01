@@ -279,9 +279,9 @@ def test_a_dead_worker_is_evicted_and_its_stranded_pipeline_fails(tmp_path, vm, 
     """E-F: a SIGKILLed worker never deregisters and never reports the stage it accepted. With no
     worker liveness the DEP brokers kept planning onto it (completion after kill_half: 0 of 1,113) and its stage stayed
     in O_v to the run's end. The domain broker sweeps its workers as the centralised broker does
-    (health_check_max_failures consecutive failed /health probes): a dead worker leaves this domain's plans and its
-    Export, and a pipeline stranded on it fails at its origin, which releases it on every host. ``host``: the dead
-    worker's domain (the origin itself, or a peer whose Export the origin reads)."""
+    (health_check_max_failures consecutive failed /health probes): a dead worker leaves this domain's plans, and the
+    broker that placed a pipeline's stage on it at Commit fails the pipeline at its origin, which releases it on every
+    host. ``host``: the dead worker's domain (the origin itself, or a peer that placed the stage)."""
     fed = Fed(tmp_path, flags=DIRECT)
 
     async def go():
@@ -292,10 +292,9 @@ def test_a_dead_worker_is_evicted_and_its_stranded_pipeline_fails(tmp_path, vm, 
         assert victim in b.workers                                  # consecutive failures, not one blip
         await b.check_workers()
         assert victim not in b.workers
-        await fed.tick(1)                                           # the Export no longer lists it
-        assert all(victim not in p.workers for d, x in fed.brokers.items() if d != host for p in x.peers.values())
-        await origin.check_workers()
+        # the owning broker fails what it placed on the dead worker; no peer ever held its worker list
         assert origin.completed["r1"]["success"] is False
+        assert all(not hasattr(p, "workers") for x in fed.brokers.values() for p in x.peers.values())
         for x in fed.brokers.values():                              # released on every host
             assert not x.host.work._open.get("r1")
         await fed.submit(offered("r2"))                             # new plans avoid it
@@ -304,3 +303,101 @@ def test_a_dead_worker_is_evicted_and_its_stranded_pipeline_fails(tmp_path, vm, 
         await fed.close()
 
     asyncio.run(go())
+
+
+# ------------------------------------------------------------------ worker choice at the owner (no inventory crosses)
+
+
+def test_export_carries_no_worker_inventory(tmp_path):
+    """No worker list crosses a domain boundary: an Export carries prices and counts only, and a peer's state at
+    another broker holds no worker list."""
+    fed = Fed(tmp_path, flags=DIRECT)
+
+    async def go():
+        await fed.start()
+        await fed.tick(0)
+        await fed.close()
+
+    asyncio.run(go())
+    exports = fed.router.calls(path="/v2/export")
+    assert exports and all("workers" not in m for m in exports)
+    assert all(not hasattr(p, "workers") for b in fed.brokers.values() for p in b.peers.values())
+
+
+def _commit_replies(fed):
+    """(receiver host, request body, reply json) of every /v2/commit through the router."""
+    seen, handle = [], fed.router.handle_async_request
+
+    async def rec(request):
+        r = await handle(request)
+        if request.url.path == "/v2/commit":
+            await r.aread()
+            seen.append((request.url.host, json.loads(request.content), r.json()))
+        return r
+
+    fed.router.handle_async_request = rec
+    return seen
+
+
+def _peer_route(tmp_path):
+    """anomaly_sp at E2 with E2's own VM full: its edge stages (two of them light) run at E1, its cloud stages at C."""
+    fed = Fed(tmp_path, flags=DIRECT, cap={"vm1": 1.5, "vm2": 0.01, "vm3": 0.25, "vm4": 0.25})
+    replies = _commit_replies(fed)
+
+    async def go():
+        await fed.start()
+        await fed.tick(0)
+        d = (await fed.submit(offered("r1", template="anomaly_sp", origin="E2")))["decision"]
+        await fed.drain()
+        await fed.close()
+        return d
+
+    d = asyncio.run(go())
+    assert d["route_id"] == "anomaly_sp/E2/E1/cb"
+    assert fed.brokers["E2"].completed["r1"]["success"] is True
+    return fed, d, replies
+
+
+def test_route_plan_uses_the_endpoints_the_peer_commit_returned(tmp_path):
+    """The ingress builds the plan from the workers each peer chose at Commit, never from a peer worker list; the
+    Commit replies' endpoints are counted by the cross-domain information metric like any other field."""
+    from scripts.analyze_v2 import traffic_summary
+    from src.measurement.traffic import count_fields
+
+    fed, d, replies = _peer_route(tmp_path)
+    plan = fed.brokers["E2"].pipelines["r1"].plan
+    host_of = {"e1": "E1", "c": "C"}
+    got = {}
+    for host, body, reply in replies:
+        dom = host_of[host]
+        assert set(reply["endpoints"]) == {s["id"] for s in body["stages"]}  # every stage it runs, light included
+        for sid, (node, vm, url) in reply["endpoints"].items():
+            assert VM_OF_WORKER[node] == vm and url == f"http://{node}"
+            assert any(w.node_id == node for w in fed.brokers[dom].workers.values())  # one of its own workers
+            got[sid] = (dom, node, vm, url)
+    assert {h for h, _, _ in replies} == {"e1", "c"}
+    assert {s: (x["domain"], x["node"], x["vm"], x["url"]) for s, x in plan["stages"].items()} == got
+    for sid, vm in d["stage_vms"].items():  # a model stage's worker sits on the VM its commit assigned
+        assert got[sid][2] == vm
+    assert all(not hasattr(p, "workers") for p in fed.brokers["E2"].peers.values())
+    # the endpoints are on the wire and in the metric
+    with open(tmp_path / "traffic-E2.csv") as f:
+        rows = [r for r in csv.DictReader(f) if r["kind"] == "/v2/commit" and r["dir"] == "resp"]
+    assert sorted(int(r["fields_leaf"]) for r in rows) == sorted(count_fields(x)[1] for _, _, x in replies)
+    (summ,) = traffic_summary(tmp_path, k0=0)["arms"].values()
+    assert summ["by_kind"]["control /v2/commit"]["bytes"] > 0
+
+
+def test_light_stage_on_a_peer_gets_the_owners_vm_and_worker(tmp_path):
+    """A light stage has no VM from the commit: its owner chooses the VM and the worker, and the plan carries that."""
+    fed, d, replies = _peer_route(tmp_path)
+    dag = routes.TEMPLATES["anomaly_sp"]()
+    light = {s for s in dag.stages if routes.stage_class(dag.get_stage(s)) == "light"}
+    assert light and not light & set(d["stage_vms"])
+    (eps,) = [r["endpoints"] for h, _, r in replies if h == "e1"]
+    plan = fed.brokers["E2"].pipelines["r1"].plan
+    for sid in light:
+        node, vm, url = eps[sid]
+        assert vm == "vm1" and VM_OF_WORKER[node] == "vm1"
+        x = plan["stages"][sid]
+        assert (x["domain"], x["node"], x["vm"], x["url"]) == ("E1", node, vm, url)
