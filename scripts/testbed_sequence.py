@@ -58,8 +58,16 @@ REPORT_ONLY = {"knee": ("G-b ", "G-d ")}
 CORE0_WARN = 0.80  # ruling R5: core-0 mean busy share above this is an instrument warning
 
 
+#: A kappa run that admits nothing is the measurement at that kappa (every request priced out), so in the kappa stage
+#: the vacuity checks that only follow from no admission are reported, not stopping.
+PRICED_OUT_VACUITY = ("vacuous: admitted 0 ", "vacuous: G-a checked 0", "vacuous: G-d checked 0", "vacuous: G-b checked 0")
+
+
 def blocking_failures(stage: str, failures) -> list[str]:
-    return [f for f in failures if not f.startswith(REPORT_ONLY.get(stage, ()))]
+    fails = [f for f in failures if not f.startswith(REPORT_ONLY.get(stage, ()))]
+    if stage == "kappa" and any(f.startswith(PRICED_OUT_VACUITY[0]) for f in fails):
+        fails = [f for f in fails if not f.startswith(PRICED_OUT_VACUITY)]
+    return fails
 
 
 def core0_warnings(doc) -> list[str]:

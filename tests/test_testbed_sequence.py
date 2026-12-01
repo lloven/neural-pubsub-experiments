@@ -730,3 +730,15 @@ def test_binding_rows_run_tuned_at_their_delta_on_evaluation_seeds_only():
         ts.check_stage_rows("binding", [{**rows[0], "cap": None}], epoch_s=1.5)
     with pytest.raises(SystemExit, match="seed"):
         ts.check_stage_rows("binding", [{**rows[0], "seed": 1}], epoch_s=1.5)
+
+
+def test_kappa_run_that_prices_out_everything_is_reported_not_stopping():
+    """A kappa grid bracketing the binding point from below has values at which DEPR admits nothing: a priced-out run
+    is the measurement (priced_out near 1), so its admission-dependent vacuity checks are reported in the kappa stage;
+    they still stop it when the run admitted something, and every other stage still stops on them."""
+    fails = ["vacuous: admitted 0 of 1700 offered at rho 0.8", "vacuous: G-a checked 0 epochs",
+             "vacuous: G-d checked 0 epochs", "vacuous: G-b checked 0 stage rows"]
+    assert ts.blocking_failures("kappa", fails) == []
+    assert ts.blocking_failures("kappa", fails + ["G-c E1 epoch 3"]) == ["G-c E1 epoch 3"]
+    assert ts.blocking_failures("kappa", fails[1:]) == fails[1:]  # admitted something: G-a 0 is a defect
+    assert ts.blocking_failures("campaign", fails) == fails
