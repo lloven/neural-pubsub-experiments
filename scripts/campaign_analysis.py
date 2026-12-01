@@ -7,6 +7,12 @@ each experiment's primary family. The per-epoch loss decomposition of the DEP ru
 ``scripts.replay.replay`` and are cached under ``analysis/epochs/``::
 
     python -m scripts.campaign_analysis results/testbed-v2/campaign
+
+Another stage's plan is read with ``--plan`` (``stages/<plan>.csv``: the binding stage's E-P rows, the extension
+stage's E-R and E-B rows), and ``--also ROOT PLAN`` pools another stage's runs, e.g. the extension's DEPR ablations
+with the DEPR runs of E-A they are measured against::
+
+    python -m scripts.campaign_analysis EXTENSION_ROOT --plan extension --also DEPR_ROOT rebase --only E-B E-R
 """
 
 from __future__ import annotations
@@ -371,6 +377,8 @@ def hash_agreement(root) -> dict:
 
 PLAN_FIELDS = ("run_id", "experiment", "arm", "workload", "rho", "deadline", "dynamic_f", "mix", "fault", "misreport",
                "seed", "fault_at_s", "fault_s")
+#: Plan fields only some stages carry: the run's kappa (E-P runs at kappa_bind) and its WAN round trip (E-R).
+OPTIONAL_FIELDS = ("kappa", "wan_rtt_ms")
 TERMS = ("exposure", "rule", "staleness")
 
 
@@ -381,6 +389,7 @@ def run_summary(plan: Mapping, run_dir) -> dict:
     g = json.loads((run_dir / "gates.json").read_text())
     s, rep, w = g["summary"], g["report"], g["welfare"]
     row = {k: plan[k] for k in PLAN_FIELDS}
+    row.update({k: plan.get(k) for k in OPTIONAL_FIELDS})
     row.update(dir=run_dir.name, **outcomes(request_table(run_dir)))
     row.update(gate_completion=g.get("completion"), gate_latency_ms_mean=g.get("latency_ms_mean"),
                w_f=w.get("w_f"), w_dep=w.get("w_dep"), **{t: w.get(t) for t in TERMS})
@@ -426,13 +435,14 @@ def read_csv(path: Path) -> list[dict]:
         return [{k: _num(v) for k, v in r.items()} for r in csv.DictReader(f)]
 
 
-def run_table(root, out: Path) -> list[dict]:
-    """``run_summary`` of every campaign row, cached in ``out/runs.csv``."""
+def run_table(root, out: Path, plan: str = "campaign") -> list[dict]:
+    """``run_summary`` of every row of the stage plan ``root/stages/<plan>.csv``, cached in ``out/runs.csv`` (the
+    campaign) or ``out/runs-<plan>.csv``."""
     root = Path(root)
-    path = out / "runs.csv"
+    path = out / ("runs.csv" if plan == "campaign" else f"runs-{plan}.csv")
     if not path.exists():
         rows = []
-        for r in csv.DictReader((root / "stages" / "campaign.csv").open()):
+        for r in csv.DictReader((root / "stages" / f"{plan}.csv").open()):
             rows.append(run_summary(r, next((root / "v2").glob(r["run_id"] + "*"))))
         write_csv(path, rows)
     rows = read_csv(path)
@@ -592,9 +602,19 @@ def e_a(runs, root: Path, out: Path) -> dict:
     return {"primary": primary, "cells": cells}
 
 
+def ablation_base(arm: str) -> str:
+    """The arm an E-B ablation is measured against: DEPR-X and DEPF-X against their posted rule, the rest DEP."""
+    return arm.split("-")[0] if arm.startswith(("DEPR-", "DEPF-")) else "DEP"
+
+
 def e_b(runs, root: Path, out: Path) -> dict:
-    eb, dep = select(runs, experiment="E-B"), select(runs, experiment="E-A", arm="DEP", deadline="tight")
-    rows = eb + [r for r in dep if r["seed"] <= 105 and ((r["workload"], r["rho"]) in (("W0", 1.3), ("W1", 1.0)))]
+    """Each ablation against its base arm on the base's E-A cell and seeds (E-A tight, seeds 101-105): MKT0, FED0,
+    LED0, GOV0, PX0 and SL2 against DEP, the DEPR-* ablations (DEPR-SPLIT0, DEPR-SL and the others) against DEPR. An
+    ablation whose base has no runs in ``runs`` is skipped."""
+    eb = select(runs, experiment="E-B")
+    bases = {ablation_base(r["arm"]) for r in eb}
+    ref = [r for r in select(runs, experiment="E-A", deadline="tight") if r["arm"] in bases]
+    rows = eb + [r for r in ref if r["seed"] <= 105 and ((r["workload"], r["rho"]) in (("W0", 1.3), ("W1", 1.0)))]
     for r in rows:  # control-plane messages and bytes per offered request, from the traffic logs
         if "messages_per_request" not in r:
             r.update(traffic_per_request(root / "v2" / r["dir"], r["offered"]))
@@ -608,21 +628,66 @@ def e_b(runs, root: Path, out: Path) -> dict:
                ) + OFFERED
     cells = cell_stats(rows, metrics, ("arm", "workload", "rho"))
     write_csv(out / "E-B_cells.csv", cells)
-    primary = []
-    for arm in ("MKT0", "FED0", "LED0", "GOV0", "PX0"):
-        w, rho = ("W1", 1.0) if arm == "PX0" else ("W0", 1.3)
-        m = "realised_welfare_high" if arm == "PX0" else "realised_welfare"
-        primary.append(paired(by_seed(rows, m, arm=arm, workload=w), by_seed(rows, m, arm="DEP", workload=w),
-                              f"{m}, {arm} minus DEP, {w}"))
-    primary = with_holm(primary)
-    secondary = []
-    for arm in ("MKT0", "FED0", "LED0", "GOV0", "PX0", "SL2"):
-        w = "W1" if arm == "PX0" else "W0"
-        for m in ("w_dep", "realised_welfare", "completion", "latency_ms_mean", "messages_per_request"):
-            a, b = by_seed(rows, m, arm=arm, workload=w), by_seed(rows, m, arm="DEP", workload=w)
-            if len(set(a) & set(b)) >= 2:
-                secondary.append(paired(a, b, f"{m}, {arm} minus DEP, {w}"))
+
+    def contrast(arm, m):
+        w = "W1" if arm.endswith("PX0") else "W0"
+        a, b = by_seed(rows, m, arm=arm, workload=w), by_seed(rows, m, arm=ablation_base(arm), workload=w)
+        return paired(a, b, f"{m}, {arm} minus {ablation_base(arm)}, {w}") if len(set(a) & set(b)) >= 2 else None
+
+    ablations = sorted({r["arm"] for r in eb})
+    primary = [c for arm in ablations if arm != "SL2"
+               for c in [contrast(arm, "realised_welfare_high" if arm.endswith("PX0") else "realised_welfare")] if c]
+    primary = with_holm(primary) if primary else primary
+    secondary = [c for arm in ablations for m in ("w_dep", "realised_welfare", "completion", "latency_ms_mean",
+                                                  "messages_per_request")
+                 for c in [contrast(arm, m)] if c]
     write_csv(out / "E-B_contrasts.csv", primary + secondary)
+    return {"primary": primary, "cells": cells}
+
+
+def e_p(runs, root: Path, out: Path) -> dict:
+    """E-P, the binding cells (kappa_bind): DEPR against DEP, B1 and EXA per rho, where the posted prices refuse."""
+    ep = select(runs, experiment="E-P")
+    write_csv(out / "E-P_runs.csv", ep)
+    cells = cell_stats(ep, OUTCOME + ("w_dep", "priced_out_share") + OFFERED, ("arm", "rho"))
+    write_csv(out / "E-P_cells.csv", cells)
+    rhos = sorted({r["rho"] for r in ep})
+    pair = lambda m, b, rho: paired(by_seed(ep, m, arm="DEPR", rho=rho), by_seed(ep, m, arm=b, rho=rho),  # noqa: E731
+                                    f"{m}, DEPR minus {b}, rho {rho:g}")
+    primary = with_holm([pair("realised_welfare", b, rho) for rho in rhos for b in ("DEP", "B1", "EXA")])
+    secondary = [pair(m, b, rho) for rho in rhos for b in ("DEP", "B1", "EXA")
+                 for m in ("w_delivered_offered_share", "completion", "priced_out_share", "latency_ms_mean")]
+    write_csv(out / "E-P_contrasts.csv", primary + secondary)
+    return {"primary": primary, "cells": cells}
+
+
+def e_r(runs, root: Path, out: Path) -> dict:
+    """E-R, the WAN round-trip sweep: DEPR minus EXA at each round trip, and how that gap moves from the shortest
+    round trip to the longest (per seed, the gap at the longest minus the gap at the shortest)."""
+    er = select(runs, experiment="E-R")
+    write_csv(out / "E-R_runs.csv", er)
+    cells = cell_stats(er, OUTCOME + ("w_dep",) + OFFERED, ("arm", "wan_rtt_ms"))
+    write_csv(out / "E-R_cells.csv", cells)
+    rtts = sorted({r["wan_rtt_ms"] for r in er})
+    lo, hi = rtts[0], rtts[-1]
+
+    def gap(m, x):
+        a, b = by_seed(er, m, arm="DEPR", wan_rtt_ms=x), by_seed(er, m, arm="EXA", wan_rtt_ms=x)
+        return {s: a[s] - b[s] for s in set(a) & set(b)}
+
+    primary = [paired(by_seed(er, "realised_welfare", arm="DEPR", wan_rtt_ms=x),
+                      by_seed(er, "realised_welfare", arm="EXA", wan_rtt_ms=x),
+                      f"realised_welfare, DEPR minus EXA, RTT {x:g} ms") for x in rtts]
+    primary.append(paired(gap("realised_welfare", hi), gap("realised_welfare", lo),
+                          f"realised_welfare gap DEPR minus EXA, RTT {hi:g} minus {lo:g} ms"))
+    primary = with_holm(primary)
+    secondary = [paired(gap(m, hi), gap(m, lo), f"{m} gap DEPR minus EXA, RTT {hi:g} minus {lo:g} ms")
+                 for m in ("w_delivered_offered_share", "completion")]
+    secondary += [paired(by_seed(er, m, arm=a, wan_rtt_ms=hi), by_seed(er, m, arm=a, wan_rtt_ms=lo),
+                         f"{m}, {a}, RTT {hi:g} minus {lo:g} ms")
+                  for a in ("DEPR", "EXA") for m in ("realised_welfare", "w_delivered_offered_share", "completion",
+                                                     "latency_ms_mean", "decision_ms_mean")]
+    write_csv(out / "E-R_contrasts.csv", primary + secondary)
     return {"primary": primary, "cells": cells}
 
 
@@ -864,22 +929,28 @@ def e_m(runs, root: Path, out: Path) -> dict:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("root", help="the fetched campaign directory (stages/ and v2/)")
-    ap.add_argument("--only", nargs="*", default=None, help="integrity, E-A, E-B, ... (default: all)")
+    ap.add_argument("root", help="the fetched stage directory (stages/ and v2/)")
+    ap.add_argument("--plan", default="campaign", help="the stage plan, stages/<plan>.csv (campaign, binding, ...)")
+    ap.add_argument("--also", nargs=2, action="append", default=[], metavar=("ROOT", "PLAN"),
+                    help="another stage's runs to pool (e.g. the extension's E-B ablations with DEPR's E-A runs)")
+    ap.add_argument("--only", nargs="*", default=None, help="integrity, E-A, E-B, ..., E-P, E-R (default: all)")
     a = ap.parse_args(argv)
     root = Path(a.root)
     out = root / "analysis"
     want = lambda k: a.only is None or k in a.only  # noqa: E731
-    if want("integrity"):
+    if want("integrity") and a.plan == "campaign":
         rows, counts = integrity(root, json.loads((out / "deliveries.json").read_text()))
         write_csv(out / "integrity.csv", rows)
         counts["v9"] = hash_agreement(root)
         (out / "integrity.json").write_text(json.dumps(counts, indent=1))
         print(json.dumps(counts))
-    runs = run_table(root, out)
+    runs = run_table(root, out, a.plan)
+    for other, plan in a.also:
+        runs += run_table(other, Path(other) / "analysis", plan)
+    present = {r["experiment"] for r in runs}
     for name, fn in (("E-A", e_a), ("E-B", e_b), ("E-C", e_c), ("E-D", e_d), ("E-E", e_e), ("E-F", e_f),
-                     ("E-G", e_g), ("E-M", e_m)):
-        if want(name):
+                     ("E-G", e_g), ("E-M", e_m), ("E-P", e_p), ("E-R", e_r)):
+        if want(name) and name in present:
             res = fn(runs, root, out)
             for c in res.get("primary", []):
                 print(f"{name} {c['contrast']}: n {c['n']} diff {c['mean_diff']:.4g} "

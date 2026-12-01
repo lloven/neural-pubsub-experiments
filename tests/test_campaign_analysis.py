@@ -285,3 +285,52 @@ def test_mechanism_measurements_run_on_depr_as_on_dep(tmp_path, monkeypatch):
           for a in ("DEP", "DEPR", "EXA")]
     rows = ca.exposure_epochs(ea, tmp_path, tmp_path / "cache")
     assert {r["arm"] for r in rows} == {"DEP", "DEPR"} and all(r["epochs_exposure_positive"] == 1 for r in rows)
+
+
+def _summary(exp, arm, seed, *, w, workload="W0", rho=1.3, **kw):
+    return {"experiment": exp, "arm": arm, "seed": seed, "workload": workload, "rho": rho, "deadline": "tight",
+            "dir": f"{exp}-{arm}-{rho}-{seed}", "realised_welfare": w, "w_delivered_offered_share": w / 1000,
+            "completion": 0.9, "latency_ms_mean": 10.0, "decision_ms_mean": 1.0, "priced_out_share": 0.1,
+            "w_dep": w, "messages_per_request": 2.0, "offered": 100, **kw}
+
+
+def test_e_b_measures_the_depr_ablations_against_depr(tmp_path):
+    seeds = (101, 102, 103)
+    runs = [_summary("E-A", a, s, w=w + s) for a, w in (("DEP", 500.0), ("DEPR", 600.0)) for s in seeds]
+    runs += [_summary("E-B", a, s, w=w + 2 * s) for a, w in (("DEPR-SPLIT0", 580.0), ("DEPR-SL", 400.0)) for s in seeds]
+    res = ca.e_b(runs, tmp_path, tmp_path / "out")
+    got = {c["contrast"]: c for c in res["primary"]}
+    assert set(got) == {"realised_welfare, DEPR-SPLIT0 minus DEPR, W0", "realised_welfare, DEPR-SL minus DEPR, W0"}
+    assert got["realised_welfare, DEPR-SPLIT0 minus DEPR, W0"]["mean_diff"] == pytest.approx(-20.0 + 102.0)
+    assert all("p_wilcoxon_holm" in c for c in res["primary"])
+
+
+def test_e_p_contrasts_depr_with_each_arm_at_kappa_bind(tmp_path):
+    runs = [_summary("E-P", a, s, w=w * rho + s, rho=rho, kappa=8.0) for a, w in
+            (("DEPR", 600.0), ("DEP", 550.0), ("B1", 500.0), ("EXA", 650.0)) for rho in (0.8, 1.3) for s in (101, 102, 103)]
+    res = ca.e_p(runs, tmp_path, tmp_path / "out")
+    labels = {c["contrast"] for c in res["primary"]}
+    assert labels == {f"realised_welfare, DEPR minus {b}, rho {r:g}" for b in ("DEP", "B1", "EXA") for r in (0.8, 1.3)}
+    cells = ca.read_csv(tmp_path / "out" / "E-P_cells.csv")
+    assert {(c["arm"], c["rho"]) for c in cells} == {(a, r) for a in ("DEPR", "DEP", "B1", "EXA") for r in (0.8, 1.3)}
+
+
+def test_e_r_measures_the_gap_and_its_change_with_the_round_trip(tmp_path):
+    runs = [_summary("E-R", a, s, w=(600.0 if a == "DEPR" else 650.0 - (100.0 if x == 80.0 else 0.0)) + s,
+                     wan_rtt_ms=x) for a in ("DEPR", "EXA") for x in (2.0, 80.0) for s in (101, 102, 103)]
+    res = ca.e_r(runs, tmp_path, tmp_path / "out")
+    got = {c["contrast"]: c for c in res["primary"]}
+    assert got["realised_welfare, DEPR minus EXA, RTT 2 ms"]["mean_diff"] == pytest.approx(-50.0)
+    assert got["realised_welfare, DEPR minus EXA, RTT 80 ms"]["mean_diff"] == pytest.approx(50.0)
+    assert got["realised_welfare gap DEPR minus EXA, RTT 80 minus 2 ms"]["mean_diff"] == pytest.approx(100.0)
+
+
+def test_main_reads_another_stage_plan(tmp_path):
+    runs = [{**_summary("E-P", a, s, w=w + s, rho=rho, kappa=8.0), "run_id": f"E-P_{a}_{rho}_{s}", "mix": "uniform",
+             "fault": "none", "misreport": "none"}
+            for a, w in (("DEPR", 600.0), ("DEP", 550.0), ("B1", 500.0), ("EXA", 650.0)) for rho in (0.8, 1.3)
+            for s in (101, 102, 103)]
+    ca.write_csv(tmp_path / "analysis" / "runs-binding.csv", runs)
+    assert ca.main([str(tmp_path), "--plan", "binding"]) == 0
+    assert len(ca.read_csv(tmp_path / "analysis" / "E-P_contrasts.csv")) == 6 + 24
+    assert not (tmp_path / "analysis" / "E-A_cells.csv").exists()  # only the experiments the plan holds
