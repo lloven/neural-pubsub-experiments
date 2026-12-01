@@ -4,6 +4,7 @@ development seeds only, each runnable by the runner as specified, each emitted a
 from __future__ import annotations
 
 from itertools import product
+from pathlib import Path
 
 import pytest
 
@@ -101,15 +102,19 @@ def test_cli_applies_tuned_values_and_the_knee_delta(tmp_path):
 # ------------------------------------------------------------------ kappa calibration (G-4: priced_out < 2% at rho 0.8)
 
 
-def test_kappa_stage_is_dep_w0_rho_0_8_tight_short_one_row_per_kappa():
+def test_kappa_stage_is_the_posted_rule_at_its_cap_on_every_development_seed_one_row_per_kappa_and_seed():
+    """kappa is calibrated on the posted rule the paper reports (DEPR) at its configured cap phi_max = 20, over every
+    development seed, on a grid that reaches below 4 so the smallest kappa meeting the target is bracketed from below."""
     rows = mx.build_stage("kappa", delta=1.5)
-    assert [r["kappa"] for r in rows] == list(mx.KAPPA_GRID) == [4.0, 6.0, 8.0, 12.0, 16.0, 24.0]
-    assert {(r["arm"], r["workload"], r["rho"], r["deadline"], r["seed"], r["seed_role"], r["delta"])
-            for r in rows} == {("DEP", "W0", 0.8, "tight", 1, "development", 1.5)}
+    assert sorted({r["kappa"] for r in rows}) == list(mx.KAPPA_GRID) and min(mx.KAPPA_GRID) < 4
+    assert len(rows) == len(mx.KAPPA_GRID) * len(mx.DEVELOPMENT_SEEDS)
+    assert {(r["arm"], r["cap"], r["onset"], r["workload"], r["rho"], r["deadline"], r["seed_role"], r["delta"])
+            for r in rows} == {("DEPR", 20.0, 0.0, "W0", 0.8, "tight", "development", 1.5)}
+    assert {r["seed"] for r in rows} == set(mx.DEVELOPMENT_SEEDS) == {1, 2, 3}
     assert {(r["warmup_s"], r["measurement_s"]) for r in rows} == {(120, 300)}
-    assert rows[0]["run_id"] == "KAPPA_DEP_k4_D1.5_seed-1"
+    assert "KAPPA_DEPR_k4_D1.5_seed-1" in {r["run_id"] for r in rows} and len({r["run_id"] for r in rows}) == len(rows)
     assert all(m.matrix_refusal(r) is None for r in rows)
-    assert [r["kappa"] for r in mx.build_stage("kappa", delta=2.0, kappas=(5, 7.5))] == [5.0, 7.5]
+    assert sorted({r["kappa"] for r in mx.build_stage("kappa", delta=2.0, kappas=(5, 7.5))}) == [5.0, 7.5]
 
 
 def test_cli_emits_the_kappa_stage_at_its_delta_and_grid(tmp_path):
@@ -117,9 +122,64 @@ def test_cli_emits_the_kappa_stage_at_its_delta_and_grid(tmp_path):
     mx.main(["--stage", "kappa", "--epoch-s", "1.5", "--kappa-grid", "2", "5", "--out", str(out)])
     rows = mx.read_matrix(out)
     assert [(r["run_id"], r["kappa"], r["delta"]) for r in rows] == [
-        ("KAPPA_DEP_k2_D1.5_seed-1", 2.0, 1.5), ("KAPPA_DEP_k5_D1.5_seed-1", 5.0, 1.5)]
+        (f"KAPPA_DEPR_k{k}_D1.5_seed-{s}", float(k), 1.5) for k in (2, 5) for s in (1, 2, 3)]
     with pytest.raises(SystemExit):
         mx.main(["--stage", "kappa", "--out", str(out)])  # Delta is the operator's, never defaulted
+
+
+def test_code_defaults_equal_the_configured_values():
+    """The posted cap phi_max and Delta a broker falls back to are the configured ones (deploy/tuned.yaml), so a
+    row that sets neither runs the paper's values."""
+    import inspect
+
+    import yaml
+
+    from src.broker.admission import DomainHost
+    from src.market.defaults import DEFAULT_MAX_FACTOR
+    from src.measurement.epoch_clock import DEFAULT_EPOCH_S
+
+    doc = yaml.safe_load((Path(mx.__file__).resolve().parents[1] / "deploy" / "tuned.yaml").read_text())
+    assert DEFAULT_MAX_FACTOR == doc["posted_cap"] == mx.KAPPA_CAP
+    assert DEFAULT_EPOCH_S == doc["epoch_s"]
+    assert inspect.signature(DomainHost).parameters["epoch_s"].default == DEFAULT_EPOCH_S
+
+
+# ------------------------------------------------------------------ binding cells (E-P: posted prices where they act)
+
+
+def test_binding_stage_is_depr_dep_and_the_central_references_at_the_binding_kappa_on_evaluation_seeds():
+    from collections import Counter
+
+    rows = mx.build_binding(delta=1.5, kappa_bind=0.5)
+    assert mx.BINDING_EXPERIMENT not in {e for e, *_ in mx._cells(True)} | {"TUNE", "KAPPA", "KNEE", "PILOT",
+                                                                           "SMOKE", "STR", "E-K"}
+    assert Counter((r["arm"], r["rho"]) for r in rows) == {(a, rho): 10 for a in ("DEPR", "DEP", "B1", "EXA")
+                                                           for rho in (0.8, 1.3)}
+    assert {(r["experiment"], r["workload"], r["deadline"], r["kappa"], r["delta"], r["seed_role"], r["minutes"])
+            for r in rows} == {(mx.BINDING_EXPERIMENT, "W0", "tight", 0.5, 1.5, "evaluation", mx.RUN_MIN)}
+    assert {r["seed"] for r in rows} == set(mx.EVALUATION_SEEDS)
+    ids = {r["run_id"] for r in rows}
+    assert len(ids) == 80 and f"{mx.BINDING_EXPERIMENT}_DEPR_W0-rho0.8_tight_k0.5_seed-101" in ids
+    assert not ids & {r["run_id"] for r in mx.build_campaign(1.5) + mx.build_rebase(1.5)}
+    assert all(m.matrix_refusal(r) is None for r in rows)
+    assert mx.apply_kappa(rows, 4.0) == rows  # the binding kappa survives the campaign's
+
+
+def test_cli_builds_the_binding_stage_from_the_kappa_files_binding_value_never_a_default(tmp_path):
+    (tmp_path / "t.yaml").write_text("posted_cap: 20.0\nposted_onset: 0.0\ncbba_parallelism: 64.0\n")
+    k = tmp_path / "k.yaml"
+    k.write_text("kappa: 4.0\n")
+    out = tmp_path / "binding.csv"
+    args = ["--stage", "binding", "--epoch-s", "1.5", "--tuned", str(tmp_path / "t.yaml"), "--kappa-file", str(k),
+            "--out", str(out)]
+    with pytest.raises(SystemExit):
+        mx.main(args)  # no kappa_bind in the kappa file: analyze the kappa stage first
+    k.write_text("kappa: 4.0\nkappa_bind: 1.0\n")
+    mx.main(args)
+    rows = mx.read_matrix(out)
+    assert [r["run_id"] for r in rows] == [r["run_id"] for r in mx.build_binding(1.5, 1.0)]
+    assert {(r["kappa"], r["cap"], r["delta"]) for r in rows} == {(1.0, 20.0, 1.5)}
+    assert (tmp_path / "binding.order.yaml").exists()
 
 
 def test_tuning_pilot_and_campaign_rows_refuse_to_build_without_kappa_yaml_or_an_explicit_kappa(tmp_path):

@@ -11,13 +11,15 @@ SL2 on W0 only and outside the proved region; HBA also in the scale-out; E-S ove
     python -m scripts.experiment_matrix_v2 --variant right-sized --out matrix.csv
     python -m scripts.experiment_matrix_v2 --tuning --out tuning.csv
     python -m scripts.experiment_matrix_v2 --stage knee --out knee.csv    # also: smoke, pilot
-    python -m scripts.experiment_matrix_v2 --stage kappa --epoch-s 1.5 --out kappa.csv   # --kappa-grid 4 6 8 12 16 24
+    python -m scripts.experiment_matrix_v2 --stage kappa --epoch-s 1.5 --out kappa.csv   # --kappa-grid 0.25 0.5 1 ...
     python -m scripts.experiment_matrix_v2 --stage campaign --epoch-s 1.5 --tuned deploy/tuned.yaml \\
         --kappa-file deploy/kappa.yaml --out campaign.csv     # also writes campaign.order.yaml
     python -m scripts.experiment_matrix_v2 --stage strengthen --epoch-s 1.5 --tuned deploy/tuned.yaml \\
         --kappa-file deploy/kappa.yaml --out strengthen.csv
     python -m scripts.experiment_matrix_v2 --stage rebase --epoch-s 1.5 --tuned deploy/tuned.yaml \\
         --kappa-file deploy/kappa.yaml --out rebase.csv       # also writes rebase.order.yaml
+    python -m scripts.experiment_matrix_v2 --stage binding --epoch-s 1.5 --tuned deploy/tuned.yaml \\
+        --kappa-file deploy/kappa.yaml --out binding.csv      # kappa_bind; also writes binding.order.yaml
 """
 
 from __future__ import annotations
@@ -227,12 +229,12 @@ def build(variant: str = "right-sized") -> list[dict]:
 
 
 def build_tuning(seeds=TUNING_SEEDS, delta: float = TESTBED_DELTA) -> list[dict]:
-    """The tuning cells only: DEP's posted cap/onset grid and CBBA's ``parallelism``, at W0 rho 1.3, short runs."""
+    """The tuning cells only: the posted rule's (DEPR) cap/onset grid and CBBA's ``parallelism``, at W0 rho 1.3, short runs."""
     bad = sorted(set(seeds) & set(EVALUATION_SEEDS))
     if bad:
         raise ValueError(f"tuning never uses evaluation seeds: {bad}")
     common = {"rho": 1.3, "seed_role": "tuning", "short": True, "ledger": "", "delta": delta}
-    rows = [_row("TUNE", "DEP", s, knob="posted_cap_onset", cap=c, onset=o,
+    rows = [_row("TUNE", "DEPR", s, knob="posted_cap_onset", cap=c, onset=o,
                  hypothesis="tuning: posted cap and onset (12-PLAN V5 ruling 2), grid logged", **common)
             for c, o, s in product(POSTED_CAPS, POSTED_ONSETS, seeds)]
     rows += [_row("TUNE", "CBBA", s, knob="parallelism", parallelism=p,
@@ -256,13 +258,18 @@ SMOKE_QUICK = ("DEP", "EXA", "B1", "RR", "CBBA", "HBA", "SL2")
 SMOKE_EXTENDED = ("DEP", "EXA", "B1")
 
 
-#: kappa calibration (15-reconciled-design K-1, 07b:223, G-4): DEP at W0 rho 0.8 (tight) over a kappa grid, short
-#: runs at the derived Delta; the smallest kappa with priced_out < KAPPA_TARGET goes to deploy/kappa.yaml, which
-#: the tuning, pilot and campaign rows carry. Values are kappa x a_tau x U[1,2] demand units against prices in
-#: service-seconds; the testbed knee's p98 price/value of about 10 at kappa 1 is what the grid brackets.
-KAPPA_GRID = (4.0, 6.0, 8.0, 12.0, 16.0, 24.0)
+#: kappa calibration (15-reconciled-design K-1, 07b:223, G-4): the posted rule the paper reports (DEPR) at its
+#: configured cap phi_max (KAPPA_CAP, onset 0) at W0 rho 0.8 (tight) over a kappa grid, every development seed,
+#: short runs at the derived Delta. Two values go to deploy/kappa.yaml: ``kappa``, the smallest grid value whose
+#: mean priced_out over the seeds is below KAPPA_TARGET (the operating point every row carries), and
+#: ``kappa_bind``, the largest grid value whose mean priced_out is at least KAPPA_BIND_TARGET (the E-P rows: the
+#: prices measured where they act). The grid reaches below 4 so the first is bracketed from below and the second
+#: is reachable. Values are kappa x a_tau x U[1,2] demand units against prices in service-seconds.
+KAPPA_GRID = (0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0)
 KAPPA_TARGET = 0.02
+KAPPA_BIND_TARGET = 0.10
 KAPPA_RHO = 0.8
+KAPPA_ARM, KAPPA_CAP = "DEPR", 20.0
 
 
 #: Strengthening rows (development seeds, full length): DEPF (DEP's value test on MKT0's route) against DEP and MKT0
@@ -299,11 +306,12 @@ def build_stage(stage: str, delta: float = TESTBED_DELTA, kappas=KAPPA_GRID, kap
         check_development_seeds(rows)
         return rows
     if stage == "kappa":
-        seed = DEVELOPMENT_SEEDS[0]
-        return [{**_row("KAPPA", "DEP", seed, rho=KAPPA_RHO, short=True, delta=delta, kappa=float(k),
-                        hypothesis=f"kappa calibration: DEP priced_out < {KAPPA_TARGET:g} at rho {KAPPA_RHO:g} (G-4)",
+        return [{**_row("KAPPA", KAPPA_ARM, seed, rho=KAPPA_RHO, short=True, delta=delta, kappa=float(k),
+                        cap=KAPPA_CAP, onset=0.0, hypothesis=f"kappa calibration: {KAPPA_ARM} mean priced_out < "
+                        f"{KAPPA_TARGET:g} (kappa) and >= {KAPPA_BIND_TARGET:g} (kappa_bind) at rho {KAPPA_RHO:g}",
                         **dev),
-                 "run_id": f"KAPPA_DEP_k{k:g}_D{delta:g}_seed-{seed}"} for k in kappas]
+                 "run_id": f"KAPPA_{KAPPA_ARM}_k{k:g}_D{delta:g}_seed-{seed}"}
+                for k, seed in product(kappas, DEVELOPMENT_SEEDS)]
     if stage == "knee":
         tag = "" if delta == TESTBED_DELTA else f"_D{delta:g}"
         return [{**_row("KNEE", arm, DEVELOPMENT_SEEDS[0], rho=rate / KNEE_LAM_REF, short=True, delta=delta,
@@ -389,6 +397,23 @@ def build_rebase(delta: float, order_seed: int = CAMPAIGN_ORDER_SEED) -> list[di
     return _ordered(rows, order_seed)
 
 
+#: E-P, the binding cells: the posted rule (DEPR), DEP and the central references B1 and EXA at W0 tight, rho 0.8
+#: and 1.3, evaluation seeds, full length, at ``kappa_bind`` from deploy/kappa.yaml (development seeds only), so the
+#: posted prices are measured where they refuse requests; every other row stays at the operating kappa.
+BINDING_EXPERIMENT = "E-P"
+BINDING_ARMS, BINDING_RHOS = ("DEPR", "DEP", "B1", "EXA"), (0.8, 1.3)
+
+
+def build_binding(delta: float, kappa_bind: float, order_seed: int = CAMPAIGN_ORDER_SEED) -> list[dict]:
+    """The E-P rows at *delta* and *kappa_bind* (the kappa in the run id), seed blocks ascending, each shuffled."""
+    rows = [{**_row(BINDING_EXPERIMENT, arm, seed, rho=rho, kappa=float(kappa_bind), delta=delta,
+                    hypothesis=f"binding prices: {arm} at kappa_bind (mean DEPR priced_out >= {KAPPA_BIND_TARGET:g} "
+                               f"on development seeds), the posted prices where they act"),
+             "run_id": f"{BINDING_EXPERIMENT}_{arm}_W0-rho{rho:g}_tight_k{kappa_bind:g}_seed-{seed}"}
+            for arm, rho, seed in product(BINDING_ARMS, BINDING_RHOS, EVALUATION_SEEDS)]
+    return _ordered(rows, order_seed)
+
+
 def as_depr(rows: list[dict]) -> list[dict]:
     """DEPR in place of DEPF: every DEPF row and ablation on DEPF of a stage's rows, again as DEPR with
     every other field the same (so DEPR pairs with DEPF by seed); the other arms' rows are left out."""
@@ -438,6 +463,16 @@ def load_kappa(path) -> float:
     if "kappa" not in doc:
         raise ValueError(f"{path}: missing kappa")
     return float(doc["kappa"])
+
+
+def load_kappa_bind(path) -> float:
+    """``deploy/kappa.yaml``'s binding kappa (the E-P rows), written by the kappa stage's analysis only."""
+    import yaml
+
+    doc = yaml.safe_load(Path(path).read_text()) or {}
+    if doc.get("kappa_bind") is None:
+        raise ValueError(f"{path}: missing kappa_bind (run and analyze the kappa stage)")
+    return float(doc["kappa_bind"])
 
 
 def apply_kappa(rows: list[dict], kappa: float) -> list[dict]:
@@ -492,7 +527,7 @@ def main(argv=None) -> None:
     ap.add_argument("--tuning", action="store_true", help="emit only the tuning cells (refuses evaluation seeds)")
     ap.add_argument("--seeds", type=int, nargs="+", default=None, help="tuning seeds (default TUNING_SEEDS)")
     ap.add_argument("--stage", choices=["smoke", "knee", "kappa", "pilot", "campaign", "scaleout", "strengthen",
-                                        "rebase"],
+                                        "rebase", "binding"],
                     help="emit one stage's rows")
     ap.add_argument("--knee-delta", type=float, default=TESTBED_DELTA, help="knee rows at this Delta (fixed-point rerun)")
     ap.add_argument("--epoch-s", type=float, default=None, help="the Delta the rows run at: required for the kappa stage; the label of the tuning and pilot rows")
@@ -514,7 +549,7 @@ def main(argv=None) -> None:
         return
     if a.seeds and not a.tuning:
         ap.error("--seeds applies to --tuning only; evaluation seeds are fixed")
-    calibrated = a.tuning or a.stage in ("pilot", "campaign", "scaleout", "strengthen", "rebase") or (not a.stage and a.variant != "minimal-smoke")  # campaign rows too
+    calibrated = a.tuning or a.stage in ("pilot", "campaign", "scaleout", "strengthen", "rebase", "binding") or (not a.stage and a.variant != "minimal-smoke")  # campaign rows too
     if a.kappa is not None and not calibrated:
         ap.error("--kappa applies to the tuning, pilot and campaign rows only")
     kappa = None
@@ -526,15 +561,20 @@ def main(argv=None) -> None:
         else:
             ap.error(f"{a.kappa_file} missing: run and analyze the kappa stage, or pass --kappa explicitly")
     if a.stage:
-        if a.stage in ("kappa", "campaign", "strengthen", "rebase") and a.epoch_s is None:
+        if a.stage in ("kappa", "campaign", "strengthen", "rebase", "binding") and a.epoch_s is None:
             ap.error(f"--stage {a.stage} needs --epoch-s (the Delta the stage runs at)")
-        if a.stage in ("campaign", "scaleout", "rebase") and not a.tuned:
+        if a.stage in ("campaign", "scaleout", "rebase", "binding") and not a.tuned:
             ap.error(f"--stage {a.stage} needs --tuned (deploy/tuned.yaml)")
         kw = {"knee": {"delta": a.knee_delta}, "kappa": {"delta": a.epoch_s, "kappas": tuple(a.kappa_grid)},
               "pilot": {"delta": a.epoch_s or TESTBED_DELTA}, "strengthen": {"delta": a.epoch_s, "kappa": kappa}}
         if a.stage == "scaleout":
             from scripts.scaleout import stage as es
             rows = es.build(a.order_seed)
+        elif a.stage == "binding":
+            try:
+                rows = build_binding(a.epoch_s, load_kappa_bind(a.kappa_file), a.order_seed)
+            except (OSError, ValueError) as e:
+                ap.error(str(e))
         else:
             rows = (build_campaign(a.epoch_s, a.order_seed) if a.stage == "campaign"
                     else build_rebase(a.epoch_s, a.order_seed) if a.stage == "rebase"
@@ -544,7 +584,7 @@ def main(argv=None) -> None:
         if a.tuned:
             rows = apply_tuned(rows, load_tuned(a.tuned))
         write_csv(rows, a.out)
-        if a.stage in ("campaign", "rebase"):
+        if a.stage in ("campaign", "rebase", "binding"):
             side = a.out.with_suffix(".order.yaml")
             side.write_text(f"# run order of {a.out.name}: seed blocks ascending, each shuffled by one "
                             f"random.Random(order_seed)\norder_seed: {a.order_seed}\nrows: {len(rows)}\n")

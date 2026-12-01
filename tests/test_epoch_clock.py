@@ -23,9 +23,9 @@ def test_epoch_index_floor_rule():
 
 
 def test_delta_default_and_flag():
-    assert epoch_clock.DEFAULT_EPOCH_S == 2.0
+    assert epoch_clock.DEFAULT_EPOCH_S == 1.5  # the configured Delta
     c = EpochClock.from_env({"EPOCH_T0": str(T0)})
-    assert (c.t0, c.delta_s) == (T0, 2.0)
+    assert (c.t0, c.delta_s) == (T0, 1.5)
     assert EpochClock.from_env({"EPOCH_T0": str(T0), "EPOCH_S": "1.5"}).delta_s == 1.5
     with pytest.raises(ValueError):
         EpochClock(t0=T0, delta_s=0.0)

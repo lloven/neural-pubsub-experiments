@@ -1,6 +1,6 @@
 """Epoch clock (F-13): one EPOCH_T0 from the runner, k = floor((t - t0) / Delta) at every broker.
 
-Delta defaults to 2.0 s (F-11) and comes from $EPOCH_S. Broker clocks are
+Delta defaults to the configured 1.5 s (deploy/tuned.yaml epoch_s) and comes from $EPOCH_S. Broker clocks are
 NTP-synchronised; the run manifest records each host's clock offset at run
 start and end (chronyc, else timedatectl), read through an injectable runner.
 """
@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Mapping
 
-DEFAULT_EPOCH_S = 2.0
+DEFAULT_EPOCH_S = 1.5
 EPOCH_SKEW = "epoch_skew"
 
 
@@ -29,7 +29,7 @@ class EpochClock:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "EpochClock":
-        """EPOCH_T0 is required (the runner's shared origin); EPOCH_S defaults to 2.0."""
+        """EPOCH_T0 is required (the runner's shared origin); EPOCH_S defaults to DEFAULT_EPOCH_S."""
         return cls(t0=float(env["EPOCH_T0"]), delta_s=float(env.get("EPOCH_S", DEFAULT_EPOCH_S)))
 
     def index(self, t: float) -> int:

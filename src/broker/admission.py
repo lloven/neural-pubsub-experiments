@@ -75,7 +75,7 @@ from src.market.pricing import DEFAULT_MAX_FACTOR, block_price, route_price, uni
 from src.market.export import block_recipes
 from src.market.routes import (TEMPLATES, TIER_OF_DOMAIN, Block, Route, Topology, admissible_routes, stage_class,
                                violates_cap)
-from src.measurement.epoch_clock import EPOCH_SKEW
+from src.measurement.epoch_clock import DEFAULT_EPOCH_S, EPOCH_SKEW
 from src.measurement.epoch_log import Arrival, Decision, EpochRecord, MenuEntry
 from src.pipeline.dag import Edge, PipelineDAG
 
@@ -185,7 +185,7 @@ class DomainHost:
                  recipes: Mapping, *, tokens_per_demand: float, onset: float = 0.0,
                  max_factor: float = DEFAULT_MAX_FACTOR, count_budget_s: float | None = CLOUD_COUNT_BUDGET_S,
                  ttl_s: float = DEFAULT_TTL_S, now: Callable[[], float] = time.time, run_id: str = "",
-                 epoch_s: float = 2.0, flags: Flags = Flags()) -> None:
+                 epoch_s: float = DEFAULT_EPOCH_S, flags: Flags = Flags()) -> None:
         self.flags = flags
         edge = domain in topology.edges
         self.domain, self.topology = domain, topology
@@ -669,7 +669,7 @@ class ExactClearing:
     export: dict[Block, int] = dataclasses.field(default_factory=dict)  # the counts the clearing cleared against
     sub: int = 0  # EXA-I: j for the sub clearing at start(k) + j x I; 0 for the tick clearing
 
-    def record(self, run_id: str, t_tick: float, epoch_s: float = 2.0) -> EpochRecord:
+    def record(self, run_id: str, t_tick: float, epoch_s: float = DEFAULT_EPOCH_S) -> EpochRecord:
         """The clearer's own line, ``epochs-exa.jsonl``: clearing prices, arrivals, decisions, agent VCG payments."""
         return EpochRecord(run_id=run_id, domain="exa", epoch=self.epoch, t_tick=t_tick, epoch_s=epoch_s,
                            prices=dict(self.prices), arrivals=list(self.arrivals), decisions=list(self.decisions),

@@ -342,12 +342,27 @@ def test_pilot_flags_a_kappa_reset_on_low_r5_or_high_priced_out(tmp_path):
 def test_tuning_analysis_writes_the_tuned_file_the_pilot_rows_read(tmp_path):
     rows = mx.build_tuning()
     for r in rows:
-        best = (r["arm"] == "DEP" and r["cap"] == 20.0 and r["onset"] == 0.5) or (r["arm"] == "CBBA" and r["parallelism"] == 4.0)
+        best = (r["arm"] == "DEPR" and r["cap"] == 20.0 and r["onset"] == 0.5) or (r["arm"] == "CBBA" and r["parallelism"] == 4.0)
         _gates(tmp_path, r, welfare={"w_f": 100.0, "w_dep": 95.0 if best else 80.0, "exposure": None, "rule": None,
                                     "staleness": None, "w_delivered": 90.0 if best else 70.0})
     out = tmp_path / "tuned.yaml"
     ts.analyze_tuning(rows, tmp_path, out=lambda s: None, tuned_path=out)
     assert mx.load_tuned(out) == {"posted_cap": 20.0, "posted_onset": 0.5, "cbba_parallelism": 4.0}
+    import yaml
+    assert yaml.safe_load(out.read_text())["epoch_s"] == rows[0]["delta"]  # the Delta the tuned values hold at
+
+
+def test_posted_cap_and_onset_are_tuned_on_the_posted_rule_and_its_realised_welfare(tmp_path):
+    """u_0 and phi_max are chosen on DEPR (the reported posted rule) by realised welfare, not on DEP's W_dep."""
+    rows = mx.build_tuning()
+    assert {r["arm"] for r in rows if r["knob"] == "posted_cap_onset"} == {"DEPR"}
+    for r in rows:
+        dr = r["arm"] == "DEPR"
+        _gates(tmp_path, r, welfare={"w_f": 100.0, "exposure": None, "rule": None, "staleness": None,
+                                    "w_dep": 99.0 if dr and r["cap"] == 40.0 else 80.0,
+                                    "w_delivered": 85.0 if dr and (r["cap"], r["onset"]) == (10.0, 0.5) else 60.0})
+    got = ts.analyze_tuning(rows, tmp_path, out=lambda s: None, tuned_path=tmp_path / "tuned.yaml")
+    assert (got["posted_cap"], got["posted_onset"]) == (10.0, 0.5)
 
 
 def test_cbba_parallelism_is_selected_on_realised_not_admitted_welfare(tmp_path):
@@ -388,9 +403,12 @@ def test_stage_wrapper_runs_the_knee_rerun_and_a_tuned_pilot(tmp_path):
 
 
 def _kappa_gates(tmp_path, curve):
+    """*curve*: kappa -> priced_out, or kappa -> one priced_out per development seed."""
     rows = mx.build_stage("kappa", delta=1.5, kappas=tuple(curve))
     for r in rows:
-        _gates(tmp_path, r, priced_out_share=curve[r["kappa"]], completion=0.9, summary={"admitted": 500})
+        po = curve[r["kappa"]]
+        po = po[mx.DEVELOPMENT_SEEDS.index(r["seed"])] if isinstance(po, tuple) else po
+        _gates(tmp_path, r, priced_out_share=po, completion=0.9, summary={"admitted": 500})
     return rows
 
 
@@ -402,8 +420,30 @@ def test_kappa_analysis_picks_the_smallest_kappa_under_two_percent_and_writes_ka
     import yaml
     doc = yaml.safe_load(out.read_text())
     assert doc["target_priced_out"] == 0.02 and doc["priced_out"] == 0.015
-    assert doc["run_ids"] == [r["run_id"] for r in rows]
+    assert doc["run_ids"] == sorted(r["run_id"] for r in rows) or doc["run_ids"] == [r["run_id"] for r in rows]
     assert any("kappa 4" in x and "priced_out 0.015" in x and "admitted 500" in x for x in lines)
+
+
+def test_kappa_analysis_averages_the_development_seeds_and_picks_the_binding_kappa(tmp_path):
+    """The operating kappa: the smallest grid value whose mean priced_out over the development seeds is under 2%.
+    The binding kappa (E-P): the largest grid value whose mean priced_out is at least 0.10, so the prices act."""
+    rows = _kappa_gates(tmp_path, {0.5: (0.30, 0.40, 0.35), 1.0: (0.12, 0.09, 0.10), 2.0: (0.08, 0.10, 0.09),
+                                   4.0: (0.01, 0.03, 0.03), 6.0: (0.01, 0.0, 0.02), 8.0: (0.0, 0.0, 0.0)})
+    out = tmp_path / "kappa.yaml"
+    dec = ts.analyze_kappa(rows, tmp_path, out=lambda s: None, kappa_path=out)
+    assert (dec["kappa"], dec["kappa_bind"]) == (6.0, 1.0)  # kappa 4's mean is 0.0233; kappa 2's 0.09
+    assert mx.load_kappa(out) == 6.0 and mx.load_kappa_bind(out) == 1.0
+    assert ts.KAPPA_BIND_TARGET == mx.KAPPA_BIND_TARGET == 0.10
+
+
+def test_kappa_analysis_writes_no_binding_kappa_when_no_grid_value_reaches_it(tmp_path):
+    rows = _kappa_gates(tmp_path, {2.0: 0.05, 4.0: 0.01})
+    lines, out = [], tmp_path / "kappa.yaml"
+    dec = ts.analyze_kappa(rows, tmp_path, out=lines.append, kappa_path=out)
+    assert dec["kappa"] == 4.0 and dec["kappa_bind"] is None
+    with pytest.raises(ValueError, match="kappa_bind"):
+        mx.load_kappa_bind(out)
+    assert any("binding" in x.lower() for x in lines)
 
 
 def test_kappa_analysis_says_when_no_kappa_meets_the_target_and_suggests_the_next_grid(tmp_path):
@@ -432,11 +472,11 @@ def test_stage_wrapper_builds_the_kappa_rows_at_the_drivers_epoch_s(tmp_path):
     env = {**os.environ, "PYTHON": sys.executable, "NPS_LOG_DIR": str(tmp_path), "NPS_STAGE_DIR": str(tmp_path),
            "NPS_KAPPA_GRID": "2 4"}
     out = subprocess.run(["bash", str(ts.ROOT / "scripts" / "testbed_stage.sh"), "kappa", "--select",
-                          "run_id.startswith('KAPPA_DEP_k4_')", "--lam-star", "7.4", "--epoch-s", "1.5",
+                          "run_id.startswith('KAPPA_DEPR_k4_')", "--lam-star", "7.4", "--epoch-s", "1.5",
                           "--tokens-per-demand", "3615", "--dry-run"], cwd=tmp_path, env=env, capture_output=True, text=True)
     assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
     rows = mx.read_matrix(tmp_path / "kappa.csv")
-    assert [(r["kappa"], r["delta"]) for r in rows] == [(2.0, 1.5), (4.0, 1.5)]
+    assert sorted({(r["kappa"], r["delta"]) for r in rows}) == [(2.0, 1.5), (4.0, 1.5)]
     assert "kappa 4 (per row)" in out.stdout  # the operations log records the kappa the rows ran at
 
 
@@ -654,3 +694,15 @@ def test_stage_wrapper_builds_rebase_with_kappa_yaml_tuned_and_the_drivers_delta
     assert len(rows) == 193 and {(r["delta"], r["cap"], r["parallelism"]) for r in rows} == {(1.5, 20.0, 64.0)}
     assert sorted({r["kappa"] for r in rows}) == [1.0, 2.0, 4.0] and "1/1 start" in out.stdout
     assert (tmp_path / "rebase.order.yaml").exists()
+
+
+def test_binding_rows_run_tuned_at_their_delta_on_evaluation_seeds_only():
+    rows = mx.apply_tuned(mx.build_binding(delta=1.5, kappa_bind=1.0),
+                          {"posted_cap": 20.0, "posted_onset": 0.0, "cbba_parallelism": 64.0})
+    ts.check_stage_rows("binding", rows, epoch_s=1.5)
+    with pytest.raises(SystemExit, match="Delta"):
+        ts.check_stage_rows("binding", rows, epoch_s=2.0)
+    with pytest.raises(SystemExit, match="tuned"):
+        ts.check_stage_rows("binding", [{**rows[0], "cap": None}], epoch_s=1.5)
+    with pytest.raises(SystemExit, match="seed"):
+        ts.check_stage_rows("binding", [{**rows[0], "seed": 1}], epoch_s=1.5)

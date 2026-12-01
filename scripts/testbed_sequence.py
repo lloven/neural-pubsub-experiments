@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 
 from scripts import multi_vm_runner as m
-from scripts.experiment_matrix_v2 import KAPPA_RHO, KAPPA_TARGET, KNEE_LAM_REF, read_matrix
+from scripts.experiment_matrix_v2 import KAPPA_ARM, KAPPA_BIND_TARGET, KAPPA_RHO, KAPPA_TARGET, KNEE_LAM_REF, read_matrix
 from src.market.defaults import DEFAULT_STALE_PEER_EPOCHS
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -75,14 +75,14 @@ def core0_warnings(doc) -> list[str]:
 def check_stage_rows(stage: str, rows, epoch_s: float) -> None:
     """Knee rows run at their own Delta (the fixed-point rerun has its own rows), as every kappa, tuning and pilot row at --epoch-s; the pilot runs at the tuned
     posted cap, onset and CBBA parallelism (ruling R4)."""
-    if stage in ("knee", "kappa", "tuning", "pilot", "campaign", "strengthen", "rebase") and any(abs(r["delta"] - epoch_s) > 1e-9 for r in rows):
+    if stage in ("knee", "kappa", "tuning", "pilot", "campaign", "strengthen", "rebase", "binding") and any(abs(r["delta"] - epoch_s) > 1e-9 for r in rows):
         raise SystemExit(f"{stage} rows are at Delta {sorted({r['delta'] for r in rows})} s, --epoch-s is {epoch_s}")
-    if stage in ("pilot", "campaign", "scaleout", "strengthen", "rebase") and any(r[k] is None for r in rows for k in ("cap", "onset", "parallelism")):
+    if stage in ("pilot", "campaign", "scaleout", "strengthen", "rebase", "binding") and any(r[k] is None for r in rows for k in ("cap", "onset", "parallelism")):
         raise SystemExit(f"{stage} rows lack the tuned values: build them with --tuned deploy/tuned.yaml")
     roles = {r["seed_role"] for r in rows}
     if stage == "scaleout" and len(roles) > 1:
         raise SystemExit(f"a scaleout stage is all development or all evaluation rows, not {sorted(roles)}")
-    if stage in ("campaign", "scaleout", "rebase") and not (stage == "scaleout" and roles == {"development"}):
+    if stage in ("campaign", "scaleout", "rebase", "binding") and not (stage == "scaleout" and roles == {"development"}):
         from scripts.experiment_matrix_v2 import check_campaign_seeds
         try:
             check_campaign_seeds(rows)
@@ -671,33 +671,52 @@ def next_kappa_grid(curve, target: float = KAPPA_TARGET) -> tuple:
 
 
 def analyze_kappa(rows, results, out=print, kappa_path=DEPLOY / "kappa.yaml") -> dict:
-    """kappa calibration (G-4): priced_out, completion and admitted per kappa at rho 0.8; the smallest kappa whose
-    run passed its gates with priced_out < 2% goes to ``deploy/kappa.yaml`` (commit it), which the tuning and pilot
-    rows read; if none meets it, no file and the next grid from the observed curve."""
-    gs = sorted(_gated(rows, results), key=lambda g: g["row"]["kappa"])
-    out(f"kappa runs with gates.json: {len(gs)} of {len(rows)} (DEP, W0 rho {KAPPA_RHO:g}, target priced_out < "
-        f"{KAPPA_TARGET:g})")
+    """kappa calibration (G-4): priced_out, completion and admitted per run at rho 0.8, then the mean priced_out per
+    kappa over its gate-passing development-seed runs. ``kappa``: the smallest grid value with mean priced_out <
+    KAPPA_TARGET (2%), the operating point. ``kappa_bind``: the largest grid value with mean priced_out >=
+    KAPPA_BIND_TARGET (0.10), the E-P binding cells. Both go to ``deploy/kappa.yaml`` (commit it); if no kappa meets
+    the first, no file and the next grid from the observed curve; if none reaches the second, no ``kappa_bind``."""
+    gs = sorted(_gated(rows, results), key=lambda g: (g["row"]["kappa"], g["seed"]))
+    out(f"kappa runs with gates.json: {len(gs)} of {len(rows)} ({KAPPA_ARM}, W0 rho {KAPPA_RHO:g}, target mean "
+        f"priced_out < {KAPPA_TARGET:g}; binding >= {KAPPA_BIND_TARGET:g})")
     for g in gs:
-        out(f"  kappa {g['row']['kappa']:g}: priced_out {g['priced_out_share']:.3f} completion {g['completion']:.3f} "
-            f"admitted {g['summary'].get('admitted')} of {g['offered']} offered, gates "
+        out(f"  kappa {g['row']['kappa']:g} seed {g['seed']}: priced_out {g['priced_out_share']:.3f} completion "
+            f"{g['completion']:.3f} admitted {g['summary'].get('admitted')} of {g['offered']} offered, gates "
             f"{'PASS' if g['ok'] else 'FAIL ' + '; '.join(g['failures'][:3])}")
-    ok = [g for g in gs if g["ok"] and g["priced_out_share"] is not None]
-    meet = [g for g in ok if g["priced_out_share"] < KAPPA_TARGET]
+    per = {}
+    for g in gs:
+        if g["ok"] and g["priced_out_share"] is not None:
+            per.setdefault(g["row"]["kappa"], []).append(g["priced_out_share"])
+    curve = sorted((k, statistics.fmean(v)) for k, v in per.items())
+    for k, po in curve:
+        out(f"  kappa {k:g}: mean priced_out {po:.4f} over {len(per[k])} seeds")
+    meet = [k for k, po in curve if po < KAPPA_TARGET]
+    bind = [k for k, po in curve if po >= KAPPA_BIND_TARGET]
+    kappa_bind = max(bind) if bind else None
+    if kappa_bind is None:
+        out(f"no binding kappa: no grid value reaches mean priced_out >= {KAPPA_BIND_TARGET:g} (extend the grid "
+            f"below {min(per):g})" if per else "no binding kappa: no passing run")
     if not meet:
-        grid = next_kappa_grid([(g["row"]["kappa"], g["priced_out_share"]) for g in ok]) if ok else None
+        grid = next_kappa_grid(curve) if curve else None
         out(f"NO kappa in the grid meets priced_out < {KAPPA_TARGET:g}: no kappa file written; next grid "
             f"{' '.join(f'{k:g}' for k in grid) if grid else 'none (no passing run)'} (--kappa-grid, rebuild kappa.csv)")
-        return {"kappa": None, "next_grid": grid}
-    best = meet[0]
+        return {"kappa": None, "kappa_bind": kappa_bind, "next_grid": grid}
     import yaml
 
-    doc = {"kappa": best["row"]["kappa"], "target_priced_out": KAPPA_TARGET, "priced_out": best["priced_out_share"],
+    best = meet[0]
+    pos = dict(curve)
+    doc = {"kappa": best, "target_priced_out": KAPPA_TARGET, "priced_out": pos[best],
+           "kappa_bind": kappa_bind, "bind_target_priced_out": KAPPA_BIND_TARGET,
+           "bind_priced_out": None if kappa_bind is None else pos[kappa_bind],
            "run_ids": [g["run_id"] for g in gs]}
     Path(kappa_path).write_text(
-        "# kappa calibration (scripts.testbed_sequence analyze --stage kappa): the smallest kappa with DEP priced_out\n"
-        "# under the target at W0 rho 0.8. Read by experiment_matrix_v2 --kappa-file for the tuning, pilot and campaign rows.\n"
+        f"# kappa calibration (scripts.testbed_sequence analyze --stage kappa), {KAPPA_ARM} at W0 rho {KAPPA_RHO:g} on the\n"
+        "# development seeds: kappa, the smallest grid value with mean priced_out under the target (every row's\n"
+        "# operating point); kappa_bind, the largest with mean priced_out at least the binding target (the E-P rows).\n"
+        "# Read by experiment_matrix_v2 --kappa-file.\n"
         + yaml.safe_dump(doc, sort_keys=False))
-    out(f"kappa {doc['kappa']:g}: priced_out {doc['priced_out']:.3f} < {KAPPA_TARGET:g} -> {kappa_path} (commit it)")
+    out(f"kappa {best:g}: mean priced_out {pos[best]:.3f} < {KAPPA_TARGET:g}; kappa_bind "
+        f"{'none' if kappa_bind is None else f'{kappa_bind:g}'} -> {kappa_path} (commit it)")
     return doc
 
 
@@ -794,13 +813,13 @@ def analyze_pilot(rows, results, out=print) -> dict:
 
 
 #: The welfare term each tuned arm is selected on (``gate_run``'s ``welfare``).
-TUNE_ON = {"DEP": "w_dep", "CBBA": "w_delivered"}
+TUNE_ON = {"DEPR": "w_delivered", "CBBA": "w_delivered"}
 
 
 def analyze_tuning(rows, results, out=print, tuned_path=DEPLOY / "tuned.yaml") -> dict:
-    """Tuning: the posted cap and onset (DEP, on mean W_dep) and CBBA's parallelism (on mean realised welfare,
-    ``w_delivered``: CBBA's failure mode, awards that miss their deadline, inflates W_dep) over the tuning seeds,
-    written to ``deploy/tuned.yaml`` (commit it), which the pilot and campaign rows read (ruling R4)."""
+    """Tuning: the posted cap and onset (on the posted rule DEPR) and CBBA's parallelism, each on mean realised
+    welfare (``w_delivered``: awards that miss their deadline inflate W_dep), over the tuning seeds, written to
+    ``deploy/tuned.yaml`` with the Delta the rows ran at (commit it), which the pilot and campaign rows read (R4)."""
     analyze_simple(rows, results, out=out)
     means = {}
     for g in _gated(rows, results):
@@ -809,16 +828,17 @@ def analyze_tuning(rows, results, out=print, tuned_path=DEPLOY / "tuned.yaml") -
         if w is not None and not blocking_failures("tuning", g["failures"]):
             means.setdefault((r["arm"], r["cap"], r["onset"], r["parallelism"]), []).append(w)
     mean = {k: statistics.fmean(v) for k, v in means.items()}
-    dep = [k for k in mean if k[0] == "DEP"]
+    dep = [k for k in mean if k[0] == "DEPR"]
     cbba = [k for k in mean if k[0] == "CBBA"]
     if not dep or not cbba:
-        out("tuning incomplete (no passing DEP or CBBA cell): no tuned file written")
+        out("tuning incomplete (no passing DEPR or CBBA cell): no tuned file written")
         return {}
     best_dep, best_cbba = max(dep, key=mean.get), max(cbba, key=mean.get)
-    tuned = {"posted_cap": best_dep[1], "posted_onset": best_dep[2], "cbba_parallelism": best_cbba[3]}
+    tuned = {"posted_cap": best_dep[1], "posted_onset": best_dep[2], "cbba_parallelism": best_cbba[3],
+             "epoch_s": rows[0]["delta"]}
     Path(tuned_path).write_text(
-        "# Tuned on tuning seeds only (scripts.testbed_sequence analyze --stage tuning): DEP on best mean W_dep,\n"
-        "# CBBA on best mean realised welfare (w_delivered).\n"
+        "# Tuned on tuning seeds only (scripts.testbed_sequence analyze --stage tuning): DEPR's cap and onset and\n"
+        "# CBBA's parallelism, each on best mean realised welfare (w_delivered); epoch_s, the Delta the rows ran at.\n"
         "# Read by experiment_matrix_v2 --tuned and multi_vm_runner --tuned for the pilot and campaign rows.\n"
         + "".join(f"{k}: {v}\n" for k, v in tuned.items()))
     out(f"tuned: {tuned} -> {tuned_path} (commit it)")
@@ -890,7 +910,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="run one stage's rows from VM1 (hold the lock, gate every run, stop on failure)")
-    r.add_argument("--stage", required=True, choices=["smoke", "knee", "kappa", "pilot", "tuning", "campaign", "scaleout", "strengthen", "rebase"])
+    r.add_argument("--stage", required=True, choices=["smoke", "knee", "kappa", "pilot", "tuning", "campaign", "scaleout", "strengthen", "rebase", "binding"])
     r.add_argument("--matrix", type=Path, required=True)
     r.add_argument("--select", default=None, help="Python expression over a row's columns")
     r.add_argument("--lam-star", default=None, help="the knee (required except scaleout: its rows carry lambda*_shape)")
@@ -906,7 +926,7 @@ def main(argv=None) -> int:
     g = sub.add_parser("gate", help="gate one run directory (in the platform image)")
     g.add_argument("run_dir", type=Path)
     a = sub.add_parser("analyze", help="print a stage's decision quantities from its runs' gates.json")
-    a.add_argument("--stage", required=True, choices=["smoke", "knee", "kappa", "pilot", "tuning", "campaign", "scaleout", "strengthen", "rebase"])
+    a.add_argument("--stage", required=True, choices=["smoke", "knee", "kappa", "pilot", "tuning", "campaign", "scaleout", "strengthen", "rebase", "binding"])
     a.add_argument("--matrix", type=Path, required=True)
     a.add_argument("--results", type=Path, default=m.RESULTS_BASE / m.MATRIX_SUBDIR)
     a.add_argument("--tuned-out", type=Path, default=DEPLOY / "tuned.yaml", help="tuning: where the tuned file goes")
@@ -938,7 +958,7 @@ def main(argv=None) -> int:
             analyze_kappa(rows, args.results, kappa_path=args.kappa_out)
         else:
             {"knee": analyze_knee, "pilot": analyze_pilot, "campaign": analyze_campaign,
-             "scaleout": analyze_campaign, "rebase": analyze_campaign}.get(args.stage, analyze_simple)(rows, args.results)
+             "scaleout": analyze_campaign, "rebase": analyze_campaign, "binding": analyze_campaign}.get(args.stage, analyze_simple)(rows, args.results)
         return 0
     if args.tuned:
         from scripts.experiment_matrix_v2 import apply_tuned, load_tuned

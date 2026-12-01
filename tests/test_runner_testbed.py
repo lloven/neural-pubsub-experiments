@@ -146,7 +146,7 @@ def test_a_rows_own_kappa_overrides_the_cli_kappa(monkeypatch):
     monkeypatch.setattr(m, "run_single", lambda **k: got.append(k) or {"status": "completed"})
     m.run_row(mx.build_stage("kappa", delta=1.5)[0], lam_star="7", kappa="1")
     m.run_row(mx.build_stage("pilot")[0], lam_star="7", kappa="1")
-    assert [k["workload_env"]["KAPPA"] for k in got] == ["4.0", "1"]
+    assert [k["workload_env"]["KAPPA"] for k in got] == [str(mx.KAPPA_GRID[0]), "1"]
     with pytest.raises(ValueError, match="kappa"):
         m.run_row(mx.build_stage("pilot")[0], lam_star="7", kappa=None)
 

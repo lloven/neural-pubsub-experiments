@@ -1138,6 +1138,9 @@ def test_a_clearing_that_raises_rejects_its_tasks_and_the_tick_goes_on(allocator
 
 
 def _cfg_i(domain, interval=1.0, **kw):
+    from src.measurement.epoch_clock import EpochClock
+
+    kw = {"clock": EpochClock(0.0, 2.0), **kw}  # Delta 2, explicit: the intervals below are chosen against it
     return DomainConfig(domain=domain, topology=TOPO, capacity_s=CAP, table=_table(), tokens_per_demand=TPD,
                         flags=Flags(allocator="exact"), exa_interval_s=interval, **kw)
 

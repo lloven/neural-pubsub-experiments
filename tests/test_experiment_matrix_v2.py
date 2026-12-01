@@ -51,7 +51,7 @@ def test_tuning_grid_reaches_past_the_deployed_values():
     rows = mx.build_tuning()
     par = sorted({r["parallelism"] for r in rows if r["arm"] == "CBBA"})
     assert {8.0, 32.0, 64.0, 128.0} <= set(par) and par[-1] == 128.0
-    caps = sorted({r["cap"] for r in rows if r["arm"] == "DEP"})
+    caps = sorted({r["cap"] for r in rows if r["arm"] == "DEPR"})
     assert 20.0 in caps and caps[-1] > 20.0
 
 
@@ -59,7 +59,7 @@ def test_tuning_mode_refuses_evaluation_seeds(tmp_path):
     rows = mx.build_tuning()
     assert {r["seed_role"] for r in rows} == {"tuning"}
     knobs = {(r["arm"], r["knob"]) for r in rows}
-    assert knobs == {("DEP", "posted_cap_onset"), ("CBBA", "parallelism")}
+    assert knobs == {("DEPR", "posted_cap_onset"), ("CBBA", "parallelism")}
     assert mx.summary(rows)["tuning_hours"] == pytest.approx(mx.FIXED_HOURS["tuning"])  # the fixed-cost line
     with pytest.raises(ValueError, match="evaluation"):
         mx.build_tuning(seeds=(11, 101))

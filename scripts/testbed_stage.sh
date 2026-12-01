@@ -8,9 +8,12 @@
 # seeds, full length: DEP, MKT0 and DEPF at W0 rho 1.3, and over a kappa sweep at rho 1.5, at --epoch-s, kappa.yaml and
 # tuned.yaml), rebase (evaluation seeds, full length: DEPF, the deployed posted rule, as the twin of every campaign DEP
 # row bar the E-D rows already run, the E-B ablations on DEPF, and DEPF and MKT0 over kappa 1 and 2 at W0 rho 1.5 (E-K),
-# at --epoch-s, kappa.yaml for the rows without their own, and tuned.yaml; also writes rebase.order.yaml).
+# at --epoch-s, kappa.yaml for the rows without their own, and tuned.yaml; also writes rebase.order.yaml), binding
+# (E-P, evaluation seeds, full length: DEPR, DEP, B1 and EXA at W0 rho 0.8 and 1.3 at kappa.yaml's kappa_bind, at
+# --epoch-s and tuned.yaml; also writes binding.order.yaml).
 # Writes the stage's rows to $NPS_STAGE_DIR/STAGE.csv unless that file exists (default results/stages); the kappa
-# rows run at the driver's --epoch-s over $NPS_KAPPA_GRID (default 4 6 8 12 16 24); the tuning and pilot rows carry
+# rows (DEPR at cap 20, every development seed) run at the driver's --epoch-s over $NPS_KAPPA_GRID (default
+# experiment_matrix_v2.KAPPA_GRID); the tuning and pilot rows carry
 # the driver's explicit --kappa, else that of $NPS_KAPPA (default deploy/kappa.yaml, refused if missing), and the pilot's the tuned values of
 # $NPS_TUNED (default deploy/tuned.yaml). Every argument after STAGE goes to the driver: a wrapper script around
 # this one must forward its own "$@" (an unforwarded --dry-run starts a real stage). Runs the driver from the code
@@ -44,6 +47,7 @@ case $stage in
     knee@*) matrix=(--stage knee --knee-delta "${stage#*@}") ;;
     kappa) matrix=(--stage kappa --epoch-s "$(argval --epoch-s "$@")" ${NPS_KAPPA_GRID:+--kappa-grid $NPS_KAPPA_GRID}) ;;
     scaleout) matrix=(--stage scaleout --tuned "${NPS_TUNED:-$root/deploy/tuned.yaml}" "${kappa_file[@]}") ;;
+    binding) matrix=(--stage binding --epoch-s "$(argval --epoch-s "$@")" --tuned "${NPS_TUNED:-$root/deploy/tuned.yaml}" --kappa-file "${NPS_KAPPA:-$root/deploy/kappa.yaml}") ;;
     pilot|campaign|strengthen|rebase) matrix=(--stage "$stage" --epoch-s "$(argval --epoch-s "$@")" --tuned "${NPS_TUNED:-$root/deploy/tuned.yaml}" "${kappa_file[@]}") ;;
     *) matrix=(--stage "$stage") ;;
 esac
