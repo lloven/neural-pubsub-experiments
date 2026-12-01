@@ -31,7 +31,9 @@ SL = Flags(arm="SL2")  # ARM=SL2: the v2 stage-level arm; ARM=SL is the developm
 
 
 def test_arm_names():
-    assert SL.sl and not Flags(arm="SL").sl and Flags.from_env({"ARM": "SL2"}).sl
+    assert SL.sl and Flags.from_env({"ARM": "SL2"}).sl
+    with pytest.raises(ValueError):
+        Flags(arm="SL")  # the v1-path SL is not a v2 switch: refused, never run as DEP
 
 
 @pytest.fixture(autouse=True)
@@ -170,6 +172,37 @@ def test_plan_value_deadline_and_capacity_tests():
     capped, _ = _hosts(cap={"vm1": 0.001, "vm2": 5.0, "vm3": 5.0, "vm4": 5.0})
     assert _plan(offered("e", sovereign=True), capped, table).reason == "sovereignty"
     assert _plan(offered("f"), capped, table).reason is None
+
+
+def test_depr_sl_buys_stage_items_in_deprs_origin_first_order():
+    """DEPR-SL (ARM=SL2 with ALLOCATOR=posted_random_fit): DEPR's placement with stage items, so DEPR minus DEPR-SL
+    varies only the item: every edge stage at the origin edge while it has room, never moved for a lower price;
+    a stage the origin has no room for goes to an edge drawn among the others with room; DEP's value test."""
+    from tests.test_ablation_switches import DEPR
+
+    table = _table(speed={"vm1": 1.0, "vm2": 1.0})
+    for k in table["vm1"]:
+        if k[0] == "predict":
+            table["vm1"][k] *= 3  # SL2 moves predict to E2 for its price (test above)
+    hosts, _ = _hosts(cap={"vm1": 5.0, "vm2": 5.0, "vm3": 5.0, "vm4": 5.0}, table=table)
+    req = offered("x", origin="E1", value=100.0)
+    prices = {d: h.stage_prices for d, h in hosts.items()}
+    budget = {v: s for h in hosts.values() for v, s in h.residual_at_tick.items()}
+    view = _view(hosts, table)
+    dag = routes.TEMPLATES["cqi_chain"]()
+    edge = routes.tier_segments(dag)["edge"]
+    p = sl.plan(req, view, prices, budget, table, TOPO, depr=True)
+    assert p.reason is None and {p.stage_domain[s] for s in edge} == {"E1"}
+    assert "E2" in {_plan(req, hosts, table).stage_domain[s] for s in edge}  # SL2 crosses here
+    full = {**budget, "vm1": 0.0}  # the origin has no room: the only other edge with room
+    q = sl.plan(req, view, prices, full, table, TOPO, depr=True)
+    assert q.reason is None and {q.stage_domain[s] for s in edge if routes.stage_class(dag.get_stage(s)) == "model"} == {"E2"}
+    assert sl.plan(dataclasses.replace(req, value=0.5 * p.price), view, prices, budget, table, TOPO,
+                   depr=True).reason == "priced_out"
+    from scripts import multi_vm_runner as m
+    f = Flags.from_env(m.ARMS["DEPR-SL"])
+    assert f.sl and f.depr and Flags.from_env(m.ARMS["DEPR-SPLIT0"]).split0 and DEPR.depr
+    assert m.MATRIX_CONFIG["DEPR-SL"] == "DEPR-SL" and m.MATRIX_CONFIG["DEPR-SPLIT0"] == "DEPR-SPLIT0"
 
 
 # ------------------------------------------------------------------ in process over HTTP

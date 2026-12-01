@@ -535,7 +535,7 @@ def test_the_fault_fires_fault_at_s_into_the_measurement_window_and_is_recorded(
 SWITCHES = {"GOV0": ({"GOVERNANCE": "off"}, "gov0", {"menus"}),
             "PX0": ({"PRICES": "fixed"}, "px0", {"prices", "view_prices"}),
             "LED0": ({"RESERVATION_LEDGER": "off"}, "led0", {"ledger"}),
-            "FED0": ({"FEDERATION": "off"}, "fed0", {"menus", "view_prices"})}
+            "FED0": ({"FEDERATION": "off"}, "fed0", {"menus"})}  # the menu only: prices as the base arm's
 BASES = {"DEPF": ("posted_first_fit", "depf"), "DEPR": ("posted_random_fit", "depr")}
 DEPF_ABLATIONS = {f"{b}-{x}": v for b in BASES for x, v in SWITCHES.items()}
 

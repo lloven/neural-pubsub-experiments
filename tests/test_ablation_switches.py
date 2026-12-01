@@ -47,12 +47,34 @@ def test_flags_from_env_names_and_defaults():
     # The composes declare every flag as ``${X:-}``: an empty value is the default.
     assert Flags.from_env({k: "" for k in Flags().record()}) == Flags()
     f = Flags.from_env({"ALLOCATOR": "capacity_first_fit", "FEDERATION": "off", "RESERVATION_LEDGER": "off",
-                        "GOVERNANCE": "off", "PRICES": "fixed", "ARM": "SL"})
-    assert f.mkt0 and f.fed0 and f.led0 and f.gov0 and f.px0 and f.arm == "SL"
+                        "GOVERNANCE": "off", "PRICES": "fixed", "ARM": "SL2", "SPLIT": "equal"})
+    assert f.mkt0 and f.fed0 and f.led0 and f.gov0 and f.px0 and f.sl and f.split0
     with pytest.raises(ValueError):
         Flags.from_env({"FEDERATION": "of"})
     with pytest.raises(ValueError):
         Flags(prices="frozen")
+
+
+def test_an_unknown_arm_is_refused_never_run_as_dep():
+    for bad in ("SL", "sl2", "DEP"):
+        with pytest.raises(ValueError, match="ARM"):
+            Flags(arm=bad)
+        with pytest.raises(ValueError, match="ARM"):
+            Flags.from_env({"ARM": bad})
+    assert Flags(arm="SL2").sl and Flags(arm="").arm == ""
+
+
+def test_split0_exports_the_equal_split_whatever_the_offered_shares():
+    """SPLIT0 (SPLIT=equal): an edge splits its F2 counts equally, not by the previous epoch's offered shares, so
+    the split rule's share of the exposure term is measured against DEP's."""
+    from src.market.export import split_export
+
+    assert split_export(10.0, [1.0], [1.0], (1.0, 1.0)) == (5, 5)
+    shares = (3.0, 1.0)
+    on, off = hosts_with(), hosts_with(Flags(split="equal"))
+    e = {f: h["E1"].tick(1, weights=shares) for f, h in (("dep", on), ("split0", off))}
+    assert e["split0"].export == hosts_with()["E1"].tick(1, weights=(1.0, 1.0)).export
+    assert e["split0"].export != e["dep"].export and e["split0"].weights == (1.0, 1.0)
 
 
 def test_px0_prices_constant():
@@ -84,12 +106,12 @@ def test_fed0_offers_origin_route_only():
     c = ("C", "all")
     assert hosts["C"].prices[c] > hosts["C"].reserve_prices[c]
     view = view_of(hosts)
-    assert view.prices[c] == hosts["C"].reserve_prices[c]  # no Export exchange: C's logged reserve price
+    assert view.prices[c] == hosts["C"].prices[c]  # FED0 changes the menu only: C at its posted price
     view.prices[("E1", "cb")] = view.prices[("E2", "cb")] + 1.0  # posted would route E1's request via E2
     arrival, d = hosts["E1"].admit(offered("r"), view, hosts)
     assert [m.route_id for m in arrival.menu] == ["cqi_chain/E1/E1/cb"]
     assert d.route_id == "cqi_chain/E1/E1/cb"
-    assert d.price_paid == pytest.approx(view.prices[("E1", "cb")] + hosts["C"].reserve_prices[c])
+    assert d.price_paid == pytest.approx(view.prices[("E1", "cb")] + hosts["C"].prices[c])
     # Manipulation check: the non-origin-edge fraction is zero over both origins and templates.
     for i, (o, t) in enumerate([("E1", "ran_entangled"), ("E2", "cqi_chain"), ("E2", "ran_entangled")]):
         a, d = hosts[o].admit(offered(f"m{i}", template=t, origin=o), view, hosts)
@@ -207,7 +229,7 @@ def test_switches_recorded_in_flags_and_log(tmp_path):
     on_disk = json.loads((tmp_path / "flags.json").read_text())
     assert on_disk == {"ALLOCATOR": "capacity_first_fit", "FEDERATION": "on", "RESERVATION_LEDGER": "on",
                        "GOVERNANCE": "off", "PRICES": "fixed", "ARM": "", "DATA_PLANE": "direct",
-                       "CENTRE_DOMAIN": "third_party", "ROOM": "live"}
+                       "CENTRE_DOMAIN": "third_party", "ROOM": "live", "SPLIT": "offered"}
     hosts = hosts_with(flags)
     rec = hosts["C"].tick(1)
     assert rec.flags == flags.record() and rec.reserve_prices == hosts["C"].reserve_prices
@@ -262,7 +284,7 @@ def test_each_flag_changes_only_its_component():
     ref = _components(Flags(room="tick"), base)  # on the tick counts the allocator switches decide apart here
     own = {Flags(allocator="capacity_first_fit", room="tick"): {"rule"},
            Flags(allocator="posted_first_fit", room="tick"): {"rule"},
-           Flags(federation="off", room="tick"): {"menus", "view_prices"},
+           Flags(federation="off", room="tick"): {"menus"},
            Flags(reservation_ledger="off", room="tick"): {"ledger"},
            Flags(governance="off", room="tick"): {"menus"},
            Flags(prices="fixed", room="tick"): {"prices", "view_prices"},
@@ -318,3 +340,17 @@ def test_depr_overflow_edge_is_uniform_among_edges_with_room_and_replays():
     assert [pick(q).name for q in reqs[:50]] == [pick(q).name for q in reqs[:50]]  # seeded by the request: replays
     home = [r for r in menu if r.edge in ("E1", "E3")]
     assert all(pick_.edge == "E1" for pick_ in (PostedRandomFitAllocator()._order(q, home)[0] for q in reqs[:50]))
+
+
+def test_fed0_prices_the_remaining_routes_as_depr():
+    """FED0 on DEPR changes the menu only: under the same load every block of the remaining routes carries DEPR's
+    price (the cloud's posted price, not its reserve)."""
+    views = {}
+    for name, flags in (("depr", DEPR), ("fed0", Flags(allocator="posted_random_fit", federation="off"))):
+        hosts = hosts_with(flags, cap={**CAP, "vm3": 3.0, "vm4": 3.0})
+        for o in ("E1", "E2"):
+            hosts[o].admit(offered(f"w{o}", origin=o), view_of(hosts), hosts)
+        for h in hosts.values():
+            h.tick(1)
+        views[name] = view_of(hosts).prices
+    assert views["fed0"] == views["depr"] and views["fed0"][("C", "all")] > hosts["C"].reserve_prices[("C", "all")]

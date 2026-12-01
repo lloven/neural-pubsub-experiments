@@ -247,6 +247,7 @@ class DomainHost:
         return rec
 
     def _tick_blocks(self, epoch: int, weights, fragments) -> EpochRecord:
+        weights = (1.0, 1.0) if self.flags.split0 else weights  # SPLIT0: the equal split
         self._s = {v: dict(self.table[v]) for v in self.vms}
         recipes = {b: list(r) for b, r in self.recipes.items()}
         for b, rs in block_recipes(self.topology, {}, self.tpd, [(f.route, f.stages) for f in fragments]).items():
@@ -582,10 +583,7 @@ def epoch_view(hosts: Mapping[str, DomainHost], topology: Topology, table: Servi
     if len(epochs) != 1:
         raise ValueError(f"hosts are in different epochs: {sorted(epochs)}")
     counts = {b: n for h in hosts.values() for b, n in h.counts.items()}
-    prices = {b: p for h in hosts.values() for b, p in h.prices.items()}
-    for d, h in hosts.items():  # FED0: no Export exchange, so the ingress prices C at C's logged reserve
-        if h.flags.fed0 and d in topology.clouds:
-            prices.update(h.reserve_prices)
+    prices = {b: p for h in hosts.values() for b, p in h.prices.items()}  # FED0 changes the menu only
     kw.setdefault("price_t", {d: h.t_tick for d, h in hosts.items()})
     return EpochView.snapshot(epochs.pop(), counts, prices, topology, table, rtt_min_s, tokens_per_demand, **kw)
 

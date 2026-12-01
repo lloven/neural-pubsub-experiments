@@ -5,13 +5,17 @@
 | MKT0 | ``ALLOCATOR=capacity_first_fit`` | ``CapacityFirstFitAllocator`` (allocators)                   |
 | DEPF | ``ALLOCATOR=posted_first_fit`` | ``PostedFirstFitAllocator``: MKT0's route, DEP's value test (allocators) |
 | DEPR | ``ALLOCATOR=posted_random_fit`` | ``PostedRandomFitAllocator``: DEPF, overflow to a random edge with room |
-| FED0 | ``FEDERATION=off``         | origin-route menus; C at its logged reserve price (admission)      |
+| FED0 | ``FEDERATION=off``         | origin-route menus only; every block at its posted price (admission) |
 | LED0 | ``RESERVATION_LEDGER=off`` | no hold, no within-epoch decrement (``DomainHost.reserve``)        |
 | GOV0 | ``GOVERNANCE=off``         | caps off the menus; would-be violations counted (admission)        |
 | PX0  | ``PRICES=fixed``           | block prices at reserve for the whole run (``DomainHost.tick``)    |
 | DEPF-X, DEPR-X | the base arm's flag plus X's (X = GOV0, PX0, LED0, FED0) | both apply: the fields are independent |
 | SL2  | ``ARM=SL2``                | stage items on the v2 broker (``market.stage_level``; V10s ruling 3) |
-|      | ``ARM=SL``                 | the v1-path SL (stream B's V10s), development only                 |
+| DEPR-SL | ``ARM=SL2`` + DEPR's allocator | stage items in DEPR's origin-first order (``stage_level.plan(depr=True)``) |
+| SPLIT0 | ``SPLIT=equal``          | an edge's F2 counts split equally, not by offered shares (``DomainHost.tick``) |
+
+``ARM`` takes "" or "SL2" only: any other value is refused (the v1-path SL is a placement of the v1 broker, not a
+v2 switch, so it never runs as DEP under a misleading label).
 
 ``DATA_PLANE=direct|broker`` (default ``direct``) selects the data plane of every arm (the
 DomainBroker's worker-to-worker route plan, or the broker-dispatched path); it is recorded like the switches.
@@ -38,6 +42,8 @@ _VALUES = {
     "data_plane": ("direct", "broker"),
     "centre_domain": ("third_party", "host"),
     "room": ("live", "tick"),
+    "arm": ("", "SL2"),
+    "split": ("offered", "equal"),
 }
 
 
@@ -60,6 +66,8 @@ class Flags:
     # its own admissions onto it, re-choosing after a refusal; "tick" = the tick counts, a refusal rejects (the rule
     # of runs that predate the switch, whose logs carry no ROOM).
     room: str = "live"
+    # The edge's F2 split: "offered" = the previous epoch's offered shares (DEP); "equal" = (1, 1) (SPLIT0).
+    split: str = "offered"
 
     def __post_init__(self) -> None:
         for name, allowed in _VALUES.items():
@@ -84,3 +92,4 @@ class Flags:
     gov0 = property(lambda self: self.governance == "off")
     px0 = property(lambda self: self.prices == "fixed")
     sl = property(lambda self: self.arm == "SL2")
+    split0 = property(lambda self: self.split == "equal")

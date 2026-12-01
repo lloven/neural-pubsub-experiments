@@ -15,7 +15,7 @@ import yaml
 from scripts import multi_vm_runner as m
 from src.market.ablation import Flags
 
-SWITCHES = ("ALLOCATOR", "FEDERATION", "RESERVATION_LEDGER", "GOVERNANCE", "PRICES", "ARM", "DATA_PLANE", "CENTRE_DOMAIN")
+SWITCHES = tuple(Flags().record())  # every switch Flags records
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -69,7 +69,8 @@ def test_manifest_written_every_run(quiet_run, monkeypatch):
 def test_every_run_flags_json_carries_all_six_switches(quiet_run, arm):
     results, starts = quiet_run
     _run(run_id=f"r-{arm}", arm=arm)
-    run_id = f"r-{arm}" + ("_outside-region" if arm in ("SL", "SL2") else "")   # SL ids are labelled (V10s)
+    sl = arm == "SL" or Flags.from_env(m.ARMS[arm]).sl
+    run_id = f"r-{arm}" + ("_outside-region" if sl else "")   # SL ids are labelled (V10s)
     flags = json.loads((results / "v2" / run_id / "flags.json").read_text())
     want = Flags.from_env(m.ARMS[arm]).record()
     assert set(SWITCHES) <= set(flags)

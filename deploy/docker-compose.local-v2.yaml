@@ -59,6 +59,7 @@ services:
       - DATA_PLANE=${DATA_PLANE:-}
       - GOVERNANCE=${GOVERNANCE:-}
       - PRICES=${PRICES:-}
+      - SPLIT=${SPLIT:-}
       - ARM=${ARM:-}
       - HBA_SEED=${HBA_SEED:-}
       - CBBA_PARALLELISM=${CBBA_PARALLELISM:-}
@@ -93,6 +94,7 @@ services:
       - DATA_PLANE=${DATA_PLANE:-}
       - GOVERNANCE=${GOVERNANCE:-}
       - PRICES=${PRICES:-}
+      - SPLIT=${SPLIT:-}
       - ARM=${ARM:-}
       - HBA_SEED=${HBA_SEED:-}
       - CBBA_PARALLELISM=${CBBA_PARALLELISM:-}
@@ -127,6 +129,7 @@ services:
       - DATA_PLANE=${DATA_PLANE:-}
       - GOVERNANCE=${GOVERNANCE:-}
       - PRICES=${PRICES:-}
+      - SPLIT=${SPLIT:-}
       - ARM=${ARM:-}
       - HBA_SEED=${HBA_SEED:-}
       - CBBA_PARALLELISM=${CBBA_PARALLELISM:-}
@@ -183,6 +186,7 @@ services:
       - DATA_PLANE=${DATA_PLANE:-}
       - GOVERNANCE=${GOVERNANCE:-}
       - PRICES=${PRICES:-}
+      - SPLIT=${SPLIT:-}
       - ARM=${ARM:-}
   vm1-worker-1:
     <<: *platform
@@ -213,6 +217,7 @@ services:
       - DATA_PLANE=${DATA_PLANE:-}
       - GOVERNANCE=${GOVERNANCE:-}
       - PRICES=${PRICES:-}
+      - SPLIT=${SPLIT:-}
       - ARM=${ARM:-}
   vm2-worker-0:
     <<: *platform
@@ -243,6 +248,7 @@ services:
       - DATA_PLANE=${DATA_PLANE:-}
       - GOVERNANCE=${GOVERNANCE:-}
       - PRICES=${PRICES:-}
+      - SPLIT=${SPLIT:-}
       - ARM=${ARM:-}
   vm2-worker-1:
     <<: *platform
@@ -273,6 +279,7 @@ services:
       - DATA_PLANE=${DATA_PLANE:-}
       - GOVERNANCE=${GOVERNANCE:-}
       - PRICES=${PRICES:-}
+      - SPLIT=${SPLIT:-}
       - ARM=${ARM:-}
   vm3-worker-0:
     <<: *platform
@@ -303,6 +310,7 @@ services:
       - DATA_PLANE=${DATA_PLANE:-}
       - GOVERNANCE=${GOVERNANCE:-}
       - PRICES=${PRICES:-}
+      - SPLIT=${SPLIT:-}
       - ARM=${ARM:-}
   vm3-worker-1:
     <<: *platform
@@ -333,6 +341,7 @@ services:
       - DATA_PLANE=${DATA_PLANE:-}
       - GOVERNANCE=${GOVERNANCE:-}
       - PRICES=${PRICES:-}
+      - SPLIT=${SPLIT:-}
       - ARM=${ARM:-}
   vm4-worker-0:
     <<: *platform
@@ -363,6 +372,7 @@ services:
       - DATA_PLANE=${DATA_PLANE:-}
       - GOVERNANCE=${GOVERNANCE:-}
       - PRICES=${PRICES:-}
+      - SPLIT=${SPLIT:-}
       - ARM=${ARM:-}
   vm4-worker-1:
     <<: *platform
@@ -393,4 +403,5 @@ services:
       - DATA_PLANE=${DATA_PLANE:-}
       - GOVERNANCE=${GOVERNANCE:-}
       - PRICES=${PRICES:-}
+      - SPLIT=${SPLIT:-}
       - ARM=${ARM:-}

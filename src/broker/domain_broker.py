@@ -928,11 +928,7 @@ class DomainBroker:
     def view(self, epoch: int | None = None) -> EpochView:
         hosts = self._hosts()
         counts = {b: n for h in hosts.values() for b, n in h.counts.items()}
-        prices = {b: p for h in hosts.values() for b, p in h.prices.items()}
-        if self.flags.fed0:  # the ingress prices C at C's reserve (as admission.epoch_view)
-            for d, h in hosts.items():
-                if d in self.topology.clouds:
-                    prices.update(h.reserve_prices)
+        prices = {b: p for h in hosts.values() for b, p in h.prices.items()}  # FED0 changes the menu only
         price_t = {d: h.t_tick for d, h in hosts.items() if h.t_tick is not None}
         c = self.config
         stale = self.stale_peers()
@@ -1024,7 +1020,7 @@ class DomainBroker:
         view = self.view()
         residual = {v: s for h in hosts.values() for v, s in h.residual_at_tick.items()}
         plan = sl.plan(req, view, {d: h.stage_prices for d, h in hosts.items()}, residual, c.table, self.topology,
-                       gov0=self.flags.gov0)
+                       gov0=self.flags.gov0, depr=self.flags.depr)
         probe = adm._probe(req, None, self.now())
         age = view.price_age_ms(set(plan.stage_domain.values()) - {"local"}, self.now())
         if plan.reason is not None:

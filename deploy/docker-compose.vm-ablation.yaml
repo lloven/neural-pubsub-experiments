@@ -45,6 +45,7 @@ x-worker-common: &worker-common
     - DATA_PLANE=${DATA_PLANE:-}
     - GOVERNANCE=${GOVERNANCE:-}
     - PRICES=${PRICES:-}
+    - SPLIT=${SPLIT:-}
     - ARM=${ARM:-}
     - DEVICE_BACKEND=${DEVICE_BACKEND:-}
     - ROLE=${ROLE:-}
@@ -121,6 +122,7 @@ services:
       - DATA_PLANE=${DATA_PLANE:-}
       - GOVERNANCE=${GOVERNANCE:-}
       - PRICES=${PRICES:-}
+      - SPLIT=${SPLIT:-}
       - ARM=${ARM:-}
       - DEVICE_BACKEND=${DEVICE_BACKEND:-}
       - ROLE=${ROLE:-}

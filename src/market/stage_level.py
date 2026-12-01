@@ -17,6 +17,7 @@ every SL record says so; no existence or clearing claim attaches.
 from __future__ import annotations
 
 import math
+import random
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Mapping
@@ -57,9 +58,11 @@ class SlPlan:
 
 
 def plan(request, view: EpochView, prices: Mapping[str, Mapping[str, float]], residual_s: Mapping[str, float],
-         table: ServiceTable, topology: Topology, *, gov0: bool = False) -> SlPlan:
+         table: ServiceTable, topology: Topology, *, gov0: bool = False, depr: bool = False) -> SlPlan:
     """The origin's stage-level purchase on the tick-k snapshot: posted prices and residual thread-seconds per VM
-    from the Exports, s-hat per VM (``table``) and per domain (``view``), RTT minima (``view``)."""
+    from the Exports, s-hat per VM (``table``) and per domain (``view``), RTT minima (``view``). ``depr`` (DEPR-SL):
+    DEPR's order in place of the cheapest domain, an edge stage at the origin while it has room, else at an edge
+    drawn (seeded by the request, as DEPR's) among the others with room; the value test is unchanged."""
     dag = TEMPLATES[request.template]()
     tier_of = {s: t for t, ids in tier_segments(dag).items() for s in ids}
     origin, tpd = request.origin, view.tokens_per_demand
@@ -70,6 +73,7 @@ def plan(request, view: EpochView, prices: Mapping[str, Mapping[str, float]], re
     where: dict[str, str] = {}
     fin: dict[str, float] = {}
     price = 0.0
+    rng = random.Random(f"{request.req_id}/{request.value!r}") if depr else None
 
     def hop(a: str, b: str) -> float:
         a, b = (origin if x == "local" else x for x in (a, b))
@@ -97,7 +101,10 @@ def plan(request, view: EpochView, prices: Mapping[str, Mapping[str, float]], re
         if not ok:
             why = "sovereignty" if tier == "edge" and any(fits(d) for d in edges if d not in cands) else "capacity"
             return SlPlan(where, price, why)
-        d = min(ok, key=cost)  # ties to the origin edge (candidate order)
+        if depr and tier == "edge":
+            d = origin if origin in ok else rng.choice(sorted(ok))
+        else:
+            d = min(ok, key=cost)  # ties to the origin edge (candidate order)
         where[sid] = d
         start = max((fin[p] + hop(where[p], d) for p in preds), default=hop("local", d))
         fin[sid] = start + view.stage_s(origin if d == "local" else d, stage)  # zero queue

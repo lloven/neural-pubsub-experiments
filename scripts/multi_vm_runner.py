@@ -1228,10 +1228,12 @@ ARMS: dict[str, dict[str, str]] = {
     "GOV0": {"GOVERNANCE": "off"},
     "PX0": {"PRICES": "fixed"},
     "SL2": {"ARM": "SL2"},  # the v2 stage-level arm on the DomainBroker
-    "SL": {"ARM": "SL"},    # the v1-path SL, development only
+    "SL": {},               # the v1-path SL, development only: a v1 placement ("sl"), no v2 switch
+    "SPLIT0": {"SPLIT": "equal"},  # an edge's F2 counts split equally (the split rule's share of L_exp)
+    "DEPR-SL": {"ALLOCATOR": "posted_random_fit", "ARM": "SL2"},  # DEPR with stage items: only the item varies
 }
 #: The E-B ablations on DEPF and on DEPR (the reported posted rule): the base allocator plus one switch.
-ABLATED = tuple(f"{b}-{a}" for b in ("DEPF", "DEPR") for a in ("GOV0", "PX0", "LED0", "FED0"))
+ABLATED = tuple(f"{b}-{a}" for b in ("DEPF", "DEPR") for a in ("GOV0", "PX0", "LED0", "FED0")) + ("DEPR-SPLIT0",)
 ARMS.update({x: {**ARMS[x.split("-")[0]], **ARMS[x.split("-")[1]]} for x in ABLATED})
 
 
@@ -1436,7 +1438,7 @@ def run_single(
     # Centralised arms (B1-v2, rr-global): the v2 edge generators post to vm1's broker, which writes its decisions
     # in the v2 epoch-log schema into the run directory (12-PLAN BINDING ruling 1, gate V-9).
     # SL is outside P1's proved region: labelled in the run id (hence the CSV name) and both records.
-    outside = flags.arm in ("SL", "SL2")
+    outside = flags.sl or arm == "SL"
     if outside and "outside-region" not in run_id:
         run_id += "_outside-region"
     # The deadline level is a workload property shared by every arm (E-A factor, 12-PLAN ruling 2).
@@ -1635,7 +1637,8 @@ CONFIG_MAP = {
     **{name: {"placement": "v2", "governance": "all", "v2": True, "arm": arm}
        for name, arm in (("DEP", "DEP"), ("EXA", "EXA"), ("CBBA", "CBBA"), ("HBA", "HBA"),
                          ("SL2", "SL2"), ("MKT0", "MKT0"), ("DEPF", "DEPF"), ("FED0", "FED0"), ("LED0", "LED0"),
-                         ("GOV0", "GOV0"), ("PX0", "PX0"), ("DEPR", "DEPR"), *((a, a) for a in ABLATED))},
+                         ("GOV0", "GOV0"), ("PX0", "PX0"), ("DEPR", "DEPR"), ("SPLIT0", "SPLIT0"),
+                         ("DEPR-SL", "DEPR-SL"), *((a, a) for a in ABLATED))},
     # --- Market/allocation strategies ---
     "oracle-global":   {"placement": "oracle",        "governance": "all"},
     "oracle-sharded":  {"placement": "sharded_oracle", "governance": "all",
@@ -1658,7 +1661,7 @@ CONFIG_MAP = {
 MATRIX_SUBDIR = "v2"
 #: Matrix arm -> CONFIG_MAP name.
 MATRIX_CONFIG = {**{a: a for a in ("DEP", "EXA", "CBBA", "HBA", "SL2", "MKT0", "DEPF", "DEPR", "FED0", "LED0", "GOV0",
-                                         "PX0", *ABLATED)},
+                                         "PX0", "SPLIT0", "DEPR-SL", *ABLATED)},
                  "B1": "B1-v2", "RR": "rr-global", "B1C": "B1-continuous"}
 #: Matrix arms on vm1's v1 broker (oracle mode), fed by the v2 edge generators (gate V-9).
 CENTRALISED = ("B1", "RR", "B1C")
