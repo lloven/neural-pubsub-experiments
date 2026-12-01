@@ -662,8 +662,10 @@ def replay_run(run_dir, tokens_per_demand: float | None = None, time_limit_s: fl
     if sl2 or central:  # no counts: W*(P) and every term measured against it are not applicable
         totals.update({k: "n/a" for k in SUMMED if k not in ("w_f", "w_f_offered", "w_f_gap", "w_f_offered_gap",
                                                               "w_dep")})
-    if "b1_continuous" in central:  # realised welfare only
-        totals["w_f"] = totals["w_f_offered"] = totals["w_f_gap"] = totals["w_f_offered_gap"] = "n/a"
+    if "b1_continuous" in central:  # its within-epoch reuse can exceed the per-epoch W*(F); the seed's common offered
+        totals["w_f"] = totals["w_f_gap"] = "n/a"  # optimum (generator rows) is arm-independent and stays
+        if offered is None:
+            totals["w_f_offered"] = totals["w_f_offered_gap"] = "n/a"
     totals.update(outside_proved_region=sl2, w_f_minus_w_dep="n/a" if totals["w_f"] == "n/a"
                   else totals["w_f"] - totals["w_dep"])
     by_age: dict[str, float] = defaultdict(float)

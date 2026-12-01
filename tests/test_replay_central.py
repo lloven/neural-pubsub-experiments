@@ -55,3 +55,14 @@ def test_centralised_admission_off_the_menu_fails_v6(tmp_path):
     path.write_text("".join(json.dumps(x) + "\n" for x in lines))
     results, totals = replay.replay_run(tmp_path, tokens_per_demand=TPD)
     assert any(f.startswith("V-6 admitted off the logged menu") for f in results[0].failures)
+
+
+def test_b1_continuous_keeps_the_seeds_common_offered_optimum(tmp_path, monkeypatch):
+    """With the generator's request rows the offered optimum is one instance per seed, independent of the arm, so B1-C
+    is measured against it like every arm; only its per-epoch W*(F) (which its within-epoch reuse can exceed) is n/a."""
+    _run(tmp_path, "b1_continuous")
+    monkeypatch.setattr(replay, "offered_log", lambda run_dir: {})
+    monkeypatch.setattr(replay, "common_offered", lambda epochs, *a, **k: {e.epoch: (10.0, False, None) for e in epochs})
+    results, totals = replay.replay_run(tmp_path, tokens_per_demand=TPD)
+    assert totals["w_f"] == totals["w_f_minus_w_dep"] == "n/a"
+    assert totals["w_f_offered"] == pytest.approx(10.0 * len(results))
