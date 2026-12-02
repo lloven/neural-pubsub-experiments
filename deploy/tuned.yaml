@@ -1,8 +1,7 @@
-# Tuned on tuning seeds only (scripts.testbed_sequence analyze --stage tuning). These values were selected before
-# the posted cap and onset moved to DEPR's realised welfare (DEP on mean W_dep; CBBA on mean realised welfare);
-# a rerun of the tuning analysis rewrites this file. epoch_s: the Delta the tuning rows ran at.
+# Tuned on tuning seeds only (scripts.testbed_sequence analyze --stage tuning): DEPR's cap and onset and
+# CBBA's parallelism, each on best mean realised welfare (w_delivered); epoch_s, the Delta the rows ran at.
 # Read by experiment_matrix_v2 --tuned and multi_vm_runner --tuned for the pilot and campaign rows.
-posted_cap: 20.0
-posted_onset: 0.0
+posted_cap: 40.0
+posted_onset: 0.5
 cbba_parallelism: 64.0
 epoch_s: 1.5
