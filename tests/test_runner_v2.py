@@ -1,4 +1,4 @@
-"""Runner wiring of the v2 arms (12-PLAN V4c, stream B): the DomainBroker on vm1, vm2 and vm3 (none on vm4) behind
+"""Runner wiring of the v2 arms: the DomainBroker on vm1, vm2 and vm3 (none on vm4) behind
 one command function, and one generator per edge posting to its own ingress. No real ssh, Docker or HTTP."""
 
 from __future__ import annotations
@@ -187,7 +187,7 @@ def test_local_capacity_fixtures_are_never_shipped_to_the_vms():
 
 @pytest.mark.parametrize("level", ["tight", "relaxed", None])
 def test_deadline_level_recorded(tmp_path, monkeypatch, n_w, level):
-    """The E-A deadline factor (12-PLAN ruling 2): --deadline reaches both generators, flags.json and the manifest;
+    """The E-A deadline factor: --deadline reaches both generators, flags.json and the manifest;
     unset is tight (M-3)."""
     import json
     got = {}
@@ -344,12 +344,12 @@ def test_posted_cap_and_onset_reach_the_brokers_and_flags_json(tmp_path, monkeyp
 
 
 def test_b1_rr_rows_no_longer_refused(tmp_path, monkeypatch, n_w):
-    """Gate V-9 holds for the centralised arms (12-PLAN BINDING ruling 1): their rows run on the v2 edge generators,
+    """Gate V-9 holds for the centralised arms: their rows run on the v2 edge generators,
     which post to vm1's broker, and the broker logs its decisions into the run directory."""
     from scripts import experiment_matrix_v2 as mx
     run_single = m.run_single  # _matrix_main stubs it
     rows = [r for r in mx.build("right-sized") if r["arm"] in ("B1", "RR", "B1C")]
-    # E-E's broker kill on a centralised arm kills vm1's central broker (BINDING ruling 4): no row is refused.
+    # E-E's broker kill on a centralised arm kills vm1's central broker: no row is refused.
     assert len(rows) == 227 + 20 and all(m.matrix_refusal(r) is None for r in rows)
     path = _matrix(tmp_path, rows)
     monkeypatch.setattr(m, "RESULTS_BASE", tmp_path / "results")
@@ -389,7 +389,7 @@ def test_b1_rr_rows_no_longer_refused(tmp_path, monkeypatch, n_w):
 
 @pytest.mark.parametrize("mode", ["b1_v2", "rr_global", "b1_continuous"])
 def test_centralised_arms_accept_direct(tmp_path, monkeypatch, n_w, mode):
-    """12-PLAN section 13 package 1: the centralised arms run on either data plane like the v2 arms (default
+    """the centralised arms run on either data plane like the v2 arms (default
     direct), the value sent to the VMs, recorded in flags.json and in the broker's epoch-log flags."""
     import json
 
@@ -425,7 +425,7 @@ def test_compose_broker_takes_the_epoch_log_dir_and_the_deploy_files():
 
 
 def test_e_e_central_kill_targets_vm1_broker(monkeypatch):
-    """E-E (12-PLAN BINDING ruling 4): a centralised arm's broker kill kills vm1's central broker (the compose
+    """E-E: a centralised arm's broker kill kills vm1's central broker (the compose
     broker, no restart policy) at the market arms' measurement second; the market arms still kill vm2's broker."""
     from scripts import experiment_matrix_v2 as mx
     ee = [r for r in mx.build("right-sized") if r["experiment"] == "E-E" and r["fault"] == "broker_kill"]
@@ -448,7 +448,7 @@ def test_e_e_central_kill_targets_vm1_broker(monkeypatch):
 
 
 def _run_of(tmp_path, monkeypatch, *, workload_env=W, extra_env=None, arm="DEP"):
-    """(flags.json, the brokers' extra_env) of one dry v2 run (stream A, V-5 and the posted cap/onset)."""
+    """(flags.json, the brokers' extra_env) of one dry v2 run (V-5 and the posted cap/onset)."""
     import json
     _calls(monkeypatch)
     monkeypatch.setattr(m, "RESULTS_BASE", tmp_path / "results")
@@ -465,7 +465,7 @@ def _run_of(tmp_path, monkeypatch, *, workload_env=W, extra_env=None, arm="DEP")
 
 
 def test_single_template_run_tells_the_brokers_what_it_offers(tmp_path, monkeypatch, n_w):
-    """V-5 (12-PLAN V15 ruling 1): a single-template row's brokers pack only that template's recipes."""
+    """V-5: a single-template row's brokers pack only that template's recipes."""
     flags, env = _run_of(tmp_path / "a", monkeypatch, workload_env={**W, "TEMPLATE": "cqi_chain"})
     assert env["OFFERED_TEMPLATES"] == flags["OFFERED_TEMPLATES"] == "cqi_chain"
     flags, env = _run_of(tmp_path / "b", monkeypatch)
@@ -473,7 +473,7 @@ def test_single_template_run_tells_the_brokers_what_it_offers(tmp_path, monkeypa
 
 
 def test_inference_metrics_of_every_vm_are_saved_with_the_run(tmp_path, monkeypatch):
-    """G-a and G-d (planning/16 section 2 item 5) read each VM's server accounts: fetched before the teardown."""
+    """G-a and G-d read each VM's server accounts: fetched before the teardown."""
     import json
     metrics = {"p": 2, "epoch_s": 2.0, "max_concurrency": 2, "epochs": []}
     monkeypatch.setattr(m, "_exec", lambda vm, cmd, **k: json.dumps({**metrics, "vm": vm.name})

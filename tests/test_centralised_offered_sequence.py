@@ -1,4 +1,4 @@
-"""Centralised arms on the v2 offered sequence (12-PLAN BINDING ruling 1; 15 section 3.4 gate V-9; 11 G-5).
+"""Centralised arms on the v2 offered sequence (gate V-9).
 
 B1-v2 and rr-global (oracle mode, vm1's v1 broker) take the same offered sequence as the v2 arms: both v2 edge
 generators, with the same seeded substreams and ``offered_sequence_hash``, post every request and W5 event to vm1's

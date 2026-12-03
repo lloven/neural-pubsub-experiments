@@ -1,4 +1,4 @@
-"""V4 (0): cloud_count per tick at bench-sized budgets (12-PLAN section 12, V3 ruling).
+"""V4 (0): cloud_count per tick at bench-sized budgets.
 
 About 370 pipelines per VM pair on C (vm3, vm4 at 1.3x), Delta = 2.0 s: the
 export of one tick must take under 10% of the epoch. Two recipe sets: C's

@@ -1,4 +1,4 @@
-"""The per-VM tc agent (V13; 07 C-S4, 07b:203): /shape, /isolate, /heal with
+"""The per-VM tc agent (V13; 07 C-S4): /shape, /isolate, /heal with
 read-back, heartbeat heal. No real tc: a fake kernel records every argv and
 renders `tc qdisc show` / `tc filter show` in iproute2's own output format."""
 
@@ -138,7 +138,7 @@ def covered_ports(filter_adds):
 
 def test_delay_table_applied_per_pair():
     """Each peer gets its own netem band with its own delay, filtered by /32;
-    the read-back confirms the table (15 V13: E1-C, E2-C, E1-E2 differ)."""
+    the read-back confirms the table (E1-C, E2-C, E1-E2 differ)."""
     agent, fake, _ = make()
     table = {C1: {"delay_ms": 10.0, "jitter_ms": 1.0}, C2: {"delay_ms": 10.0},
              E2: {"delay_ms": 25.5}}
@@ -280,7 +280,7 @@ def test_http_routes():
 
 
 def test_requests_without_the_run_token_are_refused():
-    """V13 ruling 2: besides the peer allowlist, every call carries the run's token."""
+    """besides the peer allowlist, every call carries the run's token."""
     fake, clock = FakeTc(), Clock()
     agent = ta.TcAgent(fake, iface=IFACE, clock=clock, peers=[E2, C1, C2], token="t" * 32)
     body = json.dumps({"peer_ips": [C1]}).encode()

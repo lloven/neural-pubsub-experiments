@@ -262,7 +262,7 @@ def test_kill_sets_follow_n_w(n_w):
 
 
 # ---------------------------------------------------------------------------
-# Cross-architecture image build (11b R-7: the laptop is arm64)
+# Cross-architecture image build (the laptop is arm64)
 # ---------------------------------------------------------------------------
 
 def test_image_build_targets_the_platform_flag():
@@ -293,7 +293,7 @@ def test_the_inference_image_carries_onnxruntime_only():
 
 
 # ---------------------------------------------------------------------------
-# Busy-cluster guard and lock (V13, G-6; 12-PLAN section 8 protocol)
+# Busy-cluster guard and lock (V13, G-6: one study holds the four VMs at a time)
 # ---------------------------------------------------------------------------
 
 def _guard_reply(containers="", listeners="", lock=""):
@@ -324,7 +324,7 @@ def test_guard_refuses_on_foreign_lock_or_meld_brain(reply, ok):
 
 
 # ---------------------------------------------------------------------------
-# V14: the E1, E2, C layout from deploy/topology.yaml (07b:207, F-5)
+# V14: the E1, E2, C layout from deploy/topology.yaml (F-5)
 # ---------------------------------------------------------------------------
 
 def _env_of(cmd: str) -> dict[str, str]:

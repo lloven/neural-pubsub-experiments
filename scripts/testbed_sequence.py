@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pre-campaign testbed sequence, one stage at a time from VM1 under tmux (08b sections 1.1 and 5, 15 section 3.5).
+"""Pre-campaign testbed sequence, one stage at a time from VM1 under tmux.
 
 Stages, in order: remote smoke, knee (rerun once at the derived Delta if it is not 2 s), kappa, baseline tuning, pilot, then the campaign (rows from ``scripts.experiment_matrix_v2 --stage`` and
 ``--tuning``). ``run`` takes ``~/5GTN-LOCK`` on all four VMs for the whole stage (refusing a lock that is not its
@@ -39,11 +39,11 @@ OPSLOG = "~/nps-v2/OPERATIONS_LOG.md"
 GATE_IMAGE = "neural-pubsub:latest"
 CENTRAL = {"b1_v2": "B1", "rr_global": "RR", "b1_continuous": "B1C"}
 
-#: 15 section 3.1 (F-11): Delta = 12 / lambda* in half seconds; a knee outside [2.4, 12] stops for a re-plan.
+#: (F-11): Delta = 12 / lambda* in half seconds; a knee outside [2.4, 12] stops for a re-plan.
 ARRIVALS_PER_EPOCH = 12.0
 KNEE_BAND = (2.4, 12.0)
 KNEE_TARGET = 6.0
-#: 08b section 5: the latency prior and the pilot re-time rule.
+#: the latency prior and the pilot re-time rule.
 SIGMA_D_PRIOR_MS = 71.4
 RUN_MIN = 14.4
 
@@ -52,10 +52,10 @@ class StageStopped(RuntimeError):
     """A run failed or failed a gate: the stage stops there (the lock is released)."""
 
 
-#: Ruling R6: overload is the point of the knee, so its G-b and G-d failures are reported, not stopping; G-d is
+#: Overload is the point of the knee, so its G-b and G-d failures are reported, not stopping; G-d is
 #: still printed loudly (idling while calls are queued is an instrument defect, not a load effect).
 REPORT_ONLY = {"knee": ("G-b ", "G-d ")}
-CORE0_WARN = 0.80  # ruling R5: core-0 mean busy share above this is an instrument warning
+CORE0_WARN = 0.80  # core-0 mean busy share above this is an instrument warning
 
 
 #: A kappa run that admits nothing is the measurement at that kappa (every request priced out), so in the kappa stage
@@ -82,7 +82,7 @@ def core0_warnings(doc) -> list[str]:
 
 def check_stage_rows(stage: str, rows, epoch_s: float) -> None:
     """Knee rows run at their own Delta (the fixed-point rerun has its own rows), as every kappa, tuning and pilot row at --epoch-s; the pilot runs at the tuned
-    posted cap, onset and CBBA parallelism (ruling R4)."""
+    posted cap, onset and CBBA parallelism."""
     if stage in ("knee", "kappa", "tuning", "pilot", "campaign", "strengthen", "rebase", "binding", "extension") and any(abs(r["delta"] - epoch_s) > 1e-9 for r in rows):
         raise SystemExit(f"{stage} rows are at Delta {sorted({r['delta'] for r in rows})} s, --epoch-s is {epoch_s}")
     if stage in ("pilot", "campaign", "scaleout", "strengthen", "rebase", "binding", "extension") and any(r[k] is None for r in rows for k in ("cap", "onset", "parallelism")):
@@ -220,7 +220,7 @@ def bench_extrapolation(tpd: float, deploy=DEPLOY) -> tuple[int, int]:
 
 def outcomes(requests, deadlines_ms, completes, t_measure: float, values=None) -> dict:
     """Requests offered in the measurement window: completion = completed successfully within the deadline over
-    offered (08 section 5); mean latency of the successful completions; the priced-out share (G-4); with
+    offered; mean latency of the successful completions; the priced-out share (G-4); with
     ``values`` (req_id -> logged value), W_delivered, the value of those completed within the deadline."""
     reqs = [r for r in requests if r["t_offered"] >= t_measure]
     lat, ok, delivered = [], 0, 0.0
@@ -241,7 +241,7 @@ def outcomes(requests, deadlines_ms, completes, t_measure: float, values=None) -
 
 
 def e1_saturated_share(records, k0: int, domain: str = "E1"):
-    """Share of measured epochs whose *domain* tick line exports zero on every block (12-PLAN S-1 ruling)."""
+    """Share of measured epochs whose *domain* tick line exports zero on every block."""
     lines = [r for r in records if r.domain == domain and r.epoch >= k0 and r.export]  # central arms export nothing: n/a
     return sum(not any(r.export.values()) for r in lines) / len(lines) if lines else None
 
@@ -343,7 +343,7 @@ def hba_consensus_epoch(recs, edges):
 
 
 def arm_overruns(recs, edges, *, k0: int) -> dict:
-    """CBBA or HBA rounds that missed their epoch bound on the measured edge tick lines (PI ruling, E-S HBA K2M7):
+    """CBBA or HBA rounds that missed their epoch bound on the measured edge tick lines:
     reported as the arm's scaling limit, with the pods those overruns rejected."""
     lines = [r for r in recs if r.domain in edges and r.epoch >= k0]
     over = [r for r in lines if r.control.get("overrun") is True]
@@ -648,9 +648,9 @@ def analyze_knee(rows, results, out=print) -> dict:
         out(f"fixed point: the knee ran at Delta {run_delta} s and gives Delta {dec['delta_s']} s")
     elif run_delta == mx_delta():
         out(f"fixed-point check: the knee ran at Delta {run_delta} s but gives {dec['delta_s']} s; rerun the knee once "
-            f"at Delta {dec['delta_s']} s (stage knee@{dec['delta_s']:g}) before anything else (ruling R2)")
+            f"at Delta {dec['delta_s']} s (stage knee@{dec['delta_s']:g}) before anything else")
     else:
-        out(f"NOT a fixed point after the rerun: ran at Delta {run_delta} s, gives {dec['delta_s']} s; orchestrator ruling")
+        out(f"NOT a fixed point after the rerun: ran at Delta {run_delta} s, gives {dec['delta_s']} s; decide by hand")
     gd = [g["run_id"] for g in gs if any(f.startswith("G-d ") for f in g["failures"])]
     if gd:
         out(f"!!! G-d (idle while calls queued, an instrument defect, not load) failed in {len(gd)} runs: {gd}")
@@ -658,7 +658,7 @@ def analyze_knee(rows, results, out=print) -> dict:
         out(f"in the band {KNEE_BAND}: keep tokens per demand {tpd}")
     else:
         dec["suggested_tpd"] = corrected_tpd(tpd, lam)
-        out(f"OUTSIDE the band {KNEE_BAND}: stop and re-plan (15 section 3.1); the predictor scaled by the "
+        out(f"OUTSIDE the band {KNEE_BAND}: stop and re-plan; the predictor scaled by the "
             f"measured knee suggests tokens per demand {dec['suggested_tpd']} for lambda* {KNEE_TARGET}")
     dep = [g for g in gs if g["arm"] == "DEP" and g["priced_out_share"] is not None]
     if dep:
@@ -815,7 +815,7 @@ def analyze_pilot(rows, results, out=print) -> dict:
             reset.append(f"DEP priced_out {dec['dep_priced_out_w0_1.3']:.3f} > 0.50 at W0 rho 1.3")
     dec["kappa_reset"] = bool(reset)
     if reset:
-        out("KAPPA RE-SET on development seeds, then repeat the pilot (ruling R3): " + "; ".join(reset))
+        out("KAPPA RE-SET on development seeds, then repeat the pilot: " + "; ".join(reset))
     lags = [{"arm": g["arm"], "load": g["row"]["rho"], "seed": g["seed"],
              "mean_lag_s": g["summary"]["G-e"]["mean_lag_ms"] / 1000} for g in gs
             if isinstance(g["summary"].get("G-e"), dict)]

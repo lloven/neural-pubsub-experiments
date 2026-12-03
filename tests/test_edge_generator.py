@@ -1,4 +1,4 @@
-"""Per-edge v2 workload generators (12-PLAN V4c, stream B): E1's on vm1 and E2's on vm2, each posting its
+"""Per-edge v2 workload generators: E1's on vm1 and E2's on vm2, each posting its
 own origin's requests of the one offered sequence to its own ingress's ``/v2/submit``; W5 events posted to the
 same endpoint ``delay_frac`` x deadline after admission. No sockets: posts are recorded, time is faked."""
 
@@ -125,7 +125,7 @@ def test_w5_posts_event_delay_frac_times_its_lead_after_admission():
 
 
 def test_admission_time_is_the_brokers_t_admit():
-    # the origin's launch time (V4c ruling 1), for posted and batched arms alike; None when rejected
+    # the origin's launch time, for posted and batched arms alike; None when rejected
     assert eg.admission_time({"status": "decided", "decision": {"route_id": "x"}, "t_admit": 104.9}) == 104.9
     assert eg.admission_time({"status": "decided", "decision": {"route_id": None}, "t_admit": None}) is None
 
@@ -155,7 +155,7 @@ def test_admitted_parents_get_their_event_and_rejected_ones_do_not():
 
 
 def test_single_template_mix_offers_that_template_only(tmp_path):
-    """V15's cqi-only run (V-5 is non-vacuous only on single-template epochs, 15 section 3.4): ``--template``
+    """V15's cqi-only run (V-5 is non-vacuous only on single-template epochs): ``--template``
     replaces the mix with one template; the default keeps the three-way mix."""
     from src.workload import edge_generator as eg
 

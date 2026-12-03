@@ -1,18 +1,18 @@
-"""Centralised arms on the v2 layout: B1-v2 and rr-global (07b V11; 15 row V11; 11b row 16; 11 G-5).
+"""Centralised arms on the v2 layout: B1-v2 and rr-global.
 
 One broker (vm1's, oracle-mode registration) holds every worker of the four
 VMs and places each stage on a VM of the stage's tier: DU stages on the
 origin edge's device, edge stages on an edge VM, cloud stages on a VM of the
 origin edge's parent cloud. The baselines run under the market arms'
-restrictions (15 section 3.3):
+restrictions:
 
 * service times are the bench's measured curves (the market's ServiceTable,
   vm -> stage key -> seconds at P*), never the declared ``processing_speed``,
-  which is not the service-time law under the endpoint backend (11b row 16);
+  which is not the service-time law under the endpoint backend;
 * capacity is C_v = P* x Delta thread-seconds (R-1), bounding the committed,
   unserved model-stage work O_v (``CommittedWork``) at admission;
 * a residency-tagged request runs its edge stages only at its origin edge (the
-  per-leaf cap, 13:73), re-checked as a blocking check; GOV0 removes both;
+  per-leaf cap), re-checked as a blocking check; GOV0 removes both;
 * the deadline rule is the market menu's: zero-queue critical path at the
   measured service times plus RTT minima of the hand-offs;
 * each pipeline takes ONE route of the market arms' menu
@@ -26,12 +26,12 @@ B1-v2 (``b1_v2``) is capacity-aware and value-blind: per menu route each stage
 goes to the route's tier VM with the earliest estimated finish, queue wait
 O_v / P* included, and the route with the earliest estimated end wins.
 rr-global (``rr_global``) cycles over the menu routes with room and, within the
-cloud pool, over its VMs. B1-continuous (``b1_continuous``, E-C only, 12-PLAN
-BINDING ruling 2) is B1-v2 with within-epoch reuse of freed capacity: it admits
+cloud pool, over its VMs. B1-continuous (``b1_continuous``, E-C only)
+is B1-v2 with within-epoch reuse of freed capacity: it admits
 against the live C_v - O_v; it measures the cost of epoch accounting itself.
 
-SL (``sl``, 15 row V10s, section 3.3) is the stage-level ablation, outside P1's
-proved region (13 I-4): each stage is bought separately at its domain's posted
+SL (``sl``, V10s) is the stage-level ablation, outside P1's
+proved region: each stage is bought separately at its domain's posted
 price for its stage type, v1's marginal bid (``market.compute_clearing_prices``)
 over the stage types of the active pipelines, demand = their stage counts plus
 the arrival's, each VM bidding service seconds / (1 - O_v / C_v); the stage goes
@@ -195,7 +195,7 @@ class CentralisedPlacer:
         edge (an append runs at its parent's edge, F-3); ``name`` is the req id the ledger events carry."""
         if name is not None:
             self.alias[pipeline_id] = name
-        if self.mode == "sl":   # stage items, outside the route menu (13 I-4)
+        if self.mode == "sl":   # stage items, outside the route menu
             self.posted = self.posted_prices(dag)
             got = self._plan(dag, request, self.candidates("edge", request))
             if isinstance(got, str):
@@ -349,7 +349,7 @@ def plan_route(plan: Mapping[str, str], dag, request, topology: Topology) -> Rou
 
 
 class CentralEpochLog:
-    """A centralised arm's decisions in the v2 epoch-log schema (12-PLAN BINDING ruling 1; gate V-9).
+    """A centralised arm's decisions in the v2 epoch-log schema (gate V-9).
 
     One line per topology domain (E1, E2, C) per epoch, so the replay's W*(F) sees the VMs, residuals and service
     times the market arms are measured on: at tick k, C_v, O_v (the placer's ledger) and C_v - O_v per VM of the
@@ -498,7 +498,7 @@ class CentralEpochLog:
                    server_t0=row.get("server_t0"),
                    server_t1=row.get("server_t1"))
         cols = (*STAGE_COLUMNS, *DISPATCH_COLUMNS)
-        if self.placer.mode == "sl":  # every SL record is labelled (15 section 3.3)
+        if self.placer.mode == "sl":  # every SL record is labelled
             cols, out = (*cols, "outside_proved_region"), {**out, "outside_proved_region": True}
         path = self.run_dir / f"stages-{d}.csv"
         new = not path.exists()

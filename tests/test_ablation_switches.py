@@ -1,4 +1,4 @@
-"""V10: one switch per ablation of 15 section 3.3, read from the section 3.3 flag names.
+"""V10: one switch per ablation, read from the arm flag names.
 
 MKT0 ``ALLOCATOR=capacity_first_fit``: prices and value test off; the origin edge's
 route if every block on it has budget, else the other edge's; atomic reserve kept.
@@ -8,7 +8,7 @@ reserve against live host budgets. LED0 ``RESERVATION_LEDGER=off``: no hold and 
 within-epoch decrement, admission against tick-k counts only. GOV0
 ``GOVERNANCE=off``: caps removed from menus, tags still drawn, would-be violations
 counted. PX0 ``PRICES=fixed``: block prices fixed at reserve for the whole run.
-F2-off is not built (PI; 15 F-8). SL (``ARM=SL``) is stream B's (V10s): recorded only.
+F2-off is not built (PI). SL (``ARM=SL``) is V10s: recorded only.
 """
 
 import copy
@@ -252,7 +252,7 @@ def test_flags_recorded_in_run_flags(tmp_path):
 
 
 def _components(flags, base):
-    """One recorded epoch (tick 1 of ``base``) replayed under ``flags``: each component of 15 section 3.3."""
+    """One recorded epoch (tick 1 of ``base``) replayed under ``flags``: each component."""
     hosts = copy.deepcopy(base)
     for h in hosts.values():
         h.flags = flags
@@ -297,7 +297,7 @@ def test_each_flag_changes_only_its_component():
 
 
 def test_f2_off_removed():
-    # The PI dropped the F2-off arm (12:103; 15 F-8): no flag, no compose variable, no switch in src.
+    # The PI dropped the F2-off arm: no flag, no compose variable, no switch in src.
     assert not any("F2" in k for k in Flags().record())
     for compose in ("docker-compose.vm.yaml", "docker-compose.vm-ablation.yaml"):
         text = (ROOT / "deploy" / compose).read_text()

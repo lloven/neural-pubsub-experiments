@@ -1,4 +1,4 @@
-"""Cross-domain information metric (12-PLAN section 13 package 2): what crosses domain boundaries at run time.
+"""Cross-domain information metric: what crosses domain boundaries at run time.
 
 Every broker writes ``traffic-<domain>.csv`` in the run directory: one row per HTTP message it sends or answers
 (request and reply), with the epoch, the sender and receiver domains, the message kind (path), the plane (control,

@@ -1,4 +1,4 @@
-"""C-S1: seed is the unit (08b section 5, 08 section 4.1). Per (arm, cell, seed)
+"""C-S1: seed is the unit. Per (arm, cell, seed)
 one summary first; contrasts pair arms on their shared seeds; effect sizes
 carry bootstrap CIs over seeds; Holm across one experiment's primary contrasts."""
 

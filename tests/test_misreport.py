@@ -1,4 +1,4 @@
-"""Agent-misreport test (12-PLAN section 13 item 5): a seeded fraction of agents inflate their reported value or report
+"""Agent-misreport test: a seeded fraction of agents inflate their reported value or report
 a tighter deadline; true and reported values are recorded per request; per arm, the gain of the misreporting agents
 is their realised utility minus their truthful counterfactual on the paired seed."""
 

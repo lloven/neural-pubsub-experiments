@@ -111,7 +111,7 @@ _METRICS = "import json,urllib.request as u;print(json.dumps(json.loads(u.urlope
 #: Which per-run gate applies to an emulated run (``scripts.testbed_sequence.gate_run``).
 GATE_SCOPE = {
     "V-1": "applies: DEP and EXA epochs replayed on the run's own nested topology",
-    "V-2": "applies: laminar and TU leaf family on every E-S epoch (15 section 3.4)",
+    "V-2": "applies: laminar and TU leaf family on every E-S epoch",
     "V-6": "applies: no over-commitment under the export",
     "G-a": "applies: sampled-sleep servers keep the real pool's per-epoch accounts",
     "G-b": "applies: realised service against the recipe (the sampler's fidelity)",

@@ -24,7 +24,7 @@ x-worker-common: &worker-common
   environment:
     # v2 worker env (V1p). Declared here because a value that reaches docker
     # compose but is not declared in the service's environment block never
-    # reaches the container (07b F-1: the v1 main compose declared none).
+    # reaches the container (the v1 main compose declared none).
     # Inert defaults: unset, every value renders the sleep backend.
     - WORKER_COMPUTE_BACKEND=${WORKER_COMPUTE_BACKEND:-sleep}
     - WORKER_INFERENCE_API=${WORKER_INFERENCE_API:-decide}
@@ -35,7 +35,7 @@ x-worker-common: &worker-common
     - WORKER_INFERENCE_TOKENS_PER_DEMAND=${WORKER_INFERENCE_TOKENS_PER_DEMAND:-256.0}
     - WORKER_INFERENCE_TIMEOUT_S=${WORKER_INFERENCE_TIMEOUT_S:-120.0}
     - WORKER_LIGHT_MS_PER_DEMAND=${WORKER_LIGHT_MS_PER_DEMAND:-100.0}
-    # The arm flags of 15 section 3.3 plus the role variables; empty = the
+    # The arm flags (src.market.ablation) plus the role variables; empty = the
     # arm's default (behaviour in V10). No epoch clock: workers hold no epoch
     # account since 50f9382, so EPOCH_S and EPOCH_T0 reach only the broker
     # and the inference server (V14).
@@ -112,7 +112,7 @@ services:
       - FEDERATION_INTERVAL_S=${FEDERATION_INTERVAL_S:-10}
       - RESULT_FILE=${RESULT_FILE:-}
       # Epoch clock (one EPOCH_T0 per run, set by the runner) and the arm flags
-      # of 15 section 3.3 plus the role variables; empty = the arm's default
+      # of src.market.ablation plus the role variables; empty = the arm's default
       # (behaviour in V10).
       - EPOCH_S=${EPOCH_S:-2.0}
       - EPOCH_T0=${EPOCH_T0:-0.0}

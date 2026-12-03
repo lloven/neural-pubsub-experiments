@@ -383,7 +383,7 @@ OVER = {"arm": "hormone", "overrun": True, "round": "h", "missing": ["E2"], "rej
 
 
 def test_an_overrun_round_counts_as_exercised_and_is_reported():
-    """PI ruling (E-S HBA K2M7 Delta 2): HBA stays Algorithm 2; a round that overran its epoch is its measured scaling
+    """HBA stays Algorithm 2; a round that overran its epoch is its measured scaling
     limit, so a line that logged the overrun is exercised (not vacuous), and the run reports the overrun share and
     the pods it rejected. A line with neither counter nor overrun is still idle."""
     row = {"admitted": 5, "offered": 9, "epochs": 30, "k0": 5}

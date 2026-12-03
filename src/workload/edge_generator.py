@@ -1,4 +1,4 @@
-"""Per-edge v2 workload generator (12-PLAN V4c; 15 section 1): one per edge site, E1's on vm1, E2's on vm2.
+"""Per-edge v2 workload generator: one per edge site, E1's on vm1, E2's on vm2.
 
 Both generators compute the same offered sequence (``schedules.offered_sequence``, a pure function of the
 configuration and the seeds, so its hash is one value across generators and arms, V-9) and each posts the
@@ -8,7 +8,7 @@ origin shares (0.55 / 0.45, W4's shift) are applied inside the sequence, so they
 W5 (M-4): an admitted parent's revoke or append is posted to the same endpoint (``{"req_id", "event"}``)
 ``delay_frac`` x its lead (``DynamicEvent.lead_s``, inside the pipeline's lifetime) after admission. Every submit carries ``"wait": true``: a batched arm (EXA, CBBA,
 HBA) then replies when tick k + 1 decides the request (a posted arm decides at arrival and ignores it), and every
-reply carries ``t_admit``, the origin's launch time, which anchors the event (V4c ruling 1). An event for a
+reply carries ``t_admit``, the origin's launch time, which anchors the event. An event for a
 request that was not admitted reaches the broker as ``not_running`` and is logged.
 """
 

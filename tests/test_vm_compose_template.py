@@ -80,7 +80,7 @@ def test_shared_flags_in_entrypoint(compose_config):
 
 
 # ---------------------------------------------------------------------------
-# Ports (15 section 1, F-14): the inter-VM firewall passes 8080-8092 only.
+# Ports (F-14): the inter-VM firewall passes 8080-8092 only.
 # Broker 8080, workers 8081..8080 + N_w (N_w <= 11), tc agent 8092, the
 # inference server on loopback.
 # ---------------------------------------------------------------------------

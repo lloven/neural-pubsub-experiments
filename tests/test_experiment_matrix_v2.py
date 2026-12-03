@@ -1,4 +1,4 @@
-"""The v2 campaign as data (V15; 15 sections 3.1-3.5, 08b sections 2, 5, 6, 12-PLAN section 12 rulings):
+"""The v2 campaign as data (V15):
 one row per run, seed roles disjoint, the right-sized arithmetic reproduced."""
 
 from __future__ import annotations
@@ -25,15 +25,15 @@ def test_right_sized_counts_and_hours_match_plan():
     for r in rows:
         if r["venue"] == "testbed":
             per[r["experiment"]] = per.get(r["experiment"], 0) + 1
-    # 08b section 6 with E-A at two deadline levels (12-PLAN ruling 2): 150 -> 300; E-C gains B1-continuous's 20
-    # (12-PLAN BINDING ruling 2): 60 -> 80
-    # E-M (12-PLAN section 13 item 5): six arms x two misreport modes x five seeds = 60
+    # with E-A at two deadline levels: 150 -> 300; E-C gains B1-continuous's 20
+    #: 60 -> 80
+    # E-M: six arms x two misreport modes x five seeds = 60
     # E-F gains a fault-free control at rho 0.72 (three arms x five seeds): 30 -> 45
     assert per == {"E-A": 300, "E-G": 24, "E-B": 30, "E-C": 80, "E-D": 84, "E-E": 30, "E-F": 45, "E-M": 60}
     s = mx.summary(rows)
     assert (s["testbed_runs"], s["with_reserve"]) == (653, 719)
     assert s["run_hours"] == pytest.approx(172.56, abs=0.05)
-    # fixed costs 9.7 h + 2.12 h: the pilot is 18 full runs (orchestrator ruling R1), not 9
+    # fixed costs 9.7 h + 2.12 h: the pilot is 18 full runs, not 9
     assert s["fixed_hours"] == pytest.approx(13.01, abs=0.005)  # tuning: 34 short runs (CBBA grid to 128, cap to 40)
     assert s["total_hours"] == pytest.approx(185.6, abs=0.05)
     assert (s["without_hba"]["with_reserve"], round(s["without_hba"]["total_hours"], 1)) == (686, 177.7)
@@ -114,7 +114,7 @@ def test_hba_in_the_scale_out_and_no_e_h(variant):
 
 @pytest.mark.parametrize("variant", VARIANTS)
 def test_b1_continuous_only_in_e_c(variant):
-    """B1-continuous (12-PLAN BINDING ruling 2): E-C only, at E-C's two loads, on the evaluation seeds; its rows count
+    """B1-continuous: E-C only, at E-C's two loads, on the evaluation seeds; its rows count
     in the budget (right-sized 558 -> 578 runs, 636 with reserve, 162.3 h; E-M then adds 60: 638, 702, 178.2 h)."""
     rows = mx.build(variant)
     b1c = [r for r in rows if r["arm"] == "B1C"]
@@ -124,12 +124,12 @@ def test_b1_continuous_only_in_e_c(variant):
         assert len(b1c) == 20 and {r["rho"] for r in b1c} == {0.8, 1.3}
     if variant == "right-sized":
         s = mx.summary(rows)
-        assert (s["testbed_runs"], s["with_reserve"], round(s["total_hours"], 1)) == (653, 719, 185.6)  # pilot ruling R1; tuning 34 runs; E-F control 15
+        assert (s["testbed_runs"], s["with_reserve"], round(s["total_hours"], 1)) == (653, 719, 185.6)  # tuning 34 runs; E-F control 15
 
 
 @pytest.mark.parametrize("variant", ("right-sized", "full"))
 def test_scale_out_rows_cross_delta_with_nested_shapes(variant):
-    """E-S (O1, 12-PLAN section 13 item 4): every arm (HBA included) x workload x nested shape (K clouds, M edges
+    """E-S (O1): every arm (HBA included) x workload x nested shape (K clouds, M edges
     each, K (M + 1) brokers, up to 16) x Delta in {1, 2, 4} s, {2, 4} s at 16 brokers, five seeds, local; the testbed
     rows keep Delta 2 s."""
     rows = mx.build(variant)

@@ -1,4 +1,4 @@
-"""G-e (12-PLAN, last bullet): the inference server's idle thread-time while a stage bound for its VM is ready at its
+"""G-e: the inference server's idle thread-time while a stage bound for its VM is ready at its
 broker but not yet sent (dispatch lag), per VM and epoch, as a share of P* x Delta; the arm's mean dispatch lag per
 stage; and the campaign's cross-arm rule (a baseline's mean lag at most twice the market arms' at the same load
 and seed)."""

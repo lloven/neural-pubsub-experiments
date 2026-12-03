@@ -1,7 +1,7 @@
-"""The v2 domain broker service (07b V4, V4b): v1 worker wire protocol, Export push, staleness, /rtt.
+"""The v2 domain broker service: v1 worker wire protocol, Export push, staleness, /rtt.
 
-C-S5 (07b:203; V13 ruling 4): the broker serves its RttTable read-only on ``GET /rtt``;
-stream B's run-time WAN check reads min_k (what admission uses), the EWMA and the
+C-S5: the broker serves its RttTable read-only on ``GET /rtt``;
+run-time WAN check reads min_k (what admission uses), the EWMA and the
 probe count per peer, and compares them with the shaped delay table.
 """
 
@@ -370,7 +370,7 @@ def test_stage_row_splits_server_service_from_queue():
 # ------------------------------------------------------------------ V4c item 5: the real-time run() loop
 
 
-@pytest.mark.slow  # real time: a loaded machine can make any broker skip (12-PLAN ruling 2, after 52d8e76)
+@pytest.mark.slow  # real time: a loaded machine can make any broker skip
 def test_run_loop_ticks_on_the_shared_epoch_clock(tmp_path):
     """Three served loops on one EPOCH_T0 (real time, Delta = 0.2 s, ~1.4 s wall): every tick line's epoch is the
     shared clock's index at its tick time. A tick that overruns skips the epochs it missed instead of ticking
@@ -493,7 +493,7 @@ def test_decision_spanning_a_tick_is_logged_in_its_tag_epoch(tmp_path):
     assert [a.req_id for a in lines[0].arrivals] == ["r1"]
 
 
-# ------------------------------------------------------------------ 12-PLAN ruling 1: overrun ticks skip epochs
+# ------------------------------------------------------------------ overrun ticks skip epochs
 
 
 def _wait_submit(fed, req):
@@ -663,7 +663,7 @@ def test_decision_arriving_during_a_tick_is_logged_once_in_its_tag_epoch(tmp_pat
 
 
 def test_recipe_sets_are_the_templates_the_run_offers(tmp_path):
-    """12-PLAN V15 ruling 1: a block's recipe set is the run's offered templates (plus pending fragments), so a
+    """a block's recipe set is the run's offered templates (plus pending fragments), so a
     cqi-only run exports single-recipe blocks; the default offers every template."""
     async def go(run_dir, **kw):
         fed = Fed(run_dir, workers=(), **kw)
@@ -705,7 +705,7 @@ def test_v5_holds_on_a_cqi_only_run(tmp_path):
 
 
 def test_du_device_stages_write_stage_rows(tmp_path):
-    """12-PLAN V15 ruling 3: the origin's DU stages (device executor, off-market) write stage rows like every stage,
+    """the origin's DU stages (device executor, off-market) write stage rows like every stage,
     so V-7's device clause is checkable from the logs."""
     import csv
 
@@ -738,7 +738,7 @@ ROOT_MODELS = __import__("pathlib").Path(__file__).resolve().parents[1] / "deplo
 
 
 def test_stage_rows_carry_the_dispatch_columns(tmp_path):
-    """12-PLAN G-e: every v2 stage row carries t_ready (admission, or the last predecessor's done time, wherever on
+    """every v2 stage row carries t_ready (admission, or the last predecessor's done time, wherever on
     the route that predecessor ran), t_send (just before POST /execute) and the server's booked interval from the
     worker's result, after STAGE_COLUMNS (b1_v2.DISPATCH_COLUMNS)."""
     import csv
@@ -1001,7 +1001,7 @@ def test_edge_agents_send_a_round_to_every_other_agent_at_once():
 
 @pytest.mark.parametrize("allocator,arm,key", [("hormone", "hormone", "h"), ("cbba", "cbba", "p1/outcome")])
 def test_a_timed_out_round_is_logged_as_an_overrun(allocator, arm, key):
-    """PI ruling (E-S HBA K2M7 Delta 2): a round that misses its epoch bound is HBA's (or CBBA's) measured scaling
+    """a round that misses its epoch bound is HBA's (or CBBA's) measured scaling
     limit, so the tick line records it (which round, who was missing, the pods it rejected); control {} stays
     'never attempted'."""
 

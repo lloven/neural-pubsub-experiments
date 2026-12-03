@@ -1,12 +1,12 @@
-"""The CBBA baseline (07b V12; 15 section 3.3): consensus-based bundle auction over route items.
+"""The CBBA baseline: consensus-based bundle auction over route items.
 
 Source. Renau, Ullah and Hart, "Distributed Resource Selection for Self-Organising Cloud-Edge
 Systems", IEEE NCA 2025, pp. 43-50, doi 10.1109/NCA67271.2025.00020 (code: Zenodo
 10.5281/zenodo.16681840), adapt the Consensus-Based Bundle Algorithm of Choi, Brunet and How,
 IEEE T-RO 25(4):912-926, 2009, doi 10.1109/TRO.2009.2022423, to resource selection: each
 provider is an agent bidding on independent tasks, with all-to-all communication. Here the agents
-are the edge brokers and the tasks are the epoch's requests; each request is ONE route slice
-(13 B-1), so the tasks are independent and CBBA applies unchanged.
+are the edge brokers and the tasks are the epoch's requests; each request is ONE route slice,
+so the tasks are independent and CBBA applies unchanged.
 
 Bundle phase (Choi et al.): an agent adds, while it can, the task j maximising c_ij(b_i) among
 those with c_ij > y_ij (it outbids the current winning bid); y_ij := c_ij, z_ij := i. Consensus:
@@ -147,7 +147,7 @@ class CbbaAllocator:
         self.last: CbbaResult | None = None
 
     def menu(self, view: EpochView, request) -> list[Route]:
-        if _is_fragment(request):  # an append: its one route, caps and switches do not change it (V12 ruling 4)
+        if _is_fragment(request):  # an append: its one route, caps and switches do not change it
             return view.menu(request, [request.route])
         return view.menu(request, admissible_routes(request, self.topology, gov0=self.gov0, fed0=self.fed0))
 

@@ -1,4 +1,4 @@
-"""V3: per-epoch export in thread-seconds with the F2 split (16 section 2 items 2-3).
+"""V3: per-epoch export in thread-seconds with the F2 split.
 
 Capacity per VM is C_v = P* x Delta; O_v is the mean service time of every
 not-yet-completed model stage at v of every admitted, unreleased pipeline.
@@ -160,7 +160,7 @@ def test_cloud_count_exact_without_fragments():
 
 
 def test_cloud_count_time_budget_returns_certified_count_with_flag():
-    """12-PLAN V4 ruling: search up to a time budget, return the largest certified count, flag exact/fallback."""
+    """search up to a time budget, return the largest certified count, flag exact/fallback."""
     table, rec = _cloud_case()
     res = {"vm3": 2.0, "vm4": 1.7}
     n, exact = export.cloud_count_flagged(res, rec, table, time_budget_s=None)

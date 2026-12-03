@@ -4,11 +4,11 @@ Tiers: DU stages run off-market on the origin device ("local"); CU and
 near-RT-RIC stages run at an edge site; non-RT-RIC and SMO stages run in the
 cloud domain. In the edge and cloud tiers every stage type except
 ``data_collect`` is a model stage (calls the inference server); ``data_collect``
-is a light stage and loads no server (15 N-4).
+is a light stage and loads no server.
 
 A recipe at a tier is the multiset of its model stage types. Its capacity in
 thread-seconds is ``recipe_seconds(recipe, service_s)`` with the measured
-per-stage-type service times (12-PLAN R-1); no seconds live in this module.
+per-stage-type service times; no seconds live in this module.
 """
 
 from __future__ import annotations
@@ -134,7 +134,7 @@ class RouteRequest:
 
 @dataclass(frozen=True)
 class Route:
-    """One route slice, bought as ONE item covering every block on it (13 B-1).
+    """One route slice, bought as ONE item covering every block on it.
 
     kind: "cb" cloud-bound, "eo" edge-only, "frag" a mid-run append's leaf.
     """
@@ -166,7 +166,7 @@ def _fragment_route(request, parent: Route) -> Route:
 
 
 def violates_cap(request, route: Route) -> bool:
-    """The residency cap: a sovereign request runs only through its origin edge (13:73)."""
+    """The residency cap: a sovereign request runs only through its origin edge."""
     return bool(request.sovereign) and route.edge != request.origin
 
 

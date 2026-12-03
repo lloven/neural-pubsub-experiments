@@ -126,9 +126,9 @@ class TestBackendSeam:
 
 
 class TestWorkerCapacity:
-    """The VM's inference server limiter is authoritative (per-VM ruling):
+    """The VM's inference server limiter is authoritative:
     the worker forwards model stages with no per-worker slot cap and no
-    per-worker epoch account (work conservation, planning/16 section 2.1)."""
+    per-worker epoch account (work conservation)."""
 
     def test_worker_has_no_per_worker_limiter(self):
         w = _worker()

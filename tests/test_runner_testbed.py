@@ -128,7 +128,7 @@ for r in (mx.build_stage('knee')[0], mx.build_stage('pilot')[0]):
     subprocess.run([sys.executable, "-c", code], cwd=ROOT, check=True, capture_output=True, text=True)
 
 
-# ------------------------------------------------------------------ ruling R4: tuned values; R5: core 0
+# ------------------------------------------------------------------ tuned values; core 0
 
 
 def test_rows_carrying_tuned_values_reach_the_brokers(monkeypatch):
@@ -164,7 +164,7 @@ def test_matrix_cli_takes_tuned_values(tmp_path, monkeypatch):
 
 
 def test_every_non_inference_container_and_the_tc_agent_run_on_core_0(tmp_path, monkeypatch):
-    """Ruling R5: brokers, workers, generators and the tc agent on the control core, the same for every arm."""
+    """Brokers, workers, generators and the tc agent on the control core, the same for every arm."""
     import yaml
     services = yaml.safe_load((m.DEPLOY_DIR / "docker-compose.vm.yaml").read_text())["services"]
     for name, svc in services.items():

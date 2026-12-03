@@ -1,4 +1,4 @@
-"""Sovereignty caps in the centralised arms (11 G-5; 15 section 1 "Sovereignty"; 13:73).
+"""Sovereignty caps in the centralised arms.
 
 A residency-tagged request runs its edge stages only at its origin edge; the cap
 blocks in B1-v2 and rr-global as in every market arm, and GOV0 removes it.

@@ -1,4 +1,4 @@
-"""E-F worker-failure factorial re-specified after BUG-003 (C-S2; 15 section 3.1):
+"""E-F worker-failure factorial re-specified after BUG-003 (C-S2):
 kill a quarter or a half of every VM's N_w workers at measurement second 300,
 rho 0.72; every kill is verified after it fired, by Docker's RestartCount and
 container state, and the verified count must equal the planned count."""

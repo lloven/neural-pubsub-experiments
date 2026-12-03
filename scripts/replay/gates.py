@@ -1,11 +1,11 @@
-"""Run-level validity gates beside the replay's per-epoch V-1, V-2 and V-6 (15 section 3.4).
+"""Run-level validity gates beside the replay's per-epoch V-1, V-2 and V-6.
 
 V-5: zero exposure loss (W*(F) - W*(P)) on every epoch whose arrivals are one template with no fragment and
 whose blocks carry one recipe each; vacuous otherwise. V-7 (per stage class): every DU stage reports ``device``,
 every ``data_collect`` stage ``light``, every model stage ``endpoint`` with the sha256 that models.yaml pins
 for its stage type. The image digest and the in-image preflight parts of V-7 are deployment checks, not here.
 
-R-1 (planning/16 section 2 item 5), replacing V-8, one check per assumption,
+R-1, replacing V-8, one check per assumption,
 per epoch and VM, on the inference servers' ``/metrics`` (``inference-metrics.json``) and the logs:
 
 - G-a (A0): busy thread-seconds at most P*_v Delta, concurrency at most P*_v, and the pool sized to C_v / Delta.
@@ -20,7 +20,7 @@ per epoch and VM, on the inference servers' ``/metrics`` (``inference-metrics.js
 - ``recipe_fit``: every recipe at most P*_v Delta and every model stage at most Delta on each VM of its block
   (``test_every_admissible_recipe_fits_one_epoch``; a failure replaces 11b's bench stop condition).
 
-R-5 (11b row 5; 12-PLAN V15 ruling 4): the share of a run's EXA clearings (one per epoch without EXA-I's interval
+R-5: the share of a run's EXA clearings (one per epoch without EXA-I's interval
 I) with at least one over-bid block (more bids whose menu holds the block than its count) and the cell-validity
 flag at a 10% floor (``r5_cell`` pools a cell's runs); V-3, the misreport certificate (largest gain from scaling an
 agent's reported values, all at once or one request at a time, under VCG, zero within tolerance), on seeded EXA
@@ -54,7 +54,7 @@ TOL = 1e-6
 
 def v5(run_dir, results) -> dict:
     """``results``: the replay's EpochResults of the run. V-5 applies to an epoch whose arrivals are one template
-    with no fragment and whose every logged block has one recipe (15 section 3.4); single-template epochs whose
+    with no fragment and whose every logged block has one recipe; single-template epochs whose
     blocks carry more recipes (the export packs every template's recipes) are reported, not gated."""
     arrivals: dict[int, list] = {}
     one_recipe: dict[int, bool] = {}

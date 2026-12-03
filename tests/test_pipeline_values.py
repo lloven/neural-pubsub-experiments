@@ -100,7 +100,7 @@ def test_deadline_is_twice_min_route_critical_path():
 
 
 def test_relaxed_deadline_adds_two_epochs():
-    """E-A deadline factor (12-PLAN ruling 2): relaxed = M-3's 2 x critical path + 2 Delta, a workload property
+    """E-A deadline factor: relaxed = M-3's 2 x critical path + 2 Delta, a workload property
     shared by every arm; tight is M-3 unchanged. Only deadlines move: the rest of the sequence is identical."""
     from pathlib import Path
 

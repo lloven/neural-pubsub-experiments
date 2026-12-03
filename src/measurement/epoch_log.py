@@ -1,4 +1,4 @@
-"""Epoch log (07b:163): one JSONL line per (broker, epoch), each carrying its epoch index.
+"""Epoch log: one JSONL line per (broker, epoch), each carrying its epoch index.
 
 Lines live under ``<run_dir>/epochs-<domain>.jsonl``. A record holds what the
 replay (V8) needs to rebuild W*(F), W*(P) and the posted welfare of the epoch:
@@ -12,7 +12,7 @@ time and VCG payments per agent (Decision.vcg_payment stays None there, so a
 multi-request agent is never misattributed); its arrivals carry both the
 original and the remaining deadline.
 
-Rulings after V8: every decision logs ``price_age_ms`` (the age of the
+Every decision logs ``price_age_ms`` (the age of the
 snapshot prices it used); an arrival that buys a fragment logs its explicit
 stage list, so the replay rebuilds the fragment recipe. The run manifest
 (``<run_dir>/manifest.json``) records ``tokens_per_demand`` and each service
@@ -126,7 +126,7 @@ class EpochRecord:
     releases: list[dict] = field(default_factory=list)
     loadavg: tuple[float, ...] = ()
     weights: tuple[float, ...] = ()                                   # F2 split weights (logged tie rule)
-    # EXA clearer line only (V6 rulings): None on host lines and on older logs.
+    # EXA clearer line only: None on host lines and on older logs.
     integral: Optional[bool] = None                                   # False = fractional LP vertex, milp decided
     solver: Optional[str] = None                                      # "linprog" or "milp"
     ready: Optional[list[str]] = None                                 # domains whose export arrived in the wait cap
@@ -136,15 +136,15 @@ class EpochRecord:
     # which FED0 ingresses price C at and PX0 holds for the whole run. Empty on older logs.
     flags: dict[str, str] = field(default_factory=dict)
     reserve_prices: dict[Block, float] = field(default_factory=dict)
-    # SL (V10s ruling 3): the host's posted price per stage type; every SL line is outside the proved region.
+    # SL: the host's posted price per stage type; every SL line is outside the proved region.
     stage_type_posted_price: dict[str, float] = field(default_factory=dict)
     outside_proved_region: Optional[bool] = None
     # Batched baselines (CBBA, HBA) on an edge line: the epoch's control-plane cost (control_ms, messages, ...).
     control: dict = field(default_factory=dict)
-    # 12-PLAN ruling 1: the epochs skipped just before this tick (an overrun tick's missed epochs). Empty on older logs.
+    # the epochs skipped just before this tick (an overrun tick's missed epochs). Empty on older logs.
     skipped_epochs: list[int] = field(default_factory=list)
     stale_peers: list[str] = field(default_factory=list)  # peers (central arms: VMs) excluded as stale this epoch
-    # G-c (planning/16 section 2 item 5): every change to the host's ledger O_v since the previous tick, in order,
+    # G-c: every change to the host's ledger O_v since the previous tick, in order,
     # each with its host-clock time: commit (stage id -> [vm, mean seconds]), complete, revoke, uncommit, release.
     ledger: list[dict] = field(default_factory=list)
     # EXA-I (exa line only): the sub clearing's index j (start(k) + j x I), 0 for the tick clearing; None on host
@@ -214,7 +214,7 @@ def read_run(run_dir) -> list[EpochRecord]:
 def export_message(domain: str, epoch: int, t_sent: float, counts: Mapping[Block, int],
                    prices: Mapping[Block, float], rtt_min_ms: Mapping[str, float],
                    reserve: Mapping[Block, float] = {}) -> dict:
-    """The /v2/export body (07b:87), tagged with the epoch index; ``reserve`` is each block's reserve price (FED0).
+    """The /v2/export body, tagged with the epoch index; ``reserve`` is each block's reserve price (FED0).
     It carries only what a receiver reads; ``full`` and the RTT EWMA stay in the sender's epoch log."""
     return {"domain_id": domain, "epoch": epoch, "t_sent": t_sent,
             "blocks": {block_id(b): {"count": n, "price": prices.get(b), "reserve": reserve.get(b)}

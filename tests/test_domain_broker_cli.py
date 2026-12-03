@@ -91,7 +91,7 @@ def test_main_serves_the_app_with_uvicorn(tmp_path, monkeypatch):
 
 
 def test_address_may_carry_a_port_for_brokers_sharing_one_host(tmp_path):
-    """The laptop smoke runs three brokers on 127.0.0.1, one port each (12-PLAN V4c next, stream B)."""
+    """The laptop smoke runs three brokers on 127.0.0.1, one port each."""
     d = _deploy(tmp_path)
     argv = _argv(d, domain="E2") + ["--address", "vm1=127.0.0.1:8080", "vm2=127.0.0.1:8081", "vm3=127.0.0.1:8082"]
     cfg, _, _ = db.config_from_args(argv, {"EPOCH_T0": "0"})
@@ -100,7 +100,7 @@ def test_address_may_carry_a_port_for_brokers_sharing_one_host(tmp_path):
 
 
 def test_cbba_and_hba_knobs_from_the_env(tmp_path):
-    """V4c ruling (5): the runner's HBA seed and CBBA knobs reach every broker through the env."""
+    """the runner's HBA seed and CBBA knobs reach every broker through the env."""
     from src.market.cbba import DEFAULT_MAX_ROUNDS
     d = _deploy(tmp_path)
     cfg, _, _ = db.config_from_args(_argv(d), ENV)
@@ -111,7 +111,7 @@ def test_cbba_and_hba_knobs_from_the_env(tmp_path):
 
 
 def test_offered_templates_from_the_cli_or_the_env(tmp_path):
-    """V-5 (12-PLAN V15 ruling 1): the broker packs only the templates the run offers."""
+    """V-5: the broker packs only the templates the run offers."""
     d = _deploy(tmp_path)
     cfg, _, _ = db.config_from_args(_argv(d), ENV)
     assert cfg.templates == tuple(TEMPLATES)  # default: every template
@@ -124,7 +124,7 @@ def test_offered_templates_from_the_cli_or_the_env(tmp_path):
 
 
 def test_posted_cap_and_onset_from_the_cli_or_the_env(tmp_path):
-    """The posted arm's price cap g_max and congestion onset (12-PLAN V5 ruling 2: tuned on tuning seeds)."""
+    """The posted arm's price cap g_max and congestion onset (tuned on tuning seeds)."""
     from src.market.pricing import DEFAULT_MAX_FACTOR
 
     d = _deploy(tmp_path)

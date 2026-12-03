@@ -1,4 +1,4 @@
-"""Offered workload for the v2 market (V7; 11 G-1, 15 M-3, M-4, M-9).
+"""Offered workload for the v2 market (V7).
 
 The offered sequence is a pure function of the configuration and the seeds:
 nothing an arm does feeds back into it, so every arm sees the same requests
@@ -12,7 +12,7 @@ used (exponentials by inversion), whose stream numpy keeps stable.
 
 Service times are never hard-coded: deadlines read an injected table
 ``service_s(domain, stage) -> seconds`` of unloaded service times (the bench
-fills it; per the 12-PLAN ruling it is ŝ of the stage's model at the stage's
+fills it; it is ŝ of the stage's model at the stage's
 own size), and ``rtt_min_s[frozenset({a, b})]`` for the RTT minima.
 """
 
@@ -120,7 +120,7 @@ def arrival_times(rate, duration_s: float, rng: np.random.Generator) -> list[flo
 
 def workload(name: str, lam_star: float, *, rho: float = 1.0, f: float = 0.0, warmup_s: float = 0.0,
              measurement_s: float = 600.0, template: str | None = None, origins=None) -> dict:
-    """08b section 1.2 workloads; times are measurement seconds (shifted by ``warmup_s``), each change at its share
+    """workloads; times are measurement seconds (shifted by ``warmup_s``), each change at its share
     of the measured window ``measurement_s`` (W1 at its thirds, W2's mix and W4's origins at its middle: 200, 400
     and 300 s of the full 600 s window), so a short run (E-S, 300 s) holds the change too. ``template`` replaces
     the mix by that one template (E-D's single-template cells, where V-5 is exercised). ``origins`` (the emulated
@@ -176,7 +176,7 @@ def _pick(shares: Mapping[str, float], u: float) -> str:
 
 
 def market_demand(dag) -> float:
-    """a_tau^market: model-stage demand in the edge and cloud tiers (K-1, 15 N-4)."""
+    """a_tau^market: model-stage demand in the edge and cloud tiers (K-1)."""
     return sum(
         dag.get_stage(s).computational_demand
         for tier in ("edge", "cloud")
@@ -221,7 +221,7 @@ def deadline_s(request, topology, service_s: ServiceTable, rtt_min_s: Mapping) -
     )
 
 
-#: E-A deadline factor (12-PLAN ruling 2), in epochs added to M-3: relaxed leaves room for one batch wait.
+#: E-A deadline factor, in epochs added to M-3: relaxed leaves room for one batch wait.
 DEADLINE_SLACK_EPOCHS = {"tight": 0, "relaxed": 2}
 
 
@@ -353,7 +353,7 @@ def offered_sequence(
     return out
 
 
-#: Agent misreport (12-PLAN section 13 item 5): "value" inflates the reported value by the factor, "urgency" reports
+#: Agent misreport: "value" inflates the reported value by the factor, "urgency" reports
 #: the deadline times the factor (a tighter one); "none" is the truthful counterfactual with the same agents marked.
 MISREPORT_FACTORS = {"none": 1.0, "value": 1.5, "urgency": 0.75}
 

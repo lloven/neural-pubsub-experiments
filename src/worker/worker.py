@@ -305,7 +305,7 @@ class StageAssignmentModel(BaseModel):
     input_data: bytes = b""
     metadata: dict = {}
     result_url: str = ""  # Sharded-oracle: dispatcher's URL for result callback
-    # v2 direct data plane (12-PLAN section 13 package 1): the committed route plan, the predecessors this message
+    # v2 direct data plane: the committed route plan, the predecessors this message
     # delivers (stage id -> done time) and the sender's send time
     route_plan: Optional[dict] = None
     t_done_in: dict[str, float] = {}
@@ -678,7 +678,7 @@ class Worker:
         return result
 
     # ------------------------------------------------------------------
-    # Direct data plane (12-PLAN section 13 package 1)
+    # Direct data plane
     # ------------------------------------------------------------------
 
     def accept_direct(self, a: StageAssignmentModel) -> dict:
@@ -736,7 +736,7 @@ class Worker:
     async def _forward(self, plan: dict, sid: str, t_done: float, sent: Optional[list] = None) -> Optional[str]:
         """POST the stage's output to every successor's reserved worker; the first failure, or None. ``sent``
         collects each delivered hand-off's measured size (``traffic.measure`` of request and reply), which the
-        stage report carries to the host broker's traffic log (12-PLAN section 13 package 2)."""
+        stage report carries to the host broker's traffic log."""
         from src.measurement.traffic import measure
 
         succ = [y for x, y in plan["edges"] if x == sid and y in plan["stages"]]

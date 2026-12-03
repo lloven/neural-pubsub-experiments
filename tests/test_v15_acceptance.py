@@ -1,4 +1,4 @@
-"""V15: the acceptance runs deferred from V5 (12-PLAN V5 ruling 4; 07b:141-143) and the replay LP cross-check.
+"""V15: the acceptance runs deferred from V5 and the replay LP cross-check.
 
 * 1,000 seeded requests through the in-process federation E1, E2, C: each decided once, every reject carries a
   reason, every decision carries route_id, price_paid, reject_reason and peer_export_age_ms (edge = the route

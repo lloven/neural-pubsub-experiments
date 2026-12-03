@@ -1,4 +1,4 @@
-"""V12: the CBBA baseline (07b V12; 15 section 3.3). Renau, Ullah and Hart (IEEE NCA 2025,
+"""V12: the CBBA baseline. Renau, Ullah and Hart (IEEE NCA 2025,
 doi 10.1109/NCA67271.2025.00020) adapt CBBA (Choi, Brunet and How, IEEE T-RO 25(4), 2009,
 doi 10.1109/TRO.2009.2022423) to resource selection: providers bid on independent tasks, all-to-all
 consensus. Here the agents are the edge brokers, the tasks the epoch's requests (each one route slice),
@@ -165,7 +165,7 @@ def test_score_function_diminishing_marginal_gain():
     assert alloc.score(view, "E1", (offered("y"),), r) < alloc.score(view, "E1", (), r)
 
 
-test_score_has_diminishing_marginal_gains = test_score_function_diminishing_marginal_gain  # 07b:197 name
+test_score_has_diminishing_marginal_gains = test_score_function_diminishing_marginal_gain  # name
 
 
 def test_respects_sovereignty_caps_and_capacity():
@@ -281,7 +281,7 @@ def test_distributed_consensus_equals_central():
                                                                   central.converged), a
 
 
-# ------------------------------------------------------------ appends (V12 ruling 4: one-route fragment menus)
+# ------------------------------------------------------------ appends (one-route fragment menus)
 
 
 def test_fragment_task_bids_on_its_one_route_menu():

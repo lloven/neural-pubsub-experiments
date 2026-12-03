@@ -270,13 +270,13 @@ def test_exa_prices_and_record():
     won = [x for x in out.decisions if x.route_id]
     assert won and out.integral and out.solver == "linprog"
     assert set(out.prices) == {b for h in hosts.values() for b in h.counts}
-    # VCG is per agent (ruling V6 (1)): the per-request fields stay empty, the record carries agent payments.
+    # VCG is per agent: the per-request fields stay empty, the record carries agent payments.
     assert all(x.price_paid is None and x.vcg_payment is None for x in out.decisions)
     assert set(out.payments) == {x.req_id for x in won}  # offered() sets agent_id = req_id
     rec = out.record("t", clock.t)
     assert rec.domain == "exa" and rec.epoch == 1 and rec.prices == out.prices and len(rec.decisions) == 4
     assert rec.vcg_payments == out.payments
-    # Schema ruling V6 (3): solver, integrality, ready domains and the clearing time on the exa line.
+    # Solver, integrality, ready domains and the clearing time on the exa line.
     assert rec.integral is True and rec.solver == "linprog" and rec.ready == ["C", "E1", "E2"]
     assert rec.t_clear == out.t_clear
 

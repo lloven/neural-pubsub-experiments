@@ -1,4 +1,4 @@
-"""Cross-domain information metric (12-PLAN section 13 package 2): what each arm sends across domain boundaries.
+"""Cross-domain information metric: what each arm sends across domain boundaries.
 
 Every broker writes ``<run_dir>/traffic-<domain>.csv``, one row per HTTP message (``COLUMNS``), measured on the
 wire at run time:

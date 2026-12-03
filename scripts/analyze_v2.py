@@ -1,4 +1,4 @@
-"""Seed-as-unit analysis for the v2 campaign (C-S1; 08b section 5, 08 section 4.1).
+"""Seed-as-unit analysis for the v2 campaign (C-S1).
 
 The run (arm, cell, seed) is the unit, never the request: every run is first
 reduced to one summary (its mean, or a quantile, of a metric), and arms are
@@ -87,7 +87,7 @@ def holm(pvals: Mapping[str, float]) -> dict[str, float]:
     return out
 
 
-# ------------------------------------------------------------------ agent misreport (12-PLAN section 13 item 5)
+# ------------------------------------------------------------------ agent misreport
 
 
 def request_outcomes(run_dir) -> list[dict]:
@@ -158,7 +158,7 @@ def misreport_gain(rows: Iterable[Mapping], n_boot: int = 5000, seed: int = 0) -
     return out
 
 
-# ------------------------------------------------------------------ cross-domain information (12-PLAN section 13 item 2)
+# ------------------------------------------------------------------ cross-domain information
 
 #: The consensus round count each batched baseline logs per epoch (``EpochRecord.control``): CBBA's rounds
 #: (``CbbaClearing.rounds``), HBA's CBRA steps (``HbaClearing.cbra_steps``). Arms without consensus log neither: 0.

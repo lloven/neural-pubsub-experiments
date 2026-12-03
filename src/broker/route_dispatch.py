@@ -1,4 +1,4 @@
-"""A route's pipeline as segments in route order (07b V5).
+"""A route's pipeline as segments in route order.
 
 The DU segment ("local") runs on the origin VM's off-market device executor;
 the edge segment goes to the route's edge site, the cloud segment to its
@@ -20,7 +20,7 @@ def segments(dag, route: Route) -> list[tuple[str, list[str]]]:
 
 
 def stage_assignment(plan: dict, sid: str, t_done_in: dict) -> dict:
-    """The ``POST /execute`` body of stage ``sid`` on the direct data plane (12-PLAN section 13 package 1).
+    """The ``POST /execute`` body of stage ``sid`` on the direct data plane.
 
     ``plan`` is the committed route plan the origin built: ``req_id``, ``origin``, ``t_admit``, the template's
     ``edges``, the market ``segments`` [[domain, [stage ids]]] in route order, ``t_done`` (the DU stages' done

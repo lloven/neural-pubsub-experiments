@@ -1,7 +1,7 @@
 # Inference server image (src/inference/server.py): ONNX Runtime and the
 # server's own few dependencies, nothing of the platform image. Built from
 # the repo root by scripts/multi_vm_runner.deploy_image for the VMs' platform
-# (buildx --platform, default linux/amd64; the laptop is arm64, 11b R-7).
+# (buildx --platform, default linux/amd64; the laptop is arm64).
 FROM python:3.11-slim
 WORKDIR /app
 COPY requirements-inference.txt .

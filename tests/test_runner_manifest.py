@@ -1,5 +1,5 @@
 """V14 runner records: the run manifest and flags.json on every run, no epoch
-variables in the worker environment (12-PLAN, queued after V9 and V10; W5 event
+variables in the worker environment (W5 event
 timing moved to the per-edge generator, tests/test_edge_generator.py). No real
 ssh, Docker or HTTP."""
 
@@ -90,7 +90,7 @@ def test_arms_cover_the_ablations_and_reject_conflicts(quiet_run):
 
 
 def test_data_plane_is_a_run_switch_on_every_arm(quiet_run):
-    """12-PLAN section 13 package 1: DATA_PLANE is not an arm; any v2 arm runs on either plane, recorded and sent to
+    """DATA_PLANE is not an arm; any v2 arm runs on either plane, recorded and sent to
     every VM. The v1 path (centralised arms) relays every stage through its broker, so it records ``broker`` and
     refuses ``direct`` until it offers one."""
     results, starts = quiet_run

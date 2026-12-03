@@ -1,11 +1,11 @@
-"""The v2 domain broker service (07b V4, V4b; 15 section 1).
+"""The v2 domain broker service.
 
 One ``DomainBroker`` per domain of ``deploy/topology.yaml``: edge sites E1, E2
 (own ingress) and cloud domain C (the clearer, root of the nested tree). It
 hosts the in-process market components behind HTTP:
 
 - v1 worker wire protocol, reused: ``POST /register`` (a worker's ``domain_id``
-  label "dN" is VM vmN's, mapped to its topology domain; 12-PLAN V1p ruling 1),
+  label "dN" is VM vmN's, mapped to its topology domain),
   ``POST /result``, ``GET /health``; stages go to workers by ``POST /execute``
   with ``result_url`` = this broker.
 - ``GET /config``: the resolved configuration and ablation flags (C-S7).
@@ -39,7 +39,7 @@ slot when its segment ends and hands the rest to the next host, the last one
 reporting to the origin (``/v2/complete``). A failed stage is re-placed once
 inside its host domain, the re-placement logged.
 
-Data plane (12-PLAN section 13 package 1; ``DATA_PLANE``). The above is ``broker``. Under ``direct`` (the default)
+Data plane (``DATA_PLANE``). The above is ``broker``. Under ``direct`` (the default)
 the origin builds the committed route plan at launch (every market stage with its host domain, its host broker and a
 worker). Each domain's broker chooses the workers of its own stages at Commit (a model stage on the VM the commit
 assigned, a light stage anywhere in the domain) and returns only those endpoints in its Commit reply, so no worker
@@ -240,7 +240,7 @@ class DomainConfig:
     dispatch_timeout_s: float = 120.0
     health_check_interval_s: float = 5.0  # worker liveness, as the centralised broker's (neural_broker)
     health_check_max_failures: int = 3
-    # V-5 (12-PLAN V15 ruling 1): the templates the run offers; their recipes (plus pending fragments) are the
+    # V-5: the templates the run offers; their recipes (plus pending fragments) are the
     # blocks' recipe sets, so a single-template run exports single-recipe blocks
     templates: tuple[str, ...] = tuple(TEMPLATES)
     diag: bool = False  # NPS_DIAG=1: per-epoch control-loop timing, diag-{domain}.jsonl (src.broker.diag)
@@ -552,7 +552,7 @@ class DomainBroker:
         self.segs: dict[str, SegmentRun] = {}
         self._skip: dict[str, set] = defaultdict(set)  # revocations that arrived before their segment
         self._fragments: list[tuple[int, Route, tuple]] = []  # (tick, leaf route, stages) for this host's recipes
-        # fragment precedence (V4b ruling 3): a fragment's segment waits for its parent's ``after`` stages here
+        # fragment precedence: a fragment's segment waits for its parent's ``after`` stages here
         # req id -> stage id -> done time; ponytail: kept for the run, prune at parent release if big
         self._done: dict[str, dict] = defaultdict(dict)
         self._failed: set = set()  # parents released after a failure
@@ -590,7 +590,7 @@ class DomainBroker:
         return r.json()
 
     def _observe(self, r: httpx.Response) -> None:
-        """Every outbound call goes on the traffic log (12-PLAN section 13 package 2), its receiver's domain from
+        """Every outbound call goes on the traffic log, its receiver's domain from
         its URL."""
         if self.traffic is not None:
             self.traffic.observe(r, self.domain, self._domain_at(r.request.url))
@@ -758,7 +758,7 @@ class DomainBroker:
                 await self._decide(_remaining(f, 1000 * (self.now() - t)))
 
     def _take_held(self, k: int) -> list:
-        """Tick k + 1: the held arrivals of epoch k and of every skipped epoch before it (12-PLAN ruling 1). A
+        """Tick k + 1: the held arrivals of epoch k and of every skipped epoch before it. A
         skipped epoch's arrival or fragment goes to the arm, as a bid of epoch k, if its deadline has not lapsed;
         else it is rejected ``epoch_skipped``."""
         out = []
@@ -775,7 +775,7 @@ class DomainBroker:
 
     def _live_fragment(self, f, k: int):
         """(fragment, start of its bid) at tick k. A fragment whose epoch was skipped is re-bid in epoch k while its
-        deadline allows, like any request (F-3; 12-PLAN ruling after 52d8e76); else rejected ``epoch_skipped``."""
+        deadline allows, like any request (F-3); else rejected ``epoch_skipped``."""
         if f.epoch == k:
             return f, self.now()
         t = self.config.clock.start(f.epoch)
@@ -903,7 +903,7 @@ class DomainBroker:
             await asyncio.gather(*(one(d, u) for d, u in self.config.peers.items()))
 
     def rtt_pairs_s(self) -> dict[frozenset, float]:
-        """RTT minima per hop in seconds at the tick snapshot (15 section 1: menus use the tick-k minima):
+        """RTT minima per hop in seconds at the tick snapshot (menus use the tick-k minima):
         this broker's own minima for its hops, each peer's exported minima for the peer's."""
         out = {}
         for d, p in self.peers.items():
@@ -1525,7 +1525,7 @@ class DomainBroker:
         rows = [stage_row(req_id, sid, self.domain, r, self.config.clock.index(r["t_dispatch"]))
                 for sid, r in stage_rows.items() if "ms" in r]
         cols = (*STAGE_COLUMNS, *DISPATCH_COLUMNS)
-        if self.flags.sl:  # every SL record is labelled (15 section 3.3)
+        if self.flags.sl:  # every SL record is labelled
             cols = (*cols, "outside_proved_region")
             rows = [{**r, "outside_proved_region": True} for r in rows]
         if not rows:
@@ -1570,7 +1570,7 @@ class DomainBroker:
                 raise TimeoutError(f"{self.domain}: {len(self.pipelines) - len(self.completed)} pipelines running")
             await asyncio.sleep(0.002)
 
-    # -------------------------------------------------------------- EXA (15 section 1: C's broker clears)
+    # -------------------------------------------------------------- EXA (C's broker clears)
 
     async def _exa_ingress(self, k: int) -> None:
         """Tick k + 1 at an edge: send the held epoch-k arrivals to the clearer, launch the awards."""
@@ -1693,7 +1693,7 @@ class DomainBroker:
                                            tag=tag, sub=sub, used=self._used[tag],
                                            wait_s=adm.exa_wait_s(c.exa_interval_s) if sub else None))
 
-    # -------------------------------------------------------------- CBBA (V12 rulings 3-5: consensus over HTTP)
+    # -------------------------------------------------------------- CBBA (consensus over HTTP)
 
     async def _cbba_epoch(self, k: int) -> None:
         """Tick k + 1 at an edge agent: share the held epoch-k tasks with the other edges, run CBBA with
@@ -1720,7 +1720,7 @@ class DomainBroker:
         self._log_batched(held, own, view, alloc, decided)
 
     def _overrun(self, arm: str, exc: Exception, rejected: int) -> None:
-        """A round that missed its epoch bound is the arm's measured scaling limit (PI ruling, E-S HBA K2M7): the
+        """A round that missed its epoch bound is the arm's measured scaling limit: the
         tick line says so, unlike control {} (never attempted). An HTTP error is a failure, not an overrun."""
         if self._rec is not None and isinstance(exc, RoundTimeout):
             self._rec.control.update(arm=arm, overrun=True, round=exc.key, missing=exc.missing, rejected=rejected)
@@ -2019,7 +2019,7 @@ def config_from_args(argv=None, env: Mapping[str, str] = os.environ) -> tuple[Do
     ap.add_argument("--templates", default=env.get("OFFERED_TEMPLATES") or ",".join(TEMPLATES),
                     help="comma-separated templates the run offers (V-5: the blocks' recipe sets); default all")
     ap.add_argument("--max-factor", type=float, default=float(env.get("POSTED_CAP") or DEFAULT_MAX_FACTOR),
-                    help="posted price cap g_max (env POSTED_CAP; tuned on tuning seeds, 12-PLAN V5 ruling 2)")
+                    help="posted price cap g_max (env POSTED_CAP; tuned on tuning seeds)")
     ap.add_argument("--onset", type=float, default=float(env.get("POSTED_ONSET") or 0.0),
                     help="posted price congestion onset u_0 in [0, 1) (env POSTED_ONSET)")
     ap.add_argument("--exa-interval", type=float, default=env.get("EXA_INTERVAL_S") or None,

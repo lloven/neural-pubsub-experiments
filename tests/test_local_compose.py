@@ -74,7 +74,7 @@ def test_local_v2_compose_renders():
 
 
 def test_local_v2_brokers_run_the_domain_broker_cli_with_the_service_names():
-    """12-PLAN V4c next (stream B): each compose broker is ``python -m src.broker.domain_broker --vm vmN`` with
+    """each compose broker is ``python -m src.broker.domain_broker --vm vmN`` with
     ``--address vm1=broker-e1 vm2=broker-e2 vm3=broker-c``, the local capacity fixtures and the tiny model."""
     import os
 

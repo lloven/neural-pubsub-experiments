@@ -1,4 +1,4 @@
-"""SL on the v2 DomainBroker (V10s ruling 3; 15 section 3.3; 13 I-4): the ablation of the route-item factor.
+"""SL on the v2 DomainBroker: the ablation of the route-item factor.
 
 SL differs from DEP only in item granularity: each model stage is an item, priced at its host domain's posted
 price for its stage type (unit cost x g(u), u = committed / capacity thread-seconds at the tick), exported with

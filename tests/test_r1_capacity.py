@@ -1,7 +1,7 @@
-"""R-1 acceptance (planning/16 section 2 items 4-5; 11b row 9).
+"""R-1 acceptance.
 
 Capacity is thread-seconds: C_v = P*_v x Delta per VM, the ledger O_v carries committed, unserved model-stage work
-(upstream stages included), and the inference server runs at most P*_v calls. Three tests replace 11b row 9's pair:
+(upstream stages included), and the inference server runs at most P*_v calls. Three tests replace an earlier pair:
 
 - ``test_committed_work_within_epoch_thread_seconds``: a fuzz over the workload's model-stage mix, arrival orders,
   completions, revocations, appends and releases across epochs; at every tick O_v <= C_v, after every admission

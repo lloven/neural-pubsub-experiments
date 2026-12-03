@@ -1,4 +1,4 @@
-"""Ablation switches of 15 section 3.3, one per arm, read from the section 3.3 flag names (V10).
+"""Ablation switches, one per arm, read from the arm flag names (V10).
 
 | Arm  | Flag                       | Behaviour (where)                                                  |
 |------|----------------------------|--------------------------------------------------------------------|
@@ -10,7 +10,7 @@
 | GOV0 | ``GOVERNANCE=off``         | caps off the menus; would-be violations counted (admission)        |
 | PX0  | ``PRICES=fixed``           | block prices at reserve for the whole run (``DomainHost.tick``)    |
 | DEPF-X, DEPR-X | the base arm's flag plus X's (X = GOV0, PX0, LED0, FED0) | both apply: the fields are independent |
-| SL2  | ``ARM=SL2``                | stage items on the v2 broker (``market.stage_level``; V10s ruling 3) |
+| SL2  | ``ARM=SL2``                | stage items on the v2 broker (``market.stage_level``) |
 | DEPR-SL | ``ARM=SL2`` + DEPR's allocator | stage items in DEPR's origin-first order (``stage_level.plan(depr=True)``) |
 | SPLIT0 | ``SPLIT=equal``          | an edge's F2 counts split equally, not by offered shares (``DomainHost.tick``) |
 
@@ -22,7 +22,7 @@ DomainBroker's worker-to-worker route plan, or the broker-dispatched path); it i
 ``CENTRE_DOMAIN=third_party|host`` (default ``third_party``) is the analysis view of a centralised arm's broker in
 the cross-domain information metric (``analyze_v2.traffic_summary``), recorded the same way.
 
-F2-off is not built (12:103; 15 F-8). ``ALLOCATOR=exact`` selects the batched arm,
+F2-off is not built. ``ALLOCATOR=exact`` selects the batched arm,
 ``cbba`` and ``hormone`` are later packages. Every switch is written to the run's
 ``flags.json`` (C-S7, ``epoch_log.write_flags``) and to every tick line of the epoch log.
 """
@@ -55,10 +55,10 @@ class Flags:
     governance: str = "on"
     prices: str = "posted"
     arm: str = ""  # "SL2": the v2 stage-level arm, outside the proved region (src.market.stage_level)
-    # 12-PLAN section 13 package 1: "direct" = workers forward stage outputs to the next reserved worker; "broker" =
+    # "direct" = workers forward stage outputs to the next reserved worker; "broker" =
     # every stage dispatched by its host broker. A run-level switch, not an arm: every arm runs on either plane.
     data_plane: str = "direct"
-    # 12-PLAN section 13 package 2: the domain of a centralised arm's broker in the cross-domain information metric,
+    # the domain of a centralised arm's broker in the cross-domain information metric,
     # read by the analysis only: "third_party" (headline; every message to the centre crosses) or "host" (the
     # centre counts as the domain of its VM, a sensitivity view)
     centre_domain: str = "third_party"

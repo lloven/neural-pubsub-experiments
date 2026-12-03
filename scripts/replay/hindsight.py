@@ -1,5 +1,4 @@
-"""Hindsight program and the epoch-myopia term over a window of K epochs (V9h; 08b:178 as redefined in
-planning/16 section 3 item 2). E-G only; no guarantee is attached.
+"""Hindsight program and the epoch-myopia term over a window of K epochs (V9h). E-G only; no guarantee is attached.
 
 Both programs face the same region per epoch: the exported counts N_b(j), each domain's export at its tick
 (``DomainHost``: the edge split at the logged weights, the exact cloud count) on C_v, the window's initial

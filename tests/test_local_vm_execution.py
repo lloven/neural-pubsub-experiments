@@ -331,14 +331,14 @@ class TestDeployPreservesHostLocalRecords:
 
 
 class TestCapacityFilesSurviveDeploys:
-    """deploy/capacity/<vm>.json is written ON a VM by the S-2 bench (V1p ruling
-    3): ``rsync --delete`` from a tree without it would erase the bench result,
+    """deploy/capacity/<vm>.json is written ON a VM by the S-2 bench:
+    ``rsync --delete`` from a tree without it would erase the bench result,
     so the directory is protected, and ``fetch_capacity`` copies it back."""
 
     @patch("subprocess.run")
     @patch("socket.gethostname", return_value=VMS[0].name)
     def test_deploy_protects_capacity_dir_and_still_delivers_it(self, _hostname, mock_run):
-        """V13 ruling 1: ``P deploy/capacity/***`` (the dir and every file in it; a bare ``dir/`` pattern protects the dir only under GNU rsync) keeps the VM's files from
+        """``P deploy/capacity/***`` (the dir and every file in it; a bare ``dir/`` pattern protects the dir only under GNU rsync) keeps the VM's files from
         --delete while the committed laptop copies (the source of truth after
         fetch_capacity) are still delivered: no --exclude of the directory."""
         from scripts.multi_vm_runner import deploy_code

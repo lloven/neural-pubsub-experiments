@@ -1,4 +1,4 @@
-"""R-5 (11b row 5; 12-PLAN V15 ruling 4): EXA non-vacuity and the misreport certificate.
+"""R-5: EXA non-vacuity and the misreport certificate.
 
 Per run: the share of EXA epochs with at least one over-bid block (more bids whose menu holds the block than its
 count), and a cell-validity flag at a 10% floor (an E-A cell is valid only if at least 10% of its EXA epochs have

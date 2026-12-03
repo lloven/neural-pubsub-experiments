@@ -1,4 +1,4 @@
-"""V5: posted block prices (07b V5, M-1, R-4) and route price = sum of block prices (13 B-1)."""
+"""V5: posted block prices (M-1, R-4) and route price = sum of block prices."""
 
 import pytest
 
@@ -50,7 +50,7 @@ def test_prices_fixed_within_epoch():
 
 
 def test_utilisation_uses_used_plus_export():
-    # Corrected R-4 (12-PLAN V5 ruling 1): the export is already net of committed work, so
+    # Corrected R-4: the export is already net of committed work, so
     # full = used + exported count at the epoch-start snapshot and u = used / full.
     hosts, view, _ = federation(cap={"vm1": 50.0, "vm2": 0.7, "vm3": 1.0, "vm4": 1.0})
     c0 = hosts["C"].counts[("C", "all")]

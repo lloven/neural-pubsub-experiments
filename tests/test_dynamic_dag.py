@@ -1,4 +1,4 @@
-"""V9: fragments and revocations in admission, posted and exact arms (F-3; 15 section 1 Dynamic; 16 sections 2-3).
+"""V9: fragments and revocations in admission, posted and exact arms (F-3).
 
 An append is a new request bid in the epoch after its event, with a one-route
 menu inside the parent's nested family (a C-only leaf for a cloud-bound parent,
@@ -109,7 +109,7 @@ def test_fragment_menu_is_one_route_in_family():
                 assert leaf.blocks == want
                 member = {b for b, keys in fam.items() if leaf.key in keys}
                 assert member == set(leaf.blocks)  # one block: {C} or {E_eo}
-                # Upward closed: every block containing the leaf's block is a member (16 section 2.2).
+                # Upward closed: every block containing the leaf's block is a member.
                 assert all(b in member for b, keys in fam.items() if any(fam[m] <= keys for m in member))
 
 

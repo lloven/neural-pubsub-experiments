@@ -20,4 +20,4 @@ def test_matches_v1_fixture():
 
 def test_runtime_module_deleted():
     root = Path(__file__).resolve().parents[1]
-    assert not (root / "src" / "federation" / "integrator.py").exists()  # 07b:73
+    assert not (root / "src" / "federation" / "integrator.py").exists()  # 

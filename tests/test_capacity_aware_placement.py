@@ -185,7 +185,7 @@ class TestModeIsDeployable:
 
 
 # ---------------------------------------------------------------------------
-# B1-v2 (07b V11; 11b row 16): measured service times, tier VMs
+# B1-v2: measured service times, tier VMs
 # ---------------------------------------------------------------------------
 
 

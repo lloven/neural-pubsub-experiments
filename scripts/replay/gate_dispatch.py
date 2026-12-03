@@ -1,4 +1,4 @@
-"""G-e (12-PLAN, last bullet): dispatch lag, the fairness check G-d cannot see.
+"""G-e: dispatch lag, the fairness check G-d cannot see.
 
 Per run (one arm) and VM: the inference server's idle thread-time while at least one model stage bound for that VM
 is ready at its broker (every predecessor done, admitted) but not yet sent, ``min(P* - busy threads, lagging

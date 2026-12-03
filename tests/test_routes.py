@@ -14,7 +14,7 @@ def _stages(dag, ids):
 
 
 def test_template_tier_demands_match_code():
-    """Model and light stage sets per tier, read from patterns.py (15 N-4)."""
+    """Model and light stage sets per tier, read from patterns.py."""
     expected = {
         # template: {tier: (model stage ids, light stage ids)}
         "cqi_chain": {
@@ -50,7 +50,7 @@ def test_template_tier_demands_match_code():
             assert routes.recipe(dag, tier) == Counter(dag.get_stage(s).stage_type for s in model)
         assert routes.is_cloud_bound(dag) == bool(tiers["cloud"][0])
 
-    # 15 N-4 model-stage demands: edge cqi 1.1, anomaly 0.7, entangled 1.6; cloud 0.3, 0.3, none.
+    # model-stage demands: edge cqi 1.1, anomaly 0.7, entangled 1.6; cloud 0.3, 0.3, none.
     def tier_demand(name, tier):
         dag = factories[name]()
         return round(sum(dag.get_stage(s).computational_demand for s in routes.tier_segments(dag)[tier] if routes.stage_class(dag.get_stage(s)) == "model"), 6)

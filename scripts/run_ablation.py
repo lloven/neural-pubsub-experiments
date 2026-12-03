@@ -227,9 +227,9 @@ def _failure_scenario(load: float, kill_count: int) -> dict:
 #     5 pps =  72% util (near-saturation)
 #     8 pps = 116% util (over-saturation; key cell)
 #    10 pps = 145% util (severe over-saturation; market should reject via pricing)
-#: E-F (15 section 3.1; C-S2): kill a quarter or a half of every VM's N_w
+#: E-F (C-S2): kill a quarter or a half of every VM's N_w
 #: workers at measurement second 300, load rho 0.72 of the knee. KNEE_PPS is the
-#: 15 section 1 target lambda* = 6, provisional until the pilot's knee
+#: target lambda* = 6, provisional until the pilot's knee
 #: calibration. The v1 "failure-*" cells below are retired from the
 #: resubmission (BUG-003) and kept for v1.0.0 reproduction only; they also
 #: fired at run second 300 = measurement second 60, since the injector's delay

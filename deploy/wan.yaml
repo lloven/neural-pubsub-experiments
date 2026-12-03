@@ -1,4 +1,4 @@
-# WAN delay table (V13; 15 row V13, 08b:48): round-trip time per domain pair of
+# WAN delay table (V13): round-trip time per domain pair of
 # deploy/topology.yaml. Each VM's tc agent delays its egress toward every VM of
 # the other domain by rtt_ms / 2, so the pair's round trip is rtt_ms; the two
 # cloud VMs form one domain and are not delayed between themselves. The runner

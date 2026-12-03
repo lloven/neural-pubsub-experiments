@@ -1,4 +1,4 @@
-"""V4: epoch-log schema (07b:163) and the Export message carry the epoch index; JSONL roundtrip."""
+"""V4: epoch-log schema and the Export message carry the epoch index; JSONL roundtrip."""
 
 import json
 from collections import Counter
@@ -76,7 +76,7 @@ def test_read_all_domains_sorted_by_epoch(tmp_path):
 
 
 def test_exa_schema_fields_roundtrip(tmp_path):
-    """Ruling V6 (1), (3), (4): optional solver fields, agent-level VCG, both deadlines; old lines still read."""
+    """Optional solver fields, agent-level VCG, both deadlines; old lines still read."""
     rec = el.dataclasses.replace(
         _record(), domain="exa", integral=False, solver="milp", ready=["C", "E1"], t_clear=1014.3,
         vcg_payments={"agentA": 0.7},
@@ -96,7 +96,7 @@ def test_exa_schema_fields_roundtrip(tmp_path):
 
 
 def test_decision_price_age_and_fragment_stage_list_roundtrip(tmp_path):
-    """Rulings after V8 (4), (6): every decision logs price_age_ms; a fragment arrival logs its stage list."""
+    """Every decision logs price_age_ms; a fragment arrival logs its stage list."""
     from src.pipeline.dag import Stage
 
     stage = Stage("nrt_aggregate_app", "aggregate", 0.2, 1.0, metadata={"domain": "non-RT-RIC"})

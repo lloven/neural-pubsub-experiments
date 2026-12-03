@@ -1,4 +1,4 @@
-"""SL2, the stage-level arm on the v2 DomainBroker (ARM=SL2; 12-PLAN V10s ruling 3; 15 section 3.3; 13 I-4).
+"""SL2, the stage-level arm on the v2 DomainBroker (ARM=SL2).
 
 SL is the ablation of the route-item factor: it differs from DEP only in item granularity. Each model
 stage is an item, priced at its host domain's posted price for its stage type; the domain exports its

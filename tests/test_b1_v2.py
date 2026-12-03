@@ -1,4 +1,4 @@
-"""B1-v2 (07b V11; 15 row V11 and section 3.3; 11b row 16; 11 G-5).
+"""B1-v2.
 
 The centralised capacity-aware comparator owned by NPS: one broker holds every
 worker of the four VMs (oracle-mode registration); each stage's cost on a VM is
@@ -211,7 +211,7 @@ def test_source_stages_pay_the_hand_off_from_the_origin(template):
     assert why is None and {plan[s] for s in tier_segments(dag)["edge"]} == {"vm2"}
 
 
-# -- the market arms' restrictions (12-PLAN BINDING rulings 1-2 on stream B's smoke; 15 section 3.3) ------------
+# -- the market arms' restrictions ------------
 
 
 def _fill(p, origin="E1", n=500):

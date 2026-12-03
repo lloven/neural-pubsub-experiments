@@ -69,7 +69,7 @@ TOPOLOGY_FILE = DEPLOY_DIR / "topology.yaml"   # E1, E2, C: the layout (V2, V14)
 CAPACITY_DIR = DEPLOY_DIR / "capacity"  # <vm>.json, written by calibrate_inference
 
 #: The inter-VM firewall passes 8080-8092 only: broker 8080, workers 8081 to
-#: 8080 + N_w, tc agent 8092 (15 section 1, F-14). So at most 11 workers.
+#: 8080 + N_w, tc agent 8092 (F-14). So at most 11 workers.
 N_W_MAX = 11
 RESULTS_BASE = Path(__file__).parent.parent / "results"
 #: The code directory on every VM; NPS_REMOTE_DIR overrides it (the v2 testbed tree is not the v1 one).
@@ -184,9 +184,9 @@ TC_HEARTBEAT_EVERY_S = 30.0
 TC_CALL_TIMEOUT_S = 30.0  # a tc call via sudo can stall in 5 s resolver quanta on a VM (11 s seen); heartbeats pass their own
 TC_SESSION = "nps-tc"
 #: Every non-inference process on a VM (brokers, workers, generators, the tc agent) runs on the control core, the
-#: same for every arm (orchestrator ruling R5); the inference server has the bench's cpuset.
+#: same for every arm; the inference server has the bench's cpuset.
 CONTROL_CPUSET = "0"     # tmux session running the agent on each VM
-TC_TOKEN_FILE = "~/.nps-tc-token"   # 0600, one token per run (V13 ruling 2)
+TC_TOKEN_FILE = "~/.nps-tc-token"   # 0600, one token per run
 TC_TOKEN_HEADER = "X-NPS-Token"     # src.measurement.tc_agent.TOKEN_HEADER
 #: The current run's agent token; never logged, never on a command line.
 #: ponytail: module state, one run per process (the 5GTN lock allows one).
@@ -415,7 +415,7 @@ def inject_partition(
 ) -> list[dict]:
     """Cut every VM of *side_a* from every VM of *side_b* for *duration_s*.
 
-    A real network cut (11b row 14): each VM's agent drops its egress to the
+    A real network cut: each VM's agent drops its egress to the
     other side's /32s on ports 8080-8091, read back by the agent; 8092 and 22
     stay up, the delay table stays installed. Heals (keeping the shaping) on
     every VM even when a cut fails. Returns the agents' read-backs.
@@ -534,7 +534,7 @@ def assert_cluster_idle(vm: VMConfig, session: str, dry_run: bool = False) -> No
 
     Refuses on a running ``meld-brain`` or campaign container, on any
     listener in 8080-8092, and on a ``~/5GTN-LOCK`` that is not this
-    session's (12-PLAN section 8: one study holds the four VMs at a time).
+    session's (one study holds the four VMs at a time).
     Two campaigns once ran a few minutes apart on the same hosts; one's
     ``compose down`` tore down the other's containers mid-measurement and the
     corrupted corpus looked normal.
@@ -675,7 +675,7 @@ _RSYNC_EXCLUDES = [
     "deploy/local/capacity",
 ]
 #: The S-2 bench writes deploy/capacity/<vm>.json ON the VM. Protected, not
-#: excluded (V13 ruling 1): --delete never removes the VM's files, and the
+#: excluded: --delete never removes the VM's files, and the
 #: committed laptop copies (the source of truth after fetch_capacity) are
 #: still delivered. The model files (deploy/models/, gitignored) likewise.
 _RSYNC_FILTERS = ["P deploy/capacity/***", "P deploy/models/***"]
@@ -784,7 +784,7 @@ def deploy_image(dry_run: bool = False, platform: str = "linux/amd64") -> None:
     """Build the platform and inference images for *platform*, ship them to all VMs.
 
     buildx with an explicit platform: a plain ``docker build`` on the arm64
-    laptop yields arm64 images that do not run on amd64 VMs (11b R-7). The
+    laptop yields arm64 images that do not run on amd64 VMs. The
     VMs' architecture is recorded by the S-1 probe; pass it as ``--platform``.
     """
     logger.info("Building Docker images for %s...", platform)
@@ -848,7 +848,7 @@ GEN_CONTAINERS = ("npubsub-gen-E1", "npubsub-gen-E2")   # one per-edge generator
 
 
 def v2_broker_cmd(vm: str, run_id: str, results_subdir: str) -> str:
-    """The v2 broker's command line on *vm* (stream A's CLI): peers from deploy/topology.yaml at the env file's
+    """The v2 broker's command line on *vm* (its CLI): peers from deploy/topology.yaml at the env file's
     VMn_IP and BROKER_PORT; capacity files and models.yaml from deploy/; epoch logs into the run directory."""
     return f"python -m src.broker.domain_broker --vm {vm} --run-dir /results/{results_subdir}/{run_id} --run-id {run_id}"
 
@@ -916,7 +916,7 @@ def start_cluster(
     caps = {vm.name: capacity(vm) for vm in VMS}       # fail before any start
     env_all = {**(extra_env or {})}
     endpoint = env_all.get("WORKER_COMPUTE_BACKEND") == "endpoint"
-    # One epoch origin for every broker, worker and server (15 section 1, F-1).
+    # One epoch origin for every broker, worker and server (F-1).
     epoch_t0 = env_all.get("EPOCH_T0") or str(int(time.time()))
 
     for vm in VMS:
@@ -927,7 +927,7 @@ def start_cluster(
             f"GOVERNANCE_ENABLED={gov_enabled}",
             f"VM_IP={vm.ip}",
             # The broker's topology domain (E1, E2, C); worker labels d1-d4
-            # and node ids stay per VM (V1p ruling 1). The cloud's broker clears.
+            # and node ids stay per VM. The cloud's broker clears.
             f"TOPOLOGY_DOMAIN={domain_of[vm.name]}",
             f"CLEARER={'true' if vm.name in clearers else 'false'}",
         ]
@@ -1073,7 +1073,7 @@ def wait_for_federation(
 def fetch_inference_metrics(run_dir: Path, dry_run: bool = False) -> None:
     """Every VM's inference-server ``/metrics`` (per-epoch busy and idle-while-queued thread-seconds, the
     concurrency counter) into ``<run_dir>/inference-metrics.json``, keyed by VM; a VM that answers nothing is
-    omitted (stream A, planning/16 section 2 item 5: gates G-a and G-d)."""
+    omitted (gates G-a and G-d)."""
     import json
     out = {}
     for vm in VMS:
@@ -1221,7 +1221,7 @@ def _build_edge_generator_cmd(
 TOKENS_PER_DEMAND = 256.0
 EPOCH_S = 2.0    # Delta (F-11); a run overrides it through extra_env["EPOCH_S"]
 
-#: The arms of 15 section 3.3 as the env switches of src.market.ablation.Flags
+#: The arms as the env switches of src.market.ablation.Flags
 #: (V10); the runner sets them on every VM and records all six in flags.json.
 ARMS: dict[str, dict[str, str]] = {
     "DEP": {},
@@ -1283,7 +1283,7 @@ def ingress_plan(oracle_mode: bool = False) -> list[tuple[VMConfig, str, str]]:
 
     Market arms: each edge's generator posts to its own broker. Centralised
     arms (oracle mode, one broker on vm1): every edge's generator posts to
-    vm1's broker and names its origin (11 G-5).
+    vm1's broker and names its origin.
     """
     from src.market.routes import load_topology
     by_name = {v.name: v for v in VMS}
@@ -1397,7 +1397,7 @@ def core0_busy(before: str, after: str) -> float | None:
 
 
 def record_core0(run_dir: Path, before: dict, after: dict) -> None:
-    """``<run_dir>/core0.json``: core-0 busy share per VM over the generators' run (ruling R5; gate warns > 80%)."""
+    """``<run_dir>/core0.json``: core-0 busy share per VM over the generators' run (gate warns > 80%)."""
     import json
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "core0.json").write_text(json.dumps({v: core0_busy(before.get(v, ""), after.get(v, "")) for v in after}))
@@ -1465,7 +1465,7 @@ def run_single(
     from src.measurement.epoch_log import record_run_inference, write_flags, write_manifest
     extra_env = dict(extra_env or {})
     # An arm fixes all six switches (DEP = every default), so nothing leaks in. DATA_PLANE is a run switch, not an
-    # arm's (12-PLAN section 13 package 1): any arm, centralised ones included, runs on either plane.
+    # arm's: any arm, centralised ones included, runs on either plane.
     for k, v in (Flags.from_env(ARMS[arm]).record() if arm else {}).items():
         if k == "DATA_PLANE":
             extra_env.setdefault(k, v)
@@ -1475,7 +1475,7 @@ def run_single(
         extra_env[k] = v
     extra_env.setdefault("DATA_PLANE", Flags().data_plane)
     flags = Flags.from_env(extra_env)
-    # v2 knobs (V4c ruling 5): the HBA consensus seed defaults to the run's seed, CBBA's to the broker's defaults.
+    # v2 knobs: the HBA consensus seed defaults to the run's seed, CBBA's to the broker's defaults.
     knobs = {}
     centralised = placement_mode in ("b1_v2", "rr_global", "b1_continuous")
     if v2 or centralised:  # the stale-peer rule, the same for every arm
@@ -1487,14 +1487,14 @@ def run_single(
                      ("POSTED_CAP", str(DEFAULT_MAX_FACTOR)), ("POSTED_ONSET", "0.0")):
             knobs[k] = extra_env.setdefault(k, v)
     # Centralised arms (B1-v2, rr-global): the v2 edge generators post to vm1's broker, which writes its decisions
-    # in the v2 epoch-log schema into the run directory (12-PLAN BINDING ruling 1, gate V-9).
+    # in the v2 epoch-log schema into the run directory (gate V-9).
     # SL is outside P1's proved region: labelled in the run id (hence the CSV name) and both records.
     outside = flags.sl or arm == "SL"
     if outside and "outside-region" not in run_id:
         run_id += "_outside-region"
-    # The deadline level is a workload property shared by every arm (E-A factor, 12-PLAN ruling 2).
+    # The deadline level is a workload property shared by every arm (E-A factor).
     deadline = (workload_env or {}).get("DEADLINE", "tight")
-    # V-5 (12-PLAN V15 ruling 1): a single-template run's brokers pack only that template's recipes.
+    # V-5: a single-template run's brokers pack only that template's recipes.
     if (workload_env or {}).get("TEMPLATE"):
         extra_env.setdefault("OFFERED_TEMPLATES", workload_env["TEMPLATE"])
     # One epoch origin for every broker and server (F-1), recorded in the manifest.
@@ -1684,7 +1684,7 @@ CONFIG_MAP = {
     # --- Centralised arms on the v2 layout (V11): one broker on vm1, every worker ---
     "B1-v2":           {"placement": "b1_v2", "governance": "all", "oracle_mode": True},
     "rr-global":       {"placement": "rr_global", "governance": "all", "oracle_mode": True},
-    # B1-v2 with within-epoch reuse of freed capacity (E-C only, 12-PLAN BINDING ruling 2)
+    # B1-v2 with within-epoch reuse of freed capacity (E-C only)
     "B1-continuous":   {"placement": "b1_continuous", "governance": "all", "oracle_mode": True},
     # --- SL (V10s): stage-level ablation on the same broker, outside P1's proved region ---
     "SL":              {"placement": "sl", "governance": "all", "oracle_mode": True, "arm": "SL"},
@@ -1762,7 +1762,7 @@ def _matrix_failure_fn(row: dict, run_id: str):
     from functools import partial
     delay = 0  # run_single anchors the fault: the row's fault_at_s into the measurement window
     if row["fault"] == "broker_kill":
-        # vm1's central broker takes both origins (BINDING ruling 4); a market arm loses E2's broker (vm2), restart
+        # vm1's central broker takes both origins; a market arm loses E2's broker (vm2), restart
         # policy "no" (docker run without --restart). The record names the origins the gates exempt after the kill.
         vm, name, origins = ((VMS[0], BROKER_CONTAINER, ["E1", "E2"]) if row["arm"] in CENTRALISED
                              else (VMS[1], V2_BROKER_CONTAINER, ["E2"]))
@@ -1826,10 +1826,10 @@ def run_row(r: dict, *, lam_star, kappa, epoch_s: float = EPOCH_S, tokens_per_de
                  "WORKER_INFERENCE_TOKENS_PER_DEMAND": str(float(tokens_per_demand))}
     if r.get("wan_rtt_ms") is not None:  # E-R: the tc tables, the generators' deadlines and the centralised placer
         workload_env["WAN_RTT_MS"] = extra_env["WAN_RTT_MS"] = f"{r['wan_rtt_ms']:g}"
-    # a tuning cell's own value, or the tuned value the row carries (deploy/tuned.yaml, ruling R4)
+    # a tuning cell's own value, or the tuned value the row carries (deploy/tuned.yaml)
     if r["parallelism"] is not None:
         extra_env["CBBA_PARALLELISM"] = str(r["parallelism"])
-    if r["cap"] is not None:  # the DomainBroker CLI's POSTED_CAP / POSTED_ONSET (stream A)
+    if r["cap"] is not None:  # the DomainBroker CLI's POSTED_CAP / POSTED_ONSET
         extra_env.update(POSTED_CAP=str(r["cap"]), POSTED_ONSET=str(r["onset"]))
     return run_single(config=MATRIX_CONFIG[r["arm"]], seed=r["seed"], run_id=r["run_id"],
                       placement_mode=cfg["placement"], governance_config=cfg["governance"],
@@ -1878,9 +1878,9 @@ def main() -> None:
     mx.add_argument("--resume", action="store_true", help="skip run ids whose manifest says completed")
     mx.add_argument("--no-wan", action="store_true", help="matrix runs without tc WAN emulation (local development)")
     mx.add_argument("--tuned", type=Path, default=None, help="deploy/tuned.yaml: tuned posted cap, onset, CBBA parallelism")
-    mx.add_argument("--epoch-s", type=float, default=EPOCH_S, help="Delta, from the knee (08b section 1.1)")
+    mx.add_argument("--epoch-s", type=float, default=EPOCH_S, help="Delta, from the knee")
     mx.add_argument("--tokens-per-demand", type=float, default=TOKENS_PER_DEMAND,
-                    help="WORKER_INFERENCE_TOKENS_PER_DEMAND, from the knee (08b section 1.1)")
+                    help="WORKER_INFERENCE_TOKENS_PER_DEMAND, from the knee")
     args = parser.parse_args()
 
     logging.basicConfig(level=getattr(logging, args.log_level), format="%(asctime)s %(levelname)s %(message)s")

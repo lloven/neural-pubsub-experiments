@@ -1,4 +1,4 @@
-"""The on-VM stage driver and its decision quantities (08b sections 1.1 and 5; 15 section 3.5): knee fit and the
+"""The on-VM stage driver and its decision quantities: knee fit and the
 derived Delta, the tokens-per-demand prediction, request outcomes, E1 saturation, sample size, and a stage loop
 that holds the 5GTN lock for the stage, logs every run and stops on the first failed run. No ssh, Docker or HTTP."""
 
@@ -270,7 +270,7 @@ def test_stage_wrapper_writes_the_stage_csv_runs_the_driver_and_logs_the_exit(tm
     assert "1/1 start" in log and log.rstrip().endswith("EXIT 0")
 
 
-# ------------------------------------------------------------------ orchestrator rulings R2-R6
+# ------------------------------------------------------------------ knee rerun, kappa re-set, core-0 warning, knee overload
 
 
 def test_knee_reports_g_b_and_g_d_without_stopping_other_stages_stop():

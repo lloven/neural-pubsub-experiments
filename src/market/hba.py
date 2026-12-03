@@ -1,4 +1,4 @@
-"""The CBRA plus hormone-based scheduler baseline (O2; 09-e4 section 3 rank 2; 15 section 3.3).
+"""The CBRA plus hormone-based scheduler baseline (O2).
 
 Source. K. Wu and M. Schranz, "Consensus-Based Resource Allocation Strategy With Hormone-Based
 Workload Scheduler in Edge-Fog-Cloud Continuum", IEEE TCC 14(1):76-91, 2026,
@@ -21,7 +21,7 @@ Parameters (``HbaParams``) default to the paper's: k_g 0.6, k_d 0.1, k_rho 0.2, 
 kappa 0.2, D 0.4 (Sec. V-B1), eps 0.01 (Sec. V-A2).
 
 NPS adaptation. Resource agents are the edge brokers, fully meshed (the federation overlay); a pod
-is one request bought as one whole route (13 B-1), served at an edge iff its route there is on its
+is one request bought as one whole route, served at an edge iff its route there is on its
 snapshot menu (tier routes, residency caps, deadline rule at measured service times) and has room:
 the view's export counts, which carry each VM's thread-seconds capacity net of committed work, in
 ``allocate``; the authoritative ``reserve_route`` in ``clear``. One paper iteration is one epoch.
@@ -234,7 +234,7 @@ class HbaAllocator:
 
     def menu(self, view: EpochView, request, gov0: bool | None = None) -> list[Route]:
         gov0 = self.gov0 if gov0 is None else gov0
-        if _is_fragment(request):  # an append: its one route (V12 ruling 4, as every arm)
+        if _is_fragment(request):  # an append: its one route (as every arm)
             return view.menu(request, [request.route])
         return view.menu(request, admissible_routes(request, self.topology, gov0=gov0, fed0=self.fed0))
 

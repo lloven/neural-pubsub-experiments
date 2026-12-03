@@ -1,4 +1,4 @@
-"""Multi-process local smoke of the v2 arms on the laptop (12-PLAN V4c next, stream B).
+"""Multi-process local smoke of the v2 arms on the laptop.
 
 Per arm, as separate processes on 127.0.0.1: one inference server per VM (the 34 kB tiny encoder of
 deploy/local/models.yaml, pool P* from the laptop fixtures deploy/local/capacity/<vm>.json, ports 18080-18083),
@@ -67,7 +67,7 @@ def capacity(vm: str) -> dict:
 
 
 def warmup_epochs(arm: str) -> int:
-    """HBA's consensus warm-up runs before the measurement window (V4c ruling 2); the other arms have none."""
+    """HBA's consensus warm-up runs before the measurement window; the other arms have none."""
     return HBA_WARMUP_EPOCHS if arm == "HBA" else 0
 
 
@@ -165,7 +165,7 @@ def summarize(run_dir, metrics: dict, *, t_measure: float, epoch_t0: float, epoc
            "other_gate_failures": sum(any(f.split()[0] not in ("V-1", "V-2", "V-6") for f in r.failures)
                                       for r in measured),
            "warmup_gate_failures": sum(bool(r.failures) for r in replayed if r.epoch < k0),
-           # 12-PLAN ruling 1: epochs the brokers' overrun ticks skipped (whole run), and their measured rejections
+           # epochs the brokers' overrun ticks skipped (whole run), and their measured rejections
            "skipped_epochs": sum(len(r.skipped_epochs) for r in read_run(run_dir)),
            "epoch_skipped": sum(r.get("reject_reason") == "epoch_skipped" for r in reqs)}
     bad, share = [], 0.0
@@ -182,7 +182,7 @@ def summarize(run_dir, metrics: dict, *, t_measure: float, epoch_t0: float, epoc
     from scripts.replay.gate_dispatch import g_e
     from scripts.replay.gates import _stage_rows
 
-    rows = _stage_rows(run_dir)  # G-e needs t_ready on every row (the DomainBroker's lack it until stream A adds it)
+    rows = _stage_rows(run_dir)  # G-e needs t_ready on every row (the DomainBroker's lack it before t_ready was added)
     if rows and all(r.get("t_ready") is not None for r in rows):
         ge = g_e(rows, {vm: m["p"] for vm, m in metrics.items()}, epoch_t0, epoch_s, k0)
         row["G-e"] = {"mean_lag_ms": 1000 * ge["mean_lag_s"], "max_share": ge["max_share"], "stages": ge["stages"],
@@ -297,7 +297,7 @@ def run_arm(arm: str, out_root, *, epochs: int = 20, epoch_s: float = EPOCH_S, l
         (run_dir / "inference-metrics.json").write_text(json.dumps(metrics, indent=1))
     finally:
         _stop(running)
-    if replay_applies(arm):  # a centralised arm takes the replay's route-level path (stream A)
+    if replay_applies(arm):  # a centralised arm takes the replay's route-level path
         results, totals = replay.replay_run(run_dir, tokens_per_demand=TOKENS_PER_DEMAND, time_limit_s=REPLAY_LIMIT_S)
     else:
         results, totals = [], {"w_f_brackets": "n/a"}
@@ -320,7 +320,7 @@ def run_arm(arm: str, out_root, *, epochs: int = 20, epoch_s: float = EPOCH_S, l
     from scripts.analyze_v2 import traffic_summary
     from scripts.replay.gates import g_traffic
 
-    # cross-domain information per measured epoch (12-PLAN section 13 package 2) and its wire-vs-log check
+    # cross-domain information per measured epoch and its wire-vs-log check
     row.update(traffic=traffic_summary(run_dir, k0=row.get("k0"))["arms"], traffic_gate=g_traffic(run_dir))
     (run_dir / "summary.json").write_text(json.dumps(row, indent=1))
     return row

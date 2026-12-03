@@ -423,7 +423,7 @@ class WorkloadGenerator:
             "metadata": request.metadata,
         }
         # One generator per edge: the ingress edge travels with the request, so a
-        # centralised arm's single broker keeps it (11 G-5).
+        # centralised arm's single broker keeps it.
         if self.config.metadata.get("origin_domain"):
             payload["config"] = {"__origin_domain": self.config.metadata["origin_domain"]}
 

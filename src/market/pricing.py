@@ -1,4 +1,4 @@
-"""Posted block prices (07b V5; 15 M-1; 12-PLAN R-4) and route prices (13 B-1).
+"""Posted block prices and route prices.
 
 One congestion-indexed price per exported block, computed once per epoch at
 the tick from the epoch-start snapshot and held for the epoch (F-1):
@@ -28,7 +28,7 @@ def block_price(unit_cost: float, used: int, full: int, onset: float = 0.0,
 
 
 def unit_cost(recipes: list[Counter], table: ServiceTable, vms: Iterable[str]) -> float:
-    """Mean in-block recipe in thread-seconds (16 section 2 item 7), at the block's slowest VM."""
+    """Mean in-block recipe in thread-seconds, at the block's slowest VM."""
     if not recipes:
         return 0.0
     return max(sum(recipe_seconds(r, table[v]) for r in recipes) / len(recipes) for v in vms)

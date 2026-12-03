@@ -1,4 +1,4 @@
-"""The replay's route-level path for the centralised arms (12-PLAN ruling 3 after 5ef0bf5; V15 ruling 6).
+"""The replay's route-level path for the centralised arms.
 
 Epochs whose lines carry ``control["arm"]`` in b1_v2, rr_global or b1_continuous replay W*(F) on the logged
 route-level menus and tick snapshot, with no outside-region label; B1-v2 and rr-global must stay at or below

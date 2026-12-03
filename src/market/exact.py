@@ -1,4 +1,4 @@
-"""The exact arm (EXA, 07b V6; 15 section 1): one epoch's welfare problem over the exposed region.
+"""The exact arm (EXA): one epoch's welfare problem over the exposed region.
 
 max sum_i v_i x_ir  s.t.  sum_r x_ir <= 1 per request,  sum_{r contains b} x_ir <= count_b per block,
 0 <= x <= 1. One route per request; v_i is route-independent (K-3). On the

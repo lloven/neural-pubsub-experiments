@@ -1,4 +1,4 @@
-"""Control/data-plane split (12-PLAN section 13, approved package 1).
+"""Control/data-plane split.
 
 Brokers price, admit and reserve once per epoch (control plane). Under ``DATA_PLANE=direct`` (the default) the
 origin sends the committed route plan (stage list, reserved VM and worker address per stage, the route's segments)

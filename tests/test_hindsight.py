@@ -1,4 +1,4 @@
-"""V9h: the hindsight program and the epoch-myopia term (08b:178 as redefined in planning/16 section 3 item 2).
+"""V9h: the hindsight program and the epoch-myopia term.
 
 W_hind(K): time-expanded optimum over K epochs on the regions W_myo faces (each epoch's exported counts, a
 carried pipeline holding a unit of each block of its route), with the window's arrivals, revocations and
@@ -71,7 +71,7 @@ def only_edge_only(eps):
 
 
 def test_two_epoch_counterexample():
-    # planning/16 section 3 item 2. One block of count 1 (E1's edge-only
+    # . One block of count 1 (E1's edge-only
     # pool holds one ran_entangled pipeline, 5 stages x 0.25 s = 1.25 s); a pipeline arriving late in
     # the epoch holds its work into the next one. a (value 1) arrives in epoch 0, b (value 1) in epoch 1.
     cap, svc = {"vm1": 1.25}, table(s=0.25)

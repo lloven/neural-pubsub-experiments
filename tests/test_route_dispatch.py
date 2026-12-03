@@ -1,4 +1,4 @@
-"""V5: a route's DAG split into segments in route order (07b V5)."""
+"""V5: a route's DAG split into segments in route order."""
 
 from pathlib import Path
 

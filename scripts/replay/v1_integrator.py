@@ -6,7 +6,7 @@ node supported every stage, so the scalar is the summed positive residual
 (0 for a type with no stages). It is in capacity units and carries no packing
 test; the replay applies it to snapshot residuals only to count the epochs in
 which admitting up to it would over-commit (08 E-A row). The runtime module is
-deleted (07b:73); ``tests/fixtures/v1_integrator.json`` pins this function to
+deleted; ``tests/fixtures/v1_integrator.json`` pins this function to
 the 08fa83b outputs.
 """
 

@@ -137,7 +137,7 @@ def _run_distributed(run: RunConfig, dry_run: bool) -> dict:
         )
     elif run.network_partition:
         # A real network cut of E1 (vm1) from the cloud domain C (vm3, vm4)
-        # through the per-VM tc agents (08b E-E; 11b row 14)
+        # through the per-VM tc agents (08b E-E)
         vms = multi_vm_runner.VMS
         failure_fn = partial(
             multi_vm_runner.inject_partition,

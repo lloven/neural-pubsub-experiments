@@ -115,7 +115,7 @@ def _index(fed, host, path, pid, sid):
 
 
 def test_append_dispatched_only_after_the_parents_preceding_stage(tmp_path):
-    """V4b ruling 3 (R-1 condition 4): the fragment's stage follows the parent's ``after`` stage."""
+    """(R-1 condition 4): the fragment's stage follows the parent's ``after`` stage."""
     async def go():
         fed = Fed(tmp_path, device_s=0.02, speed=0.02)  # the parent runs ~1 s; the fragment is admitted at once
         await fed.start()
@@ -168,7 +168,7 @@ def test_append_of_a_failed_parent_fails_without_dispatch(tmp_path, parked):
 @pytest.mark.parametrize("arm", ["DEP", "EXA", "CBBA", "HBA"])
 @pytest.mark.parametrize("skip", ["bid", "clear"])
 def test_fragment_of_a_skipped_epoch_is_offered_in_the_next_live_epoch(tmp_path, arm, skip):
-    """12-PLAN ruling (after 52d8e76): a fragment whose epoch was skipped is offered in the next live epoch while
+    """a fragment whose epoch was skipped is offered in the next live epoch while
     its deadline allows, like any request (F-3); it is rejected ``epoch_skipped`` only once the deadline has lapsed.
     ``bid``: the fragment's own bid tick is skipped; ``clear`` (batched arms): the tick that clears it is skipped."""
     if arm == "DEP" and skip == "clear":

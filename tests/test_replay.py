@@ -1,4 +1,4 @@
-"""V8: replay of a logged run (08b section 3; 15 section 3.4).
+"""V8: replay of a logged run.
 
 Per epoch, from the merged host lines (and the clearer's ``exa`` line): W*(F) on
 the true region (thread-second pools per VM, in-flight load included, binary
@@ -313,7 +313,7 @@ def test_load_epochs_refuses_two_exa_lines_of_one_sub_or_two_host_lines(tmp_path
         replay.load_epochs(other)
 
 
-# ------------------------------------------------ rulings after V8 (2), (5), (6)
+# ------------------------------------------------ decision fields: price age, fragment stage lists
 
 
 def test_replay_reads_tokens_per_demand_and_curve_sha_from_manifest(tmp_path):
@@ -386,7 +386,7 @@ def test_staleness_split_by_price_age(tmp_path):
 
 
 def test_sl2_run_replays_wstar_f_and_marks_p_not_applicable(tmp_path):
-    """12-PLAN ruling 3: an SL2 run replays W*(F) (the route-level realisable region, menus rebuilt from the
+    """an SL2 run replays W*(F) (the route-level realisable region, menus rebuilt from the
     logged arrivals on the tick snapshot) and the realised welfare comparison W*(F) - W_SL2; W*(P), the
     exposure and certification split and the posted-rule terms are not applicable (SL2 exports no counts), the
     route-level gates are not run, and every SL2 record keeps ``outside_proved_region: true``."""

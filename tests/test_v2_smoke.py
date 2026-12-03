@@ -1,10 +1,10 @@
-"""Local end-to-end smoke of the v2 arms without Docker (12-PLAN V4c, stream B).
+"""Local end-to-end smoke of the v2 arms without Docker.
 
 Three DomainBrokers (E1, E2, C) and six v1 workers in one process behind the ASGI router of
 ``tests.federation_http``, on the wall clock: every broker runs its production ``run()`` loop on one shared
 epoch clock, and the two per-edge generators (``src.workload.edge_generator.run_edge``) post their origin's
 requests of one offered sequence to their own ingress in real time. The replay then checks gates V-1, V-2
-and V-6 on the epoch logs. Processes are not used because the DomainBroker CLI is stream A's (V4c).
+and V-6 on the epoch logs. Processes are not used because the DomainBroker CLI is tested elsewhere (V4c).
 """
 
 from __future__ import annotations
@@ -111,7 +111,7 @@ def test_dep_30_epochs_two_generators_replay_gates(tmp_path):
     print("SMOKE", (tmp_path / "smoke.json").read_text())
 
 
-@pytest.mark.slow  # wall-clock; also exposes the epoch-boundary commit race reported to stream A
+@pytest.mark.slow  # wall-clock; also exposes the epoch-boundary commit race
 def test_w5_events_reach_the_ingress_in_real_time(tmp_path):
     epochs = 6
     seq, rows, brokers = asyncio.run(smoke(tmp_path, epochs=epochs, delta_s=0.25, f=1.0, lam=24.0))

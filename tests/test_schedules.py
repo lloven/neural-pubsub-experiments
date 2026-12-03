@@ -80,7 +80,7 @@ def test_w5_event_fraction_and_split():
 
 
 def test_append_carries_stage_list_in_same_family():
-    """12:147 (2): an append carries an explicit stage list in the parent's last market tier."""
+    """(2): an append carries an explicit stage list in the parent's last market tier."""
     reqs = _offered(name="W5", f=0.3, duration=1200.0)
     appends = [r for r in reqs if r.event and r.event.kind == "append"]
     assert {r.template for r in appends} == set(routes.TEMPLATES)

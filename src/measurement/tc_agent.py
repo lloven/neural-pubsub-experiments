@@ -21,8 +21,8 @@ cannot import across repos) with the NPS changes of 07 C-S4 and 07b:203:
 
 Only the configured peer addresses (the other VMs) may be shaped or cut, so
 no call can touch the management path, and every call (``/status`` included)
-must carry the run's shared token in the ``X-NPS-Token`` header (V13 ruling
-2): the runner generates one per run and writes it to a 0600 file on each VM;
+must carry the run's shared token in the ``X-NPS-Token`` header:
+the runner generates one per run and writes it to a 0600 file on each VM;
 it is never on a command line and never logged. Stdlib only; runs on the VM host:
     NPS_TC_PEERS=a,b,c NPS_TC_TOKEN_FILE=~/.nps-tc-token python3 -m src.measurement.tc_agent
 Env: NPS_TC_PORT (8092), NPS_TC_IFACE (enp1s0), NPS_TC_TIMEOUT s (180),

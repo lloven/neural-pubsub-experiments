@@ -1,4 +1,4 @@
-"""Analysis of the fetched v2 testbed campaign (08b sections 2 to 5; seed as unit, ``scripts.analyze_v2``).
+"""Analysis of the fetched v2 testbed campaign (seed as unit, ``scripts.analyze_v2``).
 
 Reads ``<root>/stages/campaign.csv`` and ``<root>/v2/<run id>/`` (never writes there) and writes tables to
 ``<root>/analysis/``. Per run, summaries first (``request_table`` and ``outcomes``: one row per request offered in
@@ -514,7 +514,7 @@ OUTCOME = ("completion", "completion_of_admitted", "admitted_fraction", "realise
            "latency_ms_p95", "decision_ms_mean", "priced_out_share", "non_origin_edge_fraction")
 OFFERED = ("w_f_offered", "w_dep_offered_share", "w_delivered_offered_share", "w_f_offered_brackets")
 DECOMP = ("w_f", "w_dep", "w_dep_share", "exposure_share", "rule_share", "staleness_share") + OFFERED
-#: W1, W2 and W4 changes (measurement seconds) and offered rate as a multiple of lambda* (08b section 1.2).
+#: W1, W2 and W4 changes (measurement seconds) and offered rate as a multiple of lambda*.
 SCHEDULES = {"W1": ([200.0, 400.0], lambda t: 0.6 if t < 200 or t >= 400 else 1.4),
              "W2": ([300.0], lambda t: 1.1), "W4": ([300.0], lambda t: 1.1)}
 

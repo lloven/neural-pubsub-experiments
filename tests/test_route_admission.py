@@ -239,7 +239,7 @@ def test_tick_logs_cloud_count_budget_and_exact_flag():
 
 
 def test_every_decision_logs_price_age():
-    # Ruling after V8 (6): the age of the snapshot prices a decision used, so staleness splits by price age.
+    # The age of the snapshot prices a decision used, so staleness splits by price age.
     clock = Clock()
     hosts, view, _ = federation(clock=clock)
     clock.t += 0.3

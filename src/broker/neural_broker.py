@@ -304,7 +304,7 @@ class NeuralBroker:
         self._traffic = None                         # its traffic log (src.measurement.traffic), with the epoch log
         self._v2_runs: dict[str, tuple] = {}         # v2 req_id -> (pipeline_id, route) for W5 events
         self._central_tick: asyncio.Task | None = None
-        # 12-PLAN section 13 package 1: a centralised arm on ``direct`` sends each pipeline's route plan to its
+        # a centralised arm on ``direct`` sends each pipeline's route plan to its
         # source stages' workers, which forward stage outputs worker to worker and report here; ``broker`` relays
         # every stage through this broker
         from src.market.ablation import Flags
@@ -646,7 +646,7 @@ class NeuralBroker:
         """B1-v2 / rr-global: place on tier VMs under caps, capacities and deadlines, or refuse (409).
 
         The request's origin is ``__origin_domain`` (an edge's generator posting
-        to vm1's broker, 11 G-5), else this broker's own domain; ``__sovereign``
+        to vm1's broker), else this broker's own domain; ``__sovereign``
         and ``__deadline_ms`` carry the residency tag and the deadline.
         """
         cfg = req.config
@@ -659,7 +659,7 @@ class NeuralBroker:
         return PublishResponse(pipeline_id=ps.pipeline_id, placement=ps.placement, status="dispatched")
 
     def _pick_workers(self, vm_plan: dict[str, str]) -> dict[str, str] | None:
-        """stage_id -> the least-loaded worker on its planned VM (labels d1..d4 stand for vm1..vm4, V1p ruling 1);
+        """stage_id -> the least-loaded worker on its planned VM (labels d1..d4 stand for vm1..vm4);
         None if a planned VM has no worker. Called under ``_workers_lock``."""
         by_vm: dict[str, list[WorkerInfo]] = {}
         for w in self._workers.values():
@@ -707,7 +707,7 @@ class NeuralBroker:
         async with self._pipelines_lock:
             self._active_pipelines[pipeline_id] = ps
         meta = {"pipeline_type": pipeline_type, "origin": request.origin}
-        if self.central.mode == "sl":   # 15 M-8: posted prices, never a clearing-price field
+        if self.central.mode == "sl":   # posted prices, never a clearing-price field
             meta.update(stage_type_posted_price=self.central.posted, outside_proved_region=True)
         for event in ("created", "placement_complete"):
             await self._metrics.record(TimestampRecord(
@@ -717,7 +717,7 @@ class NeuralBroker:
         await self._dispatch_ready_stages(ps)
         return ps, vm_plan, None
 
-    # -- the v2 offered sequence on a centralised arm (12-PLAN BINDING ruling 1, gate V-9; 11 G-5)
+    # -- the v2 offered sequence on a centralised arm (gate V-9)
 
     @property
     def _central_log(self) -> "b1_v2.CentralEpochLog":
@@ -735,7 +735,7 @@ class NeuralBroker:
 
     @property
     def _traffic_log(self):
-        """A centralised arm's traffic log (12-PLAN section 13 package 2) in its epoch log's run directory; None
+        """A centralised arm's traffic log in its epoch log's run directory; None
         without one. This broker's domain is its VM's (vm1's broker: E1)."""
         if self._traffic is None and self.central is not None and self._central_log.run_dir is not None:
             from src.measurement.traffic import TrafficLog
@@ -2486,7 +2486,7 @@ class NeuralBroker:
 
 
 def _label_outside_region(path: str) -> None:
-    """SL's CSV rows say ``outside_proved_region`` (15 section 3.3: labelled in run ids and CSVs)."""
+    """SL's CSV rows say ``outside_proved_region`` (labelled in run ids and CSVs)."""
     with open(path, newline="", encoding="utf-8") as f:
         header, *rows = list(csv.reader(f))
     with open(path, "w", newline="", encoding="utf-8") as f:

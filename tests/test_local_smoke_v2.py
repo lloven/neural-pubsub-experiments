@@ -1,4 +1,4 @@
-"""The multi-process local smoke of the v2 arms (12-PLAN V4c next, stream B): three DomainBroker CLIs, the workers,
+"""The multi-process local smoke of the v2 arms: three DomainBroker CLIs, the workers,
 one inference server per VM with the tiny model and two edge generators as separate processes on the laptop, then
 the replay gates V-1, V-2, V-6 and the inference gate per run. The plan and the summary are pure (fast tests); the
 slow test runs the processes."""
@@ -112,7 +112,7 @@ def test_summary_counts_the_measured_window_and_checks_the_inference_gate(tmp_pa
 
 
 def test_summary_counts_skipped_epochs_and_their_rejections(tmp_path):
-    """12-PLAN ruling 1: the run summary counts the epochs the brokers skipped (from the epoch log) and the
+    """the run summary counts the epochs the brokers skipped (from the epoch log) and the
     measured requests rejected ``epoch_skipped``."""
     from src.measurement.epoch_log import EpochLog, EpochRecord
 
@@ -195,7 +195,7 @@ def test_centralised_arms_are_vm1s_v1_broker_fed_by_both_generators(tmp_path, ar
 
 def test_summary_reports_g_e_where_the_stage_rows_carry_its_timestamps(tmp_path):
     """G-e per run: mean dispatch lag per model stage and the largest per-VM, per-epoch idle share while a stage
-    lagged; n/a where the stage rows lack t_ready (the DomainBroker's, until stream A adds it)."""
+    lagged; n/a where the stage rows lack t_ready (the DomainBroker's, before t_ready was added)."""
     import csv
 
     _gen_rows(tmp_path, "E1", [])

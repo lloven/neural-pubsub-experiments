@@ -2,7 +2,7 @@
 """The v2 campaign as data (V15): one row per run of E-A..E-G and E-S, with every factor level, seed role and
 expected minutes, and the ledger rows or hypothesis it serves.
 
-Sources: planning/15 sections 3.1-3.5, 08b sections 2, 5 and 6, and the 12-PLAN section 12 rulings (deadline
+Design choices: deadline
 levels on E-A only; posted cap/onset and CBBA ``parallelism`` tuned on tuning seeds only; HBA warm-up excluded;
 SL2 on W0 only and outside the proved region; HBA also in the scale-out; E-S over nested shapes x Delta; right-sized 558 runs, 614 with reserve,
 157.1 h; B1-continuous in E-C adds 20: 578 runs, 636 with reserve, 162.3 h; the E-M agent-misreport cells add 60:
@@ -31,26 +31,26 @@ import random
 from itertools import product
 from pathlib import Path
 
-#: Seed roles, fixed and disjoint (08b section 5): evaluation seeds are never used to tune anything.
+#: Seed roles, fixed and disjoint: evaluation seeds are never used to tune anything.
 EVALUATION_SEEDS = tuple(range(101, 111))
-DEVELOPMENT_SEEDS = (1, 2, 3)      # knee, pilot, smoke (08b section 5)
+DEVELOPMENT_SEEDS = (1, 2, 3)      # knee, pilot, smoke
 TUNING_SEEDS = (11, 12)            # posted cap/onset grid and CBBA parallelism only
 
-RUN_MIN = 14.4      # 240 s warm-up + 600 s measurement + 0.4 min overhead (08b:216)
+RUN_MIN = 14.4      # 240 s warm-up + 600 s measurement + 0.4 min overhead
 SHORT_MIN = 7.4     # 120 s + 300 s + 0.4 min: tuning, smoke and E-S runs
 RESERVE = 0.10
-#: Tuning grids (12-PLAN V5 ruling 2, V12 ruling 2), shortened runs on each tuning seed.
+#: Tuning grids, shortened runs on each tuning seed.
 POSTED_CAPS = (5.0, 10.0, 20.0, 40.0)  # past 20, so a chosen phi_max = 20 is not the grid's edge
 POSTED_ONSETS = (0.0, 0.5)
 CBBA_PARALLELISM = (0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0)  # through 128: 64 is not the edge
 
-#: Fixed testbed costs (15 section 3.5): knee, model selection and bench, pilot, baseline tuning, remote smoke.
-#: The pilot is W0 and W4, 18 full runs (orchestrator ruling R1; 08b's 2.2 h counted one workload).
+#: Fixed testbed costs: knee, model selection and bench, pilot, baseline tuning, remote smoke.
+#: The pilot is W0 and W4, 18 full runs.
 FIXED_HOURS = {"knee": 2.0, "bench": 1.5, "pilot": 18 * RUN_MIN / 60, "smoke": 1.0,
                "tuning": (len(POSTED_CAPS) * len(POSTED_ONSETS) + len(CBBA_PARALLELISM)) * len(TUNING_SEEDS)
                * SHORT_MIN / 60}
 
-LEDGER = {  # 08b section 2 (15 section 3.2)
+LEDGER = {  # 
     "E-A": "R2-3;R1-9a;R2-12;R2-1a;R2-8;R2-2c;R1-8b;R1-8c;R1-8d;C-S6;C-W2;C-W3;C-W5;C-N3;C-X1;C-G7;C-E1;C-E3",
     "E-G": "R2-4;R2-6b;R2-11",
     "E-B": "R1-12a;R1-12b;R1-12c;R1-12d;R1-11;C-W3;C-W4;C-W9;C-E4;R2-9a",
@@ -86,7 +86,7 @@ ARM_HYPOTHESIS = {
                "proved region)",
     "B1C": "B1-continuous: B1-v2 with within-epoch reuse of freed capacity, same route menu; the cost of epoch "
            "accounting, compared with B1-v2 on realised welfare on the shared offered sequence, never against "
-           "the per-epoch W*(F) (12-PLAN BINDING ruling 2)",
+           "the per-epoch W*(F)",
 }
 #: E-S nested shapes (K clouds, M edges per cloud; O1, F-9): two per broker count B = K (M + 1), one deeper fan-out
 #: and one with more clouds, plus the testbed's own shape (K 1, M 2) as the anchor; Delta crossed with each.
@@ -95,13 +95,13 @@ ARM_HYPOTHESIS = {
 SCALE_OUT_SHAPES = ((1, 2), (1, 3), (2, 1), (1, 7), (2, 3), (2, 7), (4, 3))
 SCALE_OUT_DELTAS = (1.0, 2.0, 4.0)
 TESTBED_DELTA = 2.0
-#: E-M agent misreport (12-PLAN section 13 item 5): per arm, the seeded misreporting agents' gain at W0 rho 1.3
+#: E-M agent misreport: per arm, the seeded misreporting agents' gain at W0 rho 1.3
 #: (tight). Every run marks the same agents (fraction 0.2), so the truthful counterfactual of an E-M row is the
 #: E-A or E-C row with the same arm, load and seed.
 MISREPORT_ARMS = ("DEP", "EXA", "B1", "RR", "CBBA", "HBA")
 MISREPORT_MODES = ("value", "urgency")
 MISREPORT_FRACTION = 0.2
-HBA_NOTE = "consensus warm-up before the measurement window, excluded from measured epochs (V4c ruling 2)"
+HBA_NOTE = "consensus warm-up before the measurement window, excluded from measured epochs"
 
 FIELDS = ("run_id", "experiment", "arm", "workload", "rho", "deadline", "dynamic_f", "mix", "fault", "refresh",
           "brokers", "clouds", "edges_per_cloud", "lam_star", "delta", "exa_interval", "wan_rtt_ms", "kappa", "misreport", "misreport_fraction", "knob", "cap", "onset", "parallelism", "seed", "seed_role", "venue", "warmup_s",
@@ -151,7 +151,7 @@ def _row(experiment, arm, seed, *, workload="W0", rho=1.0, deadline="tight", dyn
         ledger += ";C-G2"
     hyp = hypothesis if hypothesis is not None else ARM_HYPOTHESIS.get(arm, HYPOTHESIS.get(experiment, ""))
     if deadline == "relaxed":
-        hyp += "; time cost of batched exact clearing under tight deadlines (NPS-only, 12-PLAN ruling 2)"
+        hyp += "; time cost of batched exact clearing under tight deadlines (NPS-only)"
     return _faulted({"run_id": "_".join(parts), "experiment": experiment, "arm": arm, "workload": workload, "rho": rho,
             "deadline": deadline, "dynamic_f": dynamic_f, "mix": mix, "fault": fault, "refresh": refresh,
             "brokers": clouds * (edges_per_cloud + 1), "clouds": clouds, "edges_per_cloud": edges_per_cloud, "lam_star": None,
@@ -167,15 +167,15 @@ def _seeds(n: int) -> tuple[int, ...]:
 
 
 def _workload(w: str) -> dict:
-    """'W0@1.3' -> W0 at rho 1.3; W1, W2, W4 carry their own rate schedule (08b section 1.2: 1.1 lambda* for W2, W4)."""
+    """'W0@1.3' -> W0 at rho 1.3; W1, W2, W4 carry their own rate schedule (1.1 lambda* for W2, W4)."""
     name, _, rho = w.partition("@")
     return {"workload": name, "rho": float(rho or {"W2": 1.1, "W4": 1.1, "W3": 1.25}.get(name, 1.0))}
 
 
 def _cells(full: bool):
-    """(experiment, arm, factor kwargs, seeds) per cell, 15 section 3.1 right-sized and 08b section 6 full."""
+    """(experiment, arm, factor kwargs, seeds) per cell, right-sized and full."""
     s = _seeds
-    # E-A: two deadline levels on every core cell (12-PLAN ruling 2); full adds W3 and DEP at the 4x refresh.
+    # E-A: two deadline levels on every core cell; full adds W3 and DEP at the 4x refresh.
     for arm, w, dl in product(("DEP", "EXA", "B1"),
                               ("W0@0.8", "W0@1.3", "W1", "W2", "W4") + (("W3",) if full else ()),
                               ("tight", "relaxed")):
@@ -212,8 +212,8 @@ def _cells(full: bool):
             yield "E-F", arm, {"rho": 0.72, "fault": kill}, s(5)
     for arm, mode in product(MISREPORT_ARMS, MISREPORT_MODES):
         yield "E-M", arm, {"rho": 1.3, "misreport": mode}, s(5)
-    # E-S (off-testbed, local Docker, short runs): HBA joins DEP and EXA (12-PLAN V4c/O2 ruling 1), and DEPF, the
-    # deployed posted rule; nested shapes x the Delta sweep (12-PLAN section 13 item 4).
+    # E-S (off-testbed, local Docker, short runs): HBA joins DEP and EXA, and DEPF, the
+    # deployed posted rule; nested shapes x the Delta sweep.
     for arm, w, (k, m), delta in product(("DEP", "EXA", "HBA", "DEPF"), ("W0@1.3", "W4"), SCALE_OUT_SHAPES, SCALE_OUT_DELTAS):
         yield "E-S", arm, {**_workload(w), "clouds": k, "edges_per_cloud": m, "delta": delta, "venue": "local",
                            "short": True}, s(5)
@@ -243,30 +243,30 @@ def build_tuning(seeds=TUNING_SEEDS, delta: float = TESTBED_DELTA) -> list[dict]
         raise ValueError(f"tuning never uses evaluation seeds: {bad}")
     common = {"rho": 1.3, "seed_role": "tuning", "short": True, "ledger": "", "delta": delta}
     rows = [_row("TUNE", "DEPR", s, knob="posted_cap_onset", cap=c, onset=o,
-                 hypothesis="tuning: posted cap and onset (12-PLAN V5 ruling 2), grid logged", **common)
+                 hypothesis="tuning: posted cap and onset, grid logged", **common)
             for c, o, s in product(POSTED_CAPS, POSTED_ONSETS, seeds)]
     rows += [_row("TUNE", "CBBA", s, knob="parallelism", parallelism=p,
-                  hypothesis="tuning: CBBA load-term parallelism (12-PLAN V12 ruling 2)", **common)
+                  hypothesis="tuning: CBBA load-term parallelism", **common)
              for p, s in product(CBBA_PARALLELISM, seeds)]
     return rows
 
 
-#: Knee calibration (08 section 1.1, 08b section 1.1): completion against offered rate, B1 the reference arm and
+#: Knee calibration: completion against offered rate, B1 the reference arm and
 #: DEP's knee reported; eight rates spanning 15's accepted band [2.4, 12]. Rows carry rho = rate / KNEE_LAM_REF and
 #: run with --lam-star KNEE_LAM_REF, so the offered rate is the row's rate.
 KNEE_ARMS = ("B1", "DEP")
 KNEE_RATES = (2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0)
 KNEE_LAM_REF = 6.0
-#: Pilot (08b section 5): three arms x the development seeds at W0 rho 1.3 and W4, full length.
+#: Pilot: three arms x the development seeds at W0 rho 1.3 and W4, full length.
 PILOT_ARMS = ("DEP", "EXA", "B1")
 PILOT_WORKLOADS = ("W0@1.3", "W4")
-#: Remote smoke (08 section 5.1 rung 7): quick (15 s + 30 s) per arm family the pre-campaign stages use, extended
+#: Remote smoke: quick (15 s + 30 s) per arm family the pre-campaign stages use, extended
 #: (30 s + 60 s) on the pilot arms, and one short partition rehearsal through the tc agents.
 SMOKE_QUICK = ("DEP", "EXA", "B1", "RR", "CBBA", "HBA", "SL2")
 SMOKE_EXTENDED = ("DEP", "EXA", "B1")
 
 
-#: kappa calibration (15-reconciled-design K-1, 07b:223, G-4): the posted rule the paper reports (DEPR) at its
+#: kappa calibration (G-4): the posted rule the paper reports (DEPR) at its
 #: configured cap phi_max (KAPPA_CAP, onset 0) at W0 rho 0.8 (tight) over a kappa grid, every development seed,
 #: short runs at the derived Delta. Two values go to deploy/kappa.yaml: ``kappa``, the smallest grid value whose
 #: mean priced_out over the seeds is below KAPPA_TARGET (the operating point every row carries), and
@@ -472,7 +472,7 @@ TUNED_KEYS = ("posted_cap", "posted_onset", "cbba_parallelism")
 
 def load_tuned(path) -> dict:
     """``deploy/tuned.yaml`` (written by ``scripts.testbed_sequence analyze --stage tuning``): the tuned posted cap,
-    onset and CBBA parallelism (ruling R4)."""
+    onset and CBBA parallelism."""
     import yaml
 
     doc = yaml.safe_load(Path(path).read_text()) or {}

@@ -367,7 +367,7 @@ class TestNoPseudoStageColumns:
 
 
 # ---------------------------------------------------------------------------
-# Both campaign composes declare the v2 worker env (V1p; 07b F-1: the v1 main
+# Both campaign composes declare the v2 worker env (V1p; the v1 main
 # compose declared none, so a value set for a run never reached its workers)
 # ---------------------------------------------------------------------------
 
@@ -379,7 +379,7 @@ _WORKER_VARS = (
     "WORKER_INFERENCE_MODEL_MAP", "WORKER_INFERENCE_SERVICE_CURVE",
     "WORKER_INFERENCE_TOKENS_PER_DEMAND", "WORKER_INFERENCE_TIMEOUT_S",
     "WORKER_LIGHT_MS_PER_DEMAND")
-#: 15 section 3.3 flags plus the role variables, on broker and workers.
+#: flags plus the role variables, on broker and workers.
 _SHARED_VARS = ("ALLOCATOR", "FEDERATION", "RESERVATION_LEDGER", "GOVERNANCE",
                 "PRICES", "ARM", "DATA_PLANE", "DEVICE_BACKEND", "ROLE", "CLEARER")
 #: The epoch clock: broker only since V14 (workers hold no epoch account).

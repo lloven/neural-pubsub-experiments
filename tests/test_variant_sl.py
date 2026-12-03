@@ -1,4 +1,4 @@
-"""SL, the stage-level arm (15 row V10s, M-8, section 3.3; 07b SL arm; 13 I-4, I-8).
+"""SL, the stage-level arm (V10s, M-8).
 
 A labelled ablation outside P1's proved region: each stage is bought separately
 at its domain's posted price for its stage type (v1's marginal-bid pricing,

@@ -1,4 +1,4 @@
-"""Per-epoch export in thread-seconds with the F2 split (V3; 16 section 2 items 2-3).
+"""Per-epoch export in thread-seconds with the F2 split (V3).
 
 Capacity per VM is C_v = P*_v x Delta thread-seconds. The ledger O_v is the
 mean service time of every not-yet-completed model stage at v of every

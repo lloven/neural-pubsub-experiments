@@ -1,4 +1,4 @@
-"""One epoch's view of the market and the posted allocation rule (07b V5; 15 section 1).
+"""One epoch's view of the market and the posted allocation rule.
 
 ``EpochView`` is frozen at the tick-k snapshot (N-2): exported counts and posted
 prices per block, s-hat per domain and stage key, RTT minima per hop. Menus and
@@ -6,7 +6,7 @@ prices read only the view, so they cannot move inside the epoch. A route is
 deadline-admissible iff its zero-queue critical path at the snapshot s-hat plus
 its RTT minimum meets the deadline (K-3: latency enters only through the menu).
 
-``Allocator`` is the shared protocol (15 section 4.2) that the exact arm and
+``Allocator`` is the shared protocol that the exact arm and
 CBBA implement; the posted rule decides one arrival at a time (``choose``) and
 the host-side reservation lives in ``src.broker.admission``.
 """
@@ -53,7 +53,7 @@ class EpochView:
     def snapshot(cls, epoch: int, counts: Mapping[Block, int], prices: Mapping[Block, float], topology: Topology,
                  table: ServiceTable, rtt_min_s: Mapping[frozenset, float], tokens_per_demand: float,
                  **kw) -> "EpochView":
-        """Copy everything; a cloud domain's s-hat is its faster VM's (V7 ruling 6: minimum critical path)."""
+        """Copy everything; a cloud domain's s-hat is its faster VM's (minimum critical path)."""
         st = {e: dict(table[site.vm]) for e, site in topology.edges.items()}
         for c, cloud in topology.clouds.items():
             keys = set().union(*(table[v] for v in cloud.vms))
@@ -72,7 +72,7 @@ class EpochView:
         """Estimated critical path plus RTT minimum; an unprobed hop is infinite.
 
         A fragment route runs ``request.stages`` in its leaf's domain right after the
-        parent's last market stage there, so it has no hand-off RTT (V7 ruling 3).
+        parent's last market stage there, so it has no hand-off RTT.
         """
         if route.kind == "frag":
             return 1000 * sum(self.stage_s(route.domains[-1], s) for s in request.stages)
@@ -131,7 +131,7 @@ class PostedAllocator:
 
 
 class CapacityFirstFitAllocator:
-    """MKT0 (15 section 3.3): prices and value test off; the origin edge's route if every block on it
+    """MKT0: prices and value test off; the origin edge's route if every block on it
     has budget at the snapshot, else the other edge's (menu order). The host reserve stays atomic."""
 
     priced = False

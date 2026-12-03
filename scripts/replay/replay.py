@@ -1,17 +1,17 @@
-"""Replay of a logged run (V8; 08b section 3; 15 section 3.4).
+"""Replay of a logged run (V8).
 
 Epoch logs are merged by epoch index across the domain lines and the clearer's
 ``exa`` line. Per epoch, on the tick snapshot:
 
 - W*(F): the true realisable region, a binary program: one menu route or none
   per arrival, every model stage of the route on a VM of its domain, per-VM
-  thread-seconds within the tick residual C_v - O_v (in-flight load included;
-  16 section 3 item 1). A time cap returns the LP bound as an upper bracket.
+  thread-seconds within the tick residual C_v - O_v (in-flight load included).
+  A time cap returns the LP bound as an upper bracket.
 - W*(P): the exposed region, ``exact.solve_welfare`` on the logged counts.
 - W*(P) at the exact inner count: the cloud count recomputed offline with no
   time or mix budget where the deployment logged a fallback, which splits
   exposure into P1's inner-exposure cost and the deployment's certification
-  shortfall (12-PLAN V4 ruling (2)).
+  shortfall.
 - W_post: the posted rule replayed with fresh prices (every host's tick
   prices) in the logged arrival order, choose then reserve against the epoch
   budget, as ``DomainHost.admit`` runs it; W_dep: what the arm admitted. The
@@ -56,21 +56,21 @@ a common benchmark across arms; W*(F) offered is.
 A W*(F) solve that hits the time cap returns the LP bound (a bracket) and logs ``w_f_gap`` / ``w_f_offered_gap``:
 the LP bound minus the best integral solution found (the empty allocation at worst).
 
-SL2 (12-PLAN ruling 3): an SL2 epoch (stage items, no counts) replays W*(F) only, on the route-level menus
+SL2: an SL2 epoch (stage items, no counts) replays W*(F) only, on the route-level menus
 rebuilt from the logged arrivals on the tick snapshot (the region every arm is measured against), and the
 realised comparison W*(F) - W_SL2, which may be negative (stage placement is outside the proved region).
 W*(P), its exact count, W_post and the exposure, certification, rule and staleness terms are not applicable
 (None per epoch, "n/a" in the totals); the route-level gates are not run; results keep
 ``outside_proved_region``.
 
-Centralised arms (12-PLAN ruling 3 after 5ef0bf5): an epoch whose lines carry ``control["arm"]`` in
+Centralised arms: an epoch whose lines carry ``control["arm"]`` in
 ``CENTRAL_ARMS`` replays W*(F) on its logged route-level menus and tick snapshot, without the outside-region
 label. B1-v2 and rr-global are gated: W_dep <= W*(F) (V-1), admissions on the logged menu and their mix packing
 on the tick residuals (V-6). B1-continuous reuses capacity within the epoch, so it is compared on realised
 welfare only: its W*(F) is None per epoch and "n/a" in the totals. W*(P) and every term against it are "n/a".
 
 Epoch-myopia (E-G, ``--hindsight-k K``): M_K = W_hind - W_myo, its share of W_myo and W_hind - W_dep over
-K-epoch windows of the measured epochs, outside the identity (``scripts.replay.hindsight``; planning/16 section 3 item 2).
+K-epoch windows of the measured epochs, outside the identity (``scripts.replay.hindsight``).
 
 Usage: ``python -m scripts.replay.replay RUN_DIR [--tokens-per-demand X] [--hindsight-k K]``; the run
 manifest supplies tokens_per_demand and the service-curve sha256, the flag only overrides.

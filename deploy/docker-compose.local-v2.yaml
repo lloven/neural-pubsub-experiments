@@ -1,4 +1,4 @@
-# Local v2 compose (V14; 07b:207): the testbed layout of deploy/topology.yaml on
+# Local v2 compose (V14): the testbed layout of deploy/topology.yaml on
 # one host, for smoke-ladder rungs 1 to 5. Brokers E1, E2 and C; four worker
 # groups named after the VMs they stand for, vm1 -> E1, vm2 -> E2, vm3 and vm4
 # -> C (C over two worker groups, as on the testbed); one inference server with

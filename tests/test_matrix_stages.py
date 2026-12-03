@@ -1,4 +1,4 @@
-"""Pre-campaign stage rows (08b sections 1.1, 5, 6; 15 section 3.5): remote smoke, knee and pilot, each on
+"""Pre-campaign stage rows: remote smoke, knee and pilot, each on
 development seeds only, each runnable by the runner as specified, each emitted as a CSV by the matrix CLI."""
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ def test_stage_rows_are_development_runs_the_runner_accepts(stage):
 
 def test_knee_is_two_arms_by_eight_rates_short_runs():
     rows = mx.build_stage("knee")
-    assert len(rows) == 16 and {r["arm"] for r in rows} == {"B1", "DEP"}  # B1 is the reference (08 section 1.1)
+    assert len(rows) == 16 and {r["arm"] for r in rows} == {"B1", "DEP"}  # B1 is the reference
     assert {r["seed"] for r in rows} == {mx.DEVELOPMENT_SEEDS[0]}
     for arm in ("B1", "DEP"):
         rates = sorted(r["rho"] * mx.KNEE_LAM_REF for r in rows if r["arm"] == arm)
@@ -63,12 +63,12 @@ def test_cli_emits_each_stage(tmp_path, stage, capsys):
 
 
 def test_pilot_fixed_cost_is_its_eighteen_full_runs():
-    """Orchestrator ruling R1: the pilot is W0 and W4, 18 runs; 08b's 2.2 h line counted one workload."""
+    """The pilot is W0 and W4, 18 runs."""
     assert mx.FIXED_HOURS["pilot"] == pytest.approx(sum(r["minutes"] for r in mx.build_stage("pilot")) / 60)
 
 
 def test_knee_rerun_at_the_derived_delta_has_its_own_run_ids():
-    """Ruling R2: the knee reruns once at Delta = 12 / lambda* when that differs from 2 s (fixed-point check)."""
+    """The knee reruns once at Delta = 12 / lambda* when that differs from 2 s (fixed-point check)."""
     first, again = mx.build_stage("knee"), mx.build_stage("knee", delta=2.5)
     assert {r["delta"] for r in first} == {mx.TESTBED_DELTA} and {r["delta"] for r in again} == {2.5}
     assert not {r["run_id"] for r in first} & {r["run_id"] for r in again}
@@ -77,7 +77,7 @@ def test_knee_rerun_at_the_derived_delta_has_its_own_run_ids():
 
 
 def test_tuned_values_fill_every_non_tuning_row_without_changing_run_ids(tmp_path):
-    """Ruling R4: the pilot and campaign rows carry the tuned posted cap, onset and CBBA parallelism."""
+    """The pilot and campaign rows carry the tuned posted cap, onset and CBBA parallelism."""
     path = tmp_path / "tuned.yaml"
     path.write_text("posted_cap: 20.0\nposted_onset: 0.5\ncbba_parallelism: 4.0\n")
     tuned = mx.load_tuned(path)

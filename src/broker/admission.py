@@ -1,4 +1,4 @@
-"""Host-side admission ledger and the atomic multi-domain route reservation (07b V5; 15 section 1).
+"""Host-side admission ledger and the atomic multi-domain route reservation.
 
 Each domain host owns its blocks. At tick k it computes its export (C_v - O_v,
 ``cloud_count`` under a 150 ms budget with an exact/fallback flag), its block
@@ -18,9 +18,9 @@ unwinds it (``uncommit``) and the rest abort.
 
 The origin edge broker coordinates (``DomainHost.admit``): snapshot menu,
 posted choice, then Reserve on every block of the route (edge first, then C)
-and Commit all, or Abort every hold taken: the route is ONE item (13 B-1).
+and Commit all, or Abort every hold taken: the route is ONE item.
 
-Dynamic workflows (V9; F-3; 16 sections 2-3). An append (``append_fragment``)
+Dynamic workflows (V9; F-3). An append (``append_fragment``)
 is a new request bid in the epoch after its event, with a one-route menu in
 the parent's nested family (a C-only leaf for a cloud-bound parent, the parent
 edge's edge-only block for ran-entangled); its explicit stage list is its
@@ -30,7 +30,7 @@ stage (``skip_stage``: its successors take its predecessor's output); the
 stage leaves O_v at once, the slot stays held, the epoch budget does not move,
 and the release is logged on the next tick's line.
 
-Ablation switches (V10; 15 section 3.3) come from the host's ``Flags``: MKT0
+Ablation switches (V10) come from the host's ``Flags``: MKT0
 picks with ``CapacityFirstFitAllocator`` and charges no price; DEPF picks MKT0's
 route with ``PostedFirstFitAllocator`` and value-tests and charges it as DEP; FED0 offers the
 origin route only and the ingress prices C at C's logged reserve; LED0 admits
@@ -80,7 +80,7 @@ from src.measurement.epoch_clock import DEFAULT_EPOCH_S, EPOCH_SKEW
 from src.measurement.epoch_log import Arrival, Decision, EpochRecord, MenuEntry
 from src.pipeline.dag import Edge, PipelineDAG
 
-CLOUD_COUNT_BUDGET_S = 0.15  # 12-PLAN V4 ruling: per tick
+CLOUD_COUNT_BUDGET_S = 0.15  # per tick
 DEFAULT_TTL_S = 0.5
 
 
@@ -490,7 +490,7 @@ class DomainHost:
 
 
 def would_be_violations(arrivals, decisions) -> int:
-    """GOV0's count: sovereign arrivals admitted on a route whose edge is not their origin (15 section 3.3)."""
+    """GOV0's count: sovereign arrivals admitted on a route whose edge is not their origin."""
     sov = {a.req_id: a.origin for a in arrivals if a.sovereign}
     return sum(1 for d in decisions if d.route_id and d.req_id in sov and d.route_id.split("/")[2] != sov[d.req_id])
 
@@ -598,7 +598,7 @@ EXA_WAIT_CAP_S = 0.5
 
 
 def exa_wait_s(delta_s: float) -> float:
-    """How long the clearer waits for the tick-(k+1) exports: min(Delta / 4, 500 ms) (15 section 1)."""
+    """How long the clearer waits for the tick-(k+1) exports: min(Delta / 4, 500 ms)."""
     return min(delta_s / 4, EXA_WAIT_CAP_S)
 
 
