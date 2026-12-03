@@ -1,7 +1,9 @@
-# Tuned on tuning seeds only (scripts.testbed_sequence analyze --stage tuning): DEPR's cap and onset and
-# CBBA's parallelism, each on best mean realised welfare (w_delivered); epoch_s, the Delta the rows ran at.
+# Tuned on tuning seeds only (scripts.testbed_sequence analyze --stage tuning): CBBA's parallelism on best mean
+# realised welfare (w_delivered); epoch_s, the Delta the rows ran at. DEPR's welfare is flat over cap 5-40 and onset
+# 0 and 0.5 (within 1.3% per seed, inside seed noise), so its cap and onset are the values kappa was calibrated at
+# (experiment_matrix_v2.KAPPA_CAP, onset 0), which are also the code defaults.
 # Read by experiment_matrix_v2 --tuned and multi_vm_runner --tuned for the pilot and campaign rows.
-posted_cap: 40.0
-posted_onset: 0.5
+posted_cap: 20.0
+posted_onset: 0.0
 cbba_parallelism: 64.0
 epoch_s: 1.5
