@@ -101,6 +101,10 @@ _PROJECT_NEEDLES: list[tuple[str, str, bool, bool]] = [
     # description and the guard passed, because every needle was a machine.
     ("person-1", "TWlraGF5bG92", True, False),
     ("person-2", "QWxla3Np", True, False),
+    # Pointers to the internal planning notes and their rulings: code comments describe the code itself.
+    ("planning-doc", "MTItUExBTg==", False, True),
+    ("planning-path", "cGxhbm5pbmcvWzAtOV0=", False, True),
+    ("process-ruling", "XGIoPzpQSXxvcmNoZXN0cmF0b3J8QklORElORykgcnVsaW5ncz9cYnxcYnJ1bGluZ3M/ICg/OlJbMC05XXxWWzAtOV18WzAtOV18YWZ0ZXIgVik=", False, True),
 ]
 
 
